@@ -1,4 +1,5 @@
 import { DEFAULT_METADATA_CACHE_PATH, lookupPublicModelMetadata } from './model_metadata_catalog.mjs'
+import { sanitizeTieredModelIds } from './ccpa_proto_guard.mjs'
 import {
   completeTurn,
   modelReasoningEfforts,
@@ -6,6 +7,8 @@ import {
   streamTurnWithTools,
 } from './provider.mjs'
 import { pickDefaultEffort } from './slot_registry.mjs'
+
+export { sanitizeTieredModelIds }
 
 export const EFFORT_DISPLAY_NAMES = {
   off: 'Off',
@@ -1324,7 +1327,8 @@ export function buildSupplierModelDetails(
     ?? (publicContextWindow !== undefined
       ? (isProtectedHighCapFamily && !directPublicMatch ? Math.max(publicContextWindow, inferred.contextWindow) : publicContextWindow)
       : inferred.contextWindow)
-  const maxTokens = knownContextWindow
+  // Clamp maxTokens to proto int32 non-negative range so protojson.Unmarshal never rejects.
+  const maxTokens = Math.min(2_147_483_647, Math.max(0, Math.floor(knownContextWindow)))
 
   const explicitMaxOutputTokens = positiveInt(
     meta?.maxOutputTokens ?? meta?.max_output_tokens ?? provider?.maxOutputTokens ?? provider?.maxTokens,
@@ -1364,6 +1368,12 @@ export function buildSupplierModelDetails(
   const checkpointTokenThreshold = Math.min(50_000, Math.max(8_000, Math.floor(checkpointMaxTokenLimit * 0.25)))
   const checkpointMaxOutputTokens = Math.min(maxOutputTokens, 32_768)
   const reportedMaxOutputTokens = Math.min(maxOutputTokens, Math.max(0, maxTokens - checkpointMaxTokenLimit))
+  const safeThinkingBudget = Number.isInteger(thinkingBudget) && thinkingBudget >= 0 && thinkingBudget <= 2_147_483_647
+    ? thinkingBudget
+    : 0
+  const safeThinkingLevel = Number.isInteger(thinkingLevel) && thinkingLevel > 0 && thinkingLevel <= 2_147_483_647
+    ? thinkingLevel
+    : undefined
 
   return {
     model: entry.enumName,
@@ -1371,17 +1381,19 @@ export function buildSupplierModelDetails(
     apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
     modelProvider: exposeToSubagent ? 'MODEL_PROVIDER_GOOGLE' : mapModelProvider(provider, model),
     maxTokens,
-    maxOutputTokens: reportedMaxOutputTokens,
-    supportsImages,
-    supportsThinking,
-    thinkingBudget,
-    ...(Number.isInteger(thinkingLevel) && thinkingLevel > 0 ? { thinkingLevel } : {}),
+    maxOutputTokens: Math.max(0, Math.min(2_147_483_647, Math.floor(reportedMaxOutputTokens))),
+    supportsImages: Boolean(supportsImages),
+    supportsThinking: Boolean(supportsThinking),
+    thinkingBudget: safeThinkingBudget,
+    ...(safeThinkingLevel !== undefined ? { thinkingLevel: safeThinkingLevel } : {}),
     supportsRawThinking: true,
     supportsThoughtCirculation: true,
-    supportedMimeTypes: normalizeMimeMap(resolvedRawMimeTypes, supportsImages),
+    supportedMimeTypes: normalizeMimeMap(resolvedRawMimeTypes, Boolean(supportsImages)),
     disabled: false,
     recommended: Boolean(meta?.recommended),
-    description: meta?.description || `Third-party supplier model via ${provider.name} (${provider.protocol})`,
+    description: typeof meta?.description === 'string' && meta.description
+      ? meta.description
+      : `Third-party supplier model via ${provider.name} (${provider.protocol})`,
     ...(explicitTagTitle ? { tagTitle: explicitTagTitle } : {}),
     ...(tagDescription ? { tagDescription } : {}),
     iconDetails,
@@ -1391,11 +1403,11 @@ export function buildSupplierModelDetails(
         CASCADE_USE_EXPERIMENT_CHECKPOINTER: {
           stringValue: JSON.stringify({
             strategy: 'CHECKPOINT_STRATEGY_SAME_MODEL',
-            max_token_limit: checkpointMaxTokenLimit,
-            token_threshold: checkpointTokenThreshold,
+            max_token_limit: Math.max(0, Math.min(4_294_967_295, Math.floor(checkpointMaxTokenLimit))),
+            token_threshold: Math.max(0, Math.min(4_294_967_295, Math.floor(checkpointTokenThreshold))),
             max_overhead_ratio: 0.15,
             enabled: true,
-            max_output_tokens: checkpointMaxOutputTokens,
+            max_output_tokens: Math.max(0, Math.min(4_294_967_295, Math.floor(checkpointMaxOutputTokens))),
             use_last_planner_model: true,
             use_model_reported_token_count: true,
           }),

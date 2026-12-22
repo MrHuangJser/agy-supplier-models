@@ -1,0 +1,1602 @@
+{
+  "$comment": "Ground-truth protobuf schema snapshot extracted from /Applications/Antigravity.app/Contents/Resources/bin/language_server embedded google.protobuf.FileDescriptorProto blobs.",
+  "sourceBinary": "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+  "protoPackages": {
+    "v1internal": "google.internal.cloud.code.v1internal",
+    "codeiumCommon": "exa.codeium_common_pb",
+    "cortex": "exa.cortex_pb"
+  },
+  "enums": {
+    "APIProvider": {
+      "API_PROVIDER_UNSPECIFIED": 0,
+      "API_PROVIDER_INTERNAL": 1,
+      "API_PROVIDER_GOOGLE_VERTEX": 3,
+      "API_PROVIDER_GOOGLE_GEMINI": 24,
+      "API_PROVIDER_ANTHROPIC_VERTEX": 26,
+      "API_PROVIDER_GOOGLE_EVERGREEN": 30,
+      "API_PROVIDER_OPENAI_VERTEX": 31,
+      "API_PROVIDER_OPENAI_RESPONSES_VERTEX": 32
+    },
+    "ModelProvider": {
+      "MODEL_PROVIDER_UNSPECIFIED": 0,
+      "MODEL_PROVIDER_ANTIGRAVITY": 1,
+      "MODEL_PROVIDER_OPENAI": 2,
+      "MODEL_PROVIDER_ANTHROPIC": 3,
+      "MODEL_PROVIDER_GOOGLE": 4,
+      "MODEL_PROVIDER_XAI": 5,
+      "MODEL_PROVIDER_DEEPSEEK": 6,
+      "MODEL_PROVIDER_GLM": 7,
+      "MODEL_PROVIDER_KIMI": 8
+    },
+    "ModelAvailabilityState": {
+      "MODEL_AVAILABILITY_STATE_UNSPECIFIED": 0,
+      "MODEL_AVAILABILITY_STATE_OPERATIONAL": 1,
+      "MODEL_AVAILABILITY_STATE_HIGH_TRAFFIC": 2,
+      "MODEL_AVAILABILITY_STATE_CONGESTED": 3
+    },
+    "CheckpointStrategy": {
+      "CHECKPOINT_STRATEGY_UNSPECIFIED": 0,
+      "CHECKPOINT_STRATEGY_SAME_MODEL": 1,
+      "CHECKPOINT_STRATEGY_SINGLE_PROMPT": 2,
+      "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL": 3
+    }
+  },
+  "messageAliases": {
+    "AgentModelSort": "ModelSort",
+    "TieredModelIds": "TieredModelConfig",
+    "ModelAvailability": "QuotaSummaryModelAvailability"
+  },
+  "flagValueOneofFields": [
+    "boolValue",
+    "floatValue",
+    "intValue",
+    "stringValue",
+    "int32ListValue",
+    "stringListValue"
+  ],
+  "messages": {
+    "BeyondModelInfo": {
+      "modelId": {
+        "jsonName": "modelId",
+        "protoName": "model_id",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "quotaBucketTeam": {
+        "jsonName": "quotaBucketTeam",
+        "protoName": "quota_bucket_team",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      },
+      "quotaBucketName": {
+        "jsonName": "quotaBucketName",
+        "protoName": "quota_bucket_name",
+        "number": 3,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "CheckpointConfig": {
+      "maxOverheadRatio": {
+        "jsonName": "maxOverheadRatio",
+        "protoName": "max_overhead_ratio",
+        "number": 3,
+        "repeated": false,
+        "kind": "float"
+      },
+      "maxTokenLimit": {
+        "jsonName": "maxTokenLimit",
+        "protoName": "max_token_limit",
+        "number": 5,
+        "repeated": false,
+        "kind": "uint32"
+      },
+      "maxOutputTokens": {
+        "jsonName": "maxOutputTokens",
+        "protoName": "max_output_tokens",
+        "number": 11,
+        "repeated": false,
+        "kind": "uint32"
+      },
+      "checkpointModel": {
+        "jsonName": "checkpointModel",
+        "protoName": "checkpoint_model",
+        "number": 7,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "Model"
+      },
+      "maxUserRequests": {
+        "jsonName": "maxUserRequests",
+        "protoName": "max_user_requests",
+        "number": 16,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "maxUserRequestBytes": {
+        "jsonName": "maxUserRequestBytes",
+        "protoName": "max_user_request_bytes",
+        "number": 17,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "maxUserRequestMediaTokens": {
+        "jsonName": "maxUserRequestMediaTokens",
+        "protoName": "max_user_request_media_tokens",
+        "number": 37,
+        "repeated": false,
+        "kind": "int32",
+        "oneof": "_max_user_request_media_tokens"
+      },
+      "maxSubagentSnapshots": {
+        "jsonName": "maxSubagentSnapshots",
+        "protoName": "max_subagent_snapshots",
+        "number": 18,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "retryConfig": {
+        "jsonName": "retryConfig",
+        "protoName": "retry_config",
+        "number": 14,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "ModelAPIRetryConfig"
+      },
+      "enableFallback": {
+        "jsonName": "enableFallback",
+        "protoName": "enable_fallback",
+        "number": 15,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_enable_fallback"
+      },
+      "strategy": {
+        "jsonName": "strategy",
+        "protoName": "strategy",
+        "number": 19,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "CheckpointStrategy",
+        "enumValues": {
+          "CHECKPOINT_STRATEGY_UNSPECIFIED": 0,
+          "CHECKPOINT_STRATEGY_SAME_MODEL": 1,
+          "CHECKPOINT_STRATEGY_SINGLE_PROMPT": 2,
+          "CHECKPOINT_STRATEGY_CHECKPOINT_MODEL": 3
+        }
+      },
+      "sessionSummaryPromptOverride": {
+        "jsonName": "sessionSummaryPromptOverride",
+        "protoName": "session_summary_prompt_override",
+        "number": 20,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "_session_summary_prompt_override"
+      },
+      "useLastPlannerModel": {
+        "jsonName": "useLastPlannerModel",
+        "protoName": "use_last_planner_model",
+        "number": 23,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_use_last_planner_model"
+      },
+      "includeArtifactSnapshots": {
+        "jsonName": "includeArtifactSnapshots",
+        "protoName": "include_artifact_snapshots",
+        "number": 25,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_include_artifact_snapshots"
+      },
+      "includeSubagentSnapshots": {
+        "jsonName": "includeSubagentSnapshots",
+        "protoName": "include_subagent_snapshots",
+        "number": 26,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_include_subagent_snapshots"
+      },
+      "includeRunningTaskSnapshots": {
+        "jsonName": "includeRunningTaskSnapshots",
+        "protoName": "include_running_task_snapshots",
+        "number": 27,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_include_running_task_snapshots"
+      },
+      "checkpointPromptOverride": {
+        "jsonName": "checkpointPromptOverride",
+        "protoName": "checkpoint_prompt_override",
+        "number": 30,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "_checkpoint_prompt_override"
+      },
+      "continuationPromptOverride": {
+        "jsonName": "continuationPromptOverride",
+        "protoName": "continuation_prompt_override",
+        "number": 31,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "_continuation_prompt_override"
+      },
+      "conversationLogsPromptOverride": {
+        "jsonName": "conversationLogsPromptOverride",
+        "protoName": "conversation_logs_prompt_override",
+        "number": 39,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "_conversation_logs_prompt_override"
+      },
+      "maxArtifactSectionBytes": {
+        "jsonName": "maxArtifactSectionBytes",
+        "protoName": "max_artifact_section_bytes",
+        "number": 32,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "failOnInvalidOutput": {
+        "jsonName": "failOnInvalidOutput",
+        "protoName": "fail_on_invalid_output",
+        "number": 33,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_fail_on_invalid_output"
+      },
+      "mediaTokensPerSecond": {
+        "jsonName": "mediaTokensPerSecond",
+        "protoName": "media_tokens_per_second",
+        "number": 34,
+        "repeated": false,
+        "kind": "int64",
+        "oneof": "_media_tokens_per_second"
+      },
+      "useModelReportedTokenCount": {
+        "jsonName": "useModelReportedTokenCount",
+        "protoName": "use_model_reported_token_count",
+        "number": 35,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_use_model_reported_token_count"
+      },
+      "contextWindow": {
+        "jsonName": "contextWindow",
+        "protoName": "context_window",
+        "number": 36,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "_context_window"
+      },
+      "stepCompactionConfig": {
+        "jsonName": "stepCompactionConfig",
+        "protoName": "step_compaction_config",
+        "number": 38,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "StepCompactionConfig"
+      },
+      "enabled": {
+        "jsonName": "enabled",
+        "protoName": "enabled",
+        "number": 6,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_enabled"
+      },
+      "disableIntentOnlyCheckpoint": {
+        "jsonName": "disableIntentOnlyCheckpoint",
+        "protoName": "disable_intent_only_checkpoint",
+        "number": 21,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "includeConversationLog": {
+        "jsonName": "includeConversationLog",
+        "protoName": "include_conversation_log",
+        "number": 28,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_include_conversation_log"
+      },
+      "tokenThreshold": {
+        "jsonName": "tokenThreshold",
+        "protoName": "token_threshold",
+        "number": 1,
+        "repeated": false,
+        "kind": "uint32"
+      },
+      "isSync": {
+        "jsonName": "isSync",
+        "protoName": "is_sync",
+        "number": 2,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_is_sync"
+      },
+      "fullAsync": {
+        "jsonName": "fullAsync",
+        "protoName": "full_async",
+        "number": 13,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_full_async"
+      },
+      "movingWindowSize": {
+        "jsonName": "movingWindowSize",
+        "protoName": "moving_window_size",
+        "number": 4,
+        "repeated": false,
+        "kind": "uint32"
+      },
+      "includeLastUserMessage": {
+        "jsonName": "includeLastUserMessage",
+        "protoName": "include_last_user_message",
+        "number": 29,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "_include_last_user_message"
+      }
+    },
+    "DeprecatedModelReroutingInfo": {
+      "newModelId": {
+        "jsonName": "newModelId",
+        "protoName": "new_model_id",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "oldModelEnum": {
+        "jsonName": "oldModelEnum",
+        "protoName": "old_model_enum",
+        "number": 2,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "Model",
+        "enumValues": {
+          "MODEL_UNSPECIFIED": 0,
+          "MODEL_CHAT_20706": 235,
+          "MODEL_CHAT_23310": 269,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH": 312,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": 313,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING_TOOLS": 329,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE": 330,
+          "MODEL_GOOGLE_GEMINI_2_5_PRO": 246,
+          "MODEL_GOOGLE_GEMINI_2_5_PRO_EVAL": 331,
+          "MODEL_GOOGLE_GEMINI_FOR_GOOGLE_2_5_PRO": 327,
+          "MODEL_GOOGLE_GEMINI_NEMOSREEF": 328,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_IMAGE_PREVIEW": 332,
+          "MODEL_GOOGLE_GEMINI_COMPUTER_USE_EXPERIMENTAL": 335,
+          "MODEL_GOOGLE_GEMINI_RAINSONG": 339,
+          "MODEL_GOOGLE_JARVIS_PROXY": 346,
+          "MODEL_GOOGLE_JARVIS_V4S": 349,
+          "MODEL_GOOGLE_GEMINI_TRAINING_POLICY": 323,
+          "MODEL_GOOGLE_GEMINI_EXAMPLE_GEMAX_SAMPLER": 354,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM": 326,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_TAB_FLASH_LITE": 344,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_TAB_JUMP_FLASH_LITE": 345,
+          "MODEL_GOOGLE_GEMINI_HORIZONDAWN": 336,
+          "MODEL_GOOGLE_GEMINI_PUREPRISM": 337,
+          "MODEL_GOOGLE_GEMINI_GENTLEISLAND": 338,
+          "MODEL_GOOGLE_GEMINI_ORIONFIRE": 343,
+          "MODEL_GOOGLE_GEMINI_COSMICFORGE": 347,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER": 348,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER_THINKING_LOW": 352,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER_THINKING_HIGH": 353,
+          "MODEL_GOOGLE_GEMINI_INFINITYJET": 350,
+          "MODEL_GOOGLE_GEMINI_INFINITYBLOOM": 351,
+          "MODEL_CLAUDE_4_SONNET": 281,
+          "MODEL_CLAUDE_4_SONNET_THINKING": 282,
+          "MODEL_CLAUDE_4_OPUS": 290,
+          "MODEL_CLAUDE_4_OPUS_THINKING": 291,
+          "MODEL_CLAUDE_4_5_SONNET": 333,
+          "MODEL_CLAUDE_4_5_SONNET_THINKING": 334,
+          "MODEL_CLAUDE_4_5_HAIKU": 340,
+          "MODEL_CLAUDE_4_5_HAIKU_THINKING": 341,
+          "MODEL_OPENAI_GPT_OSS_120B_MEDIUM": 342
+        },
+        "placeholderRange": {
+          "prefix": "MODEL_PLACEHOLDER_M",
+          "minEnum": 1000,
+          "maxEnum": 2650
+        },
+        "forbiddenEnums": [
+          0,
+          326,
+          1021
+        ]
+      },
+      "newModelEnum": {
+        "jsonName": "newModelEnum",
+        "protoName": "new_model_enum",
+        "number": 3,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "Model",
+        "enumValues": {
+          "MODEL_UNSPECIFIED": 0,
+          "MODEL_CHAT_20706": 235,
+          "MODEL_CHAT_23310": 269,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH": 312,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": 313,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING_TOOLS": 329,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE": 330,
+          "MODEL_GOOGLE_GEMINI_2_5_PRO": 246,
+          "MODEL_GOOGLE_GEMINI_2_5_PRO_EVAL": 331,
+          "MODEL_GOOGLE_GEMINI_FOR_GOOGLE_2_5_PRO": 327,
+          "MODEL_GOOGLE_GEMINI_NEMOSREEF": 328,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_IMAGE_PREVIEW": 332,
+          "MODEL_GOOGLE_GEMINI_COMPUTER_USE_EXPERIMENTAL": 335,
+          "MODEL_GOOGLE_GEMINI_RAINSONG": 339,
+          "MODEL_GOOGLE_JARVIS_PROXY": 346,
+          "MODEL_GOOGLE_JARVIS_V4S": 349,
+          "MODEL_GOOGLE_GEMINI_TRAINING_POLICY": 323,
+          "MODEL_GOOGLE_GEMINI_EXAMPLE_GEMAX_SAMPLER": 354,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM": 326,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_TAB_FLASH_LITE": 344,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_TAB_JUMP_FLASH_LITE": 345,
+          "MODEL_GOOGLE_GEMINI_HORIZONDAWN": 336,
+          "MODEL_GOOGLE_GEMINI_PUREPRISM": 337,
+          "MODEL_GOOGLE_GEMINI_GENTLEISLAND": 338,
+          "MODEL_GOOGLE_GEMINI_ORIONFIRE": 343,
+          "MODEL_GOOGLE_GEMINI_COSMICFORGE": 347,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER": 348,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER_THINKING_LOW": 352,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER_THINKING_HIGH": 353,
+          "MODEL_GOOGLE_GEMINI_INFINITYJET": 350,
+          "MODEL_GOOGLE_GEMINI_INFINITYBLOOM": 351,
+          "MODEL_CLAUDE_4_SONNET": 281,
+          "MODEL_CLAUDE_4_SONNET_THINKING": 282,
+          "MODEL_CLAUDE_4_OPUS": 290,
+          "MODEL_CLAUDE_4_OPUS_THINKING": 291,
+          "MODEL_CLAUDE_4_5_SONNET": 333,
+          "MODEL_CLAUDE_4_5_SONNET_THINKING": 334,
+          "MODEL_CLAUDE_4_5_HAIKU": 340,
+          "MODEL_CLAUDE_4_5_HAIKU_THINKING": 341,
+          "MODEL_OPENAI_GPT_OSS_120B_MEDIUM": 342
+        },
+        "placeholderRange": {
+          "prefix": "MODEL_PLACEHOLDER_M",
+          "minEnum": 1000,
+          "maxEnum": 2650
+        },
+        "forbiddenEnums": [
+          0,
+          326,
+          1021
+        ]
+      }
+    },
+    "ExperimentValue": {
+      "boolValue": {
+        "jsonName": "boolValue",
+        "protoName": "bool_value",
+        "number": 1,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "value"
+      },
+      "floatValue": {
+        "jsonName": "floatValue",
+        "protoName": "float_value",
+        "number": 2,
+        "repeated": false,
+        "kind": "double",
+        "oneof": "value"
+      },
+      "intValue": {
+        "jsonName": "intValue",
+        "protoName": "int_value",
+        "number": 3,
+        "repeated": false,
+        "kind": "int64",
+        "oneof": "value"
+      },
+      "stringValue": {
+        "jsonName": "stringValue",
+        "protoName": "string_value",
+        "number": 4,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "value"
+      }
+    },
+    "FetchAvailableModelsResponse": {
+      "models": {
+        "jsonName": "models",
+        "protoName": "models",
+        "number": 1,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "message",
+          "messageType": "ModelDetails"
+        }
+      },
+      "defaultAgentModelId": {
+        "jsonName": "defaultAgentModelId",
+        "protoName": "default_agent_model_id",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      },
+      "agentModelSorts": {
+        "jsonName": "agentModelSorts",
+        "protoName": "agent_model_sorts",
+        "number": 3,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "ModelSort"
+      },
+      "commandModelIds": {
+        "jsonName": "commandModelIds",
+        "protoName": "command_model_ids",
+        "number": 4,
+        "repeated": true,
+        "kind": "string"
+      },
+      "tabModelIds": {
+        "jsonName": "tabModelIds",
+        "protoName": "tab_model_ids",
+        "number": 5,
+        "repeated": true,
+        "kind": "string"
+      },
+      "imageGenerationModelIds": {
+        "jsonName": "imageGenerationModelIds",
+        "protoName": "image_generation_model_ids",
+        "number": 6,
+        "repeated": true,
+        "kind": "string"
+      },
+      "mqueryModelIds": {
+        "jsonName": "mqueryModelIds",
+        "protoName": "mquery_model_ids",
+        "number": 7,
+        "repeated": true,
+        "kind": "string"
+      },
+      "webSearchModelIds": {
+        "jsonName": "webSearchModelIds",
+        "protoName": "web_search_model_ids",
+        "number": 8,
+        "repeated": true,
+        "kind": "string"
+      },
+      "commitMessageModelIds": {
+        "jsonName": "commitMessageModelIds",
+        "protoName": "commit_message_model_ids",
+        "number": 10,
+        "repeated": true,
+        "kind": "string"
+      },
+      "deprecatedModelIds": {
+        "jsonName": "deprecatedModelIds",
+        "protoName": "deprecated_model_ids",
+        "number": 9,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "message",
+          "messageType": "DeprecatedModelReroutingInfo"
+        }
+      },
+      "audioTranscriptionModelIds": {
+        "jsonName": "audioTranscriptionModelIds",
+        "protoName": "audio_transcription_model_ids",
+        "number": 11,
+        "repeated": true,
+        "kind": "string"
+      },
+      "battleModeModelSorts": {
+        "jsonName": "battleModeModelSorts",
+        "protoName": "battle_mode_model_sorts",
+        "number": 12,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "ModelSort"
+      },
+      "tieredModelIds": {
+        "jsonName": "tieredModelIds",
+        "protoName": "tiered_model_ids",
+        "number": 14,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "TieredModelConfig"
+      },
+      "experimentIds": {
+        "jsonName": "experimentIds",
+        "protoName": "experiment_ids",
+        "number": 13,
+        "repeated": true,
+        "kind": "int32"
+      },
+      "sharedModelExperiments": {
+        "jsonName": "sharedModelExperiments",
+        "protoName": "shared_model_experiments",
+        "number": 15,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "message",
+          "messageType": "ModelExperiments"
+        }
+      },
+      "groupedModels": {
+        "jsonName": "groupedModels",
+        "protoName": "grouped_models",
+        "number": 16,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "message",
+          "messageType": "ModelVariantList"
+        }
+      },
+      "musicGenerationModelIds": {
+        "jsonName": "musicGenerationModelIds",
+        "protoName": "music_generation_model_ids",
+        "number": 17,
+        "repeated": true,
+        "kind": "string"
+      },
+      "ttsModelIds": {
+        "jsonName": "ttsModelIds",
+        "protoName": "tts_model_ids",
+        "number": 18,
+        "repeated": true,
+        "kind": "string"
+      },
+      "modelModes": {
+        "jsonName": "modelModes",
+        "protoName": "model_modes",
+        "number": 19,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "ModelMode"
+      },
+      "modelUpgrades": {
+        "jsonName": "modelUpgrades",
+        "protoName": "model_upgrades",
+        "number": 20,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "ModelUpgrade"
+      }
+    },
+    "FilteredFlag": {
+      "name": {
+        "jsonName": "name",
+        "protoName": "name",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "reason": {
+        "jsonName": "reason",
+        "protoName": "reason",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "Flag": {
+      "name": {
+        "jsonName": "name",
+        "protoName": "name",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "boolValue": {
+        "jsonName": "boolValue",
+        "protoName": "bool_value",
+        "number": 2,
+        "repeated": false,
+        "kind": "bool",
+        "oneof": "value"
+      },
+      "floatValue": {
+        "jsonName": "floatValue",
+        "protoName": "float_value",
+        "number": 3,
+        "repeated": false,
+        "kind": "double",
+        "oneof": "value"
+      },
+      "intValue": {
+        "jsonName": "intValue",
+        "protoName": "int_value",
+        "number": 4,
+        "repeated": false,
+        "kind": "int64",
+        "oneof": "value"
+      },
+      "stringValue": {
+        "jsonName": "stringValue",
+        "protoName": "string_value",
+        "number": 5,
+        "repeated": false,
+        "kind": "string",
+        "oneof": "value"
+      },
+      "int32ListValue": {
+        "jsonName": "int32ListValue",
+        "protoName": "int32_list_value",
+        "number": 6,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "Int32List",
+        "oneof": "value"
+      },
+      "stringListValue": {
+        "jsonName": "stringListValue",
+        "protoName": "string_list_value",
+        "number": 7,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "StringList",
+        "oneof": "value"
+      },
+      "flagId": {
+        "jsonName": "flagId",
+        "protoName": "flag_id",
+        "number": 9,
+        "repeated": false,
+        "kind": "int32",
+        "oneof": "_flag_id"
+      }
+    },
+    "IconDetails": {
+      "uri": {
+        "jsonName": "uri",
+        "protoName": "uri",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "darkUri": {
+        "jsonName": "darkUri",
+        "protoName": "dark_uri",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "Int32List": {
+      "values": {
+        "jsonName": "values",
+        "protoName": "values",
+        "number": 1,
+        "repeated": true,
+        "kind": "int32"
+      }
+    },
+    "ListExperimentsResponse": {
+      "experimentIds": {
+        "jsonName": "experimentIds",
+        "protoName": "experiment_ids",
+        "number": 1,
+        "repeated": true,
+        "kind": "int32"
+      },
+      "flags": {
+        "jsonName": "flags",
+        "protoName": "flags",
+        "number": 2,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "Flag"
+      },
+      "filteredFlags": {
+        "jsonName": "filteredFlags",
+        "protoName": "filtered_flags",
+        "number": 3,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "FilteredFlag"
+      },
+      "debugString": {
+        "jsonName": "debugString",
+        "protoName": "debug_string",
+        "number": 4,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "ModelDetails": {
+      "displayName": {
+        "jsonName": "displayName",
+        "protoName": "display_name",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "supportsImages": {
+        "jsonName": "supportsImages",
+        "protoName": "supports_images",
+        "number": 2,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "supportsThinking": {
+        "jsonName": "supportsThinking",
+        "protoName": "supports_thinking",
+        "number": 3,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "thinkingBudget": {
+        "jsonName": "thinkingBudget",
+        "protoName": "thinking_budget",
+        "number": 4,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "minThinkingBudget": {
+        "jsonName": "minThinkingBudget",
+        "protoName": "min_thinking_budget",
+        "number": 5,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "recommended": {
+        "jsonName": "recommended",
+        "protoName": "recommended",
+        "number": 6,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "maxTokens": {
+        "jsonName": "maxTokens",
+        "protoName": "max_tokens",
+        "number": 7,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "maxOutputTokens": {
+        "jsonName": "maxOutputTokens",
+        "protoName": "max_output_tokens",
+        "number": 8,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "tokenizerType": {
+        "jsonName": "tokenizerType",
+        "protoName": "tokenizer_type",
+        "number": 9,
+        "repeated": false,
+        "kind": "string"
+      },
+      "quotaInfo": {
+        "jsonName": "quotaInfo",
+        "protoName": "quota_info",
+        "number": 10,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "QuotaInfo"
+      },
+      "betaWarningMessage": {
+        "jsonName": "betaWarningMessage",
+        "protoName": "beta_warning_message",
+        "number": 11,
+        "repeated": false,
+        "kind": "string"
+      },
+      "beta": {
+        "jsonName": "beta",
+        "protoName": "beta",
+        "number": 12,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "disabled": {
+        "jsonName": "disabled",
+        "protoName": "disabled",
+        "number": 13,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "description": {
+        "jsonName": "description",
+        "protoName": "description",
+        "number": 14,
+        "repeated": false,
+        "kind": "string"
+      },
+      "model": {
+        "jsonName": "model",
+        "protoName": "model",
+        "number": 15,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "Model",
+        "enumValues": {
+          "MODEL_UNSPECIFIED": 0,
+          "MODEL_CHAT_20706": 235,
+          "MODEL_CHAT_23310": 269,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH": 312,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING": 313,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING_TOOLS": 329,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE": 330,
+          "MODEL_GOOGLE_GEMINI_2_5_PRO": 246,
+          "MODEL_GOOGLE_GEMINI_2_5_PRO_EVAL": 331,
+          "MODEL_GOOGLE_GEMINI_FOR_GOOGLE_2_5_PRO": 327,
+          "MODEL_GOOGLE_GEMINI_NEMOSREEF": 328,
+          "MODEL_GOOGLE_GEMINI_2_5_FLASH_IMAGE_PREVIEW": 332,
+          "MODEL_GOOGLE_GEMINI_COMPUTER_USE_EXPERIMENTAL": 335,
+          "MODEL_GOOGLE_GEMINI_RAINSONG": 339,
+          "MODEL_GOOGLE_JARVIS_PROXY": 346,
+          "MODEL_GOOGLE_JARVIS_V4S": 349,
+          "MODEL_GOOGLE_GEMINI_TRAINING_POLICY": 323,
+          "MODEL_GOOGLE_GEMINI_EXAMPLE_GEMAX_SAMPLER": 354,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM": 326,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_TAB_FLASH_LITE": 344,
+          "MODEL_GOOGLE_GEMINI_INTERNAL_TAB_JUMP_FLASH_LITE": 345,
+          "MODEL_GOOGLE_GEMINI_HORIZONDAWN": 336,
+          "MODEL_GOOGLE_GEMINI_PUREPRISM": 337,
+          "MODEL_GOOGLE_GEMINI_GENTLEISLAND": 338,
+          "MODEL_GOOGLE_GEMINI_ORIONFIRE": 343,
+          "MODEL_GOOGLE_GEMINI_COSMICFORGE": 347,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER": 348,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER_THINKING_LOW": 352,
+          "MODEL_GOOGLE_GEMINI_RIFTRUNNER_THINKING_HIGH": 353,
+          "MODEL_GOOGLE_GEMINI_INFINITYJET": 350,
+          "MODEL_GOOGLE_GEMINI_INFINITYBLOOM": 351,
+          "MODEL_CLAUDE_4_SONNET": 281,
+          "MODEL_CLAUDE_4_SONNET_THINKING": 282,
+          "MODEL_CLAUDE_4_OPUS": 290,
+          "MODEL_CLAUDE_4_OPUS_THINKING": 291,
+          "MODEL_CLAUDE_4_5_SONNET": 333,
+          "MODEL_CLAUDE_4_5_SONNET_THINKING": 334,
+          "MODEL_CLAUDE_4_5_HAIKU": 340,
+          "MODEL_CLAUDE_4_5_HAIKU_THINKING": 341,
+          "MODEL_OPENAI_GPT_OSS_120B_MEDIUM": 342
+        },
+        "placeholderRange": {
+          "prefix": "MODEL_PLACEHOLDER_M",
+          "minEnum": 1000,
+          "maxEnum": 2650
+        },
+        "forbiddenEnums": [
+          0,
+          326,
+          1021
+        ]
+      },
+      "apiProvider": {
+        "jsonName": "apiProvider",
+        "protoName": "api_provider",
+        "number": 16,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "APIProvider",
+        "enumValues": {
+          "API_PROVIDER_UNSPECIFIED": 0,
+          "API_PROVIDER_INTERNAL": 1,
+          "API_PROVIDER_GOOGLE_VERTEX": 3,
+          "API_PROVIDER_GOOGLE_GEMINI": 24,
+          "API_PROVIDER_ANTHROPIC_VERTEX": 26,
+          "API_PROVIDER_GOOGLE_EVERGREEN": 30,
+          "API_PROVIDER_OPENAI_VERTEX": 31,
+          "API_PROVIDER_OPENAI_RESPONSES_VERTEX": 32
+        }
+      },
+      "modelProvider": {
+        "jsonName": "modelProvider",
+        "protoName": "model_provider",
+        "number": 17,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "ModelProvider",
+        "enumValues": {
+          "MODEL_PROVIDER_UNSPECIFIED": 0,
+          "MODEL_PROVIDER_ANTIGRAVITY": 1,
+          "MODEL_PROVIDER_OPENAI": 2,
+          "MODEL_PROVIDER_ANTHROPIC": 3,
+          "MODEL_PROVIDER_GOOGLE": 4,
+          "MODEL_PROVIDER_XAI": 5,
+          "MODEL_PROVIDER_DEEPSEEK": 6,
+          "MODEL_PROVIDER_GLM": 7,
+          "MODEL_PROVIDER_KIMI": 8
+        }
+      },
+      "supportsCumulativeContext": {
+        "jsonName": "supportsCumulativeContext",
+        "protoName": "supports_cumulative_context",
+        "number": 18,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "tabJumpPrintLineRange": {
+        "jsonName": "tabJumpPrintLineRange",
+        "protoName": "tab_jump_print_line_range",
+        "number": 19,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "supportsEstimateTokenCounter": {
+        "jsonName": "supportsEstimateTokenCounter",
+        "protoName": "supports_estimate_token_counter",
+        "number": 20,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "isInternal": {
+        "jsonName": "isInternal",
+        "protoName": "is_internal",
+        "number": 21,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "addCursorToFindReplaceTarget": {
+        "jsonName": "addCursorToFindReplaceTarget",
+        "protoName": "add_cursor_to_find_replace_target",
+        "number": 22,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "promptTemplaterType": {
+        "jsonName": "promptTemplaterType",
+        "protoName": "prompt_templater_type",
+        "number": 23,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "PromptTemplaterType",
+        "enumValues": {
+          "PROMPT_TEMPLATER_TYPE_UNSPECIFIED": 0,
+          "PROMPT_TEMPLATER_TYPE_LLAMA_2": 1,
+          "PROMPT_TEMPLATER_TYPE_LLAMA_3": 2,
+          "PROMPT_TEMPLATER_TYPE_CHATML": 3,
+          "PROMPT_TEMPLATER_TYPE_CHAT_TRANSCRIPT": 4,
+          "PROMPT_TEMPLATER_TYPE_DEEPSEEK_V2": 5,
+          "PROMPT_TEMPLATER_TYPE_DEEPSEEK_V3": 6
+        }
+      },
+      "toolFormatterType": {
+        "jsonName": "toolFormatterType",
+        "protoName": "tool_formatter_type",
+        "number": 24,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "ToolFormatterType",
+        "enumValues": {
+          "TOOL_FORMATTER_TYPE_UNSPECIFIED": 0,
+          "TOOL_FORMATTER_TYPE_LLAMA_3": 1,
+          "TOOL_FORMATTER_TYPE_HERMES": 2,
+          "TOOL_FORMATTER_TYPE_XML": 3,
+          "TOOL_FORMATTER_TYPE_CHAT_TRANSCRIPT": 4,
+          "TOOL_FORMATTER_TYPE_NONE": 5
+        }
+      },
+      "supportsRawThinking": {
+        "jsonName": "supportsRawThinking",
+        "protoName": "supports_raw_thinking",
+        "number": 25,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "supportsVideo": {
+        "jsonName": "supportsVideo",
+        "protoName": "supports_video",
+        "number": 26,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "supportsPdf": {
+        "jsonName": "supportsPdf",
+        "protoName": "supports_pdf",
+        "number": 27,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "requiresLeadInGeneration": {
+        "jsonName": "requiresLeadInGeneration",
+        "protoName": "requires_lead_in_generation",
+        "number": 28,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "tagTitle": {
+        "jsonName": "tagTitle",
+        "protoName": "tag_title",
+        "number": 29,
+        "repeated": false,
+        "kind": "string"
+      },
+      "tagDescription": {
+        "jsonName": "tagDescription",
+        "protoName": "tag_description",
+        "number": 30,
+        "repeated": false,
+        "kind": "string"
+      },
+      "requiresNoXmlToolExamples": {
+        "jsonName": "requiresNoXmlToolExamples",
+        "protoName": "requires_no_xml_tool_examples",
+        "number": 31,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "supportedMimeTypes": {
+        "jsonName": "supportedMimeTypes",
+        "protoName": "supported_mime_types",
+        "number": 32,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "bool"
+        }
+      },
+      "requiresImageOutputOutsideFunctionResponses": {
+        "jsonName": "requiresImageOutputOutsideFunctionResponses",
+        "protoName": "requires_image_output_outside_function_responses",
+        "number": 33,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "preview": {
+        "jsonName": "preview",
+        "protoName": "preview",
+        "number": 34,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "thinkingLevel": {
+        "jsonName": "thinkingLevel",
+        "protoName": "thinking_level",
+        "number": 35,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "toolResponseKey": {
+        "jsonName": "toolResponseKey",
+        "protoName": "tool_response_key",
+        "number": 36,
+        "repeated": false,
+        "kind": "string"
+      },
+      "modelExperiments": {
+        "jsonName": "modelExperiments",
+        "protoName": "model_experiments",
+        "number": 37,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "ModelExperiments"
+      },
+      "supportsThoughtCirculation": {
+        "jsonName": "supportsThoughtCirculation",
+        "protoName": "supports_thought_circulation",
+        "number": 38,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "vertexModelId": {
+        "jsonName": "vertexModelId",
+        "protoName": "vertex_model_id",
+        "number": 39,
+        "repeated": false,
+        "kind": "string"
+      },
+      "supportsDeferredToolLoading": {
+        "jsonName": "supportsDeferredToolLoading",
+        "protoName": "supports_deferred_tool_loading",
+        "number": 40,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "modelUrl": {
+        "jsonName": "modelUrl",
+        "protoName": "model_url",
+        "number": 41,
+        "repeated": false,
+        "kind": "string"
+      },
+      "supportsAdaptiveThinking": {
+        "jsonName": "supportsAdaptiveThinking",
+        "protoName": "supports_adaptive_thinking",
+        "number": 42,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "ignoreExperimentNames": {
+        "jsonName": "ignoreExperimentNames",
+        "protoName": "ignore_experiment_names",
+        "number": 43,
+        "repeated": true,
+        "kind": "string"
+      },
+      "beyondModelInfo": {
+        "jsonName": "beyondModelInfo",
+        "protoName": "beyond_model_info",
+        "number": 44,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "BeyondModelInfo"
+      },
+      "supportsModelInfoOverride": {
+        "jsonName": "supportsModelInfoOverride",
+        "protoName": "supports_model_info_override",
+        "number": 45,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "modelExperimentIds": {
+        "jsonName": "modelExperimentIds",
+        "protoName": "model_experiment_ids",
+        "number": 46,
+        "repeated": true,
+        "kind": "string"
+      },
+      "iconDetails": {
+        "jsonName": "iconDetails",
+        "protoName": "icon_details",
+        "number": 47,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "IconDetails"
+      },
+      "supportsMidConversationDeveloperInstructions": {
+        "jsonName": "supportsMidConversationDeveloperInstructions",
+        "protoName": "supports_mid_conversation_developer_instructions",
+        "number": 48,
+        "repeated": false,
+        "kind": "bool"
+      }
+    },
+    "ModelExperiments": {
+      "experiments": {
+        "jsonName": "experiments",
+        "protoName": "experiments",
+        "number": 1,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "message",
+          "messageType": "ExperimentValue"
+        }
+      }
+    },
+    "ModelGroup": {
+      "displayName": {
+        "jsonName": "displayName",
+        "protoName": "display_name",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "modelIds": {
+        "jsonName": "modelIds",
+        "protoName": "model_ids",
+        "number": 2,
+        "repeated": true,
+        "kind": "string"
+      }
+    },
+    "ModelSort": {
+      "displayName": {
+        "jsonName": "displayName",
+        "protoName": "display_name",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "groups": {
+        "jsonName": "groups",
+        "protoName": "groups",
+        "number": 2,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "ModelGroup"
+      }
+    },
+    "ModelVariantList": {
+      "displayName": {
+        "jsonName": "displayName",
+        "protoName": "display_name",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "supportedThinkingLevels": {
+        "jsonName": "supportedThinkingLevels",
+        "protoName": "supported_thinking_levels",
+        "number": 2,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "SupportedThinkingLevel"
+      },
+      "defaultThinkingSuffix": {
+        "jsonName": "defaultThinkingSuffix",
+        "protoName": "default_thinking_suffix",
+        "number": 3,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "QuotaInfo": {
+      "remainingFraction": {
+        "jsonName": "remainingFraction",
+        "protoName": "remaining_fraction",
+        "number": 1,
+        "repeated": false,
+        "kind": "float"
+      },
+      "resetTime": {
+        "jsonName": "resetTime",
+        "protoName": "reset_time",
+        "number": 2,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "Timestamp"
+      }
+    },
+    "QuotaSummaryBankedReset": {
+      "resetId": {
+        "jsonName": "resetId",
+        "protoName": "reset_id",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "displayLabel": {
+        "jsonName": "displayLabel",
+        "protoName": "display_label",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      },
+      "expireTime": {
+        "jsonName": "expireTime",
+        "protoName": "expire_time",
+        "number": 3,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "Timestamp"
+      },
+      "claimable": {
+        "jsonName": "claimable",
+        "protoName": "claimable",
+        "number": 4,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "ineligibleReason": {
+        "jsonName": "ineligibleReason",
+        "protoName": "ineligible_reason",
+        "number": 5,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "QuotaSummaryBankedResetIneligibleReason",
+        "enumValues": {
+          "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_UNSPECIFIED": 0,
+          "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_USAGE_BELOW_THRESHOLD": 1,
+          "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_PLAN_MANAGER_ONLY": 2
+        }
+      },
+      "remainingCount": {
+        "jsonName": "remainingCount",
+        "protoName": "remaining_count",
+        "number": 6,
+        "repeated": false,
+        "kind": "int32"
+      },
+      "bucketIds": {
+        "jsonName": "bucketIds",
+        "protoName": "bucket_ids",
+        "number": 7,
+        "repeated": true,
+        "kind": "string"
+      }
+    },
+    "QuotaSummaryBucket": {
+      "bucketId": {
+        "jsonName": "bucketId",
+        "protoName": "bucket_id",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "displayName": {
+        "jsonName": "displayName",
+        "protoName": "display_name",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      },
+      "description": {
+        "jsonName": "description",
+        "protoName": "description",
+        "number": 7,
+        "repeated": false,
+        "kind": "string"
+      },
+      "window": {
+        "jsonName": "window",
+        "protoName": "window",
+        "number": 3,
+        "repeated": false,
+        "kind": "string"
+      },
+      "remainingFraction": {
+        "jsonName": "remainingFraction",
+        "protoName": "remaining_fraction",
+        "number": 4,
+        "repeated": false,
+        "kind": "float",
+        "oneof": "remaining"
+      },
+      "remainingAmount": {
+        "jsonName": "remainingAmount",
+        "protoName": "remaining_amount",
+        "number": 5,
+        "repeated": false,
+        "kind": "int64",
+        "oneof": "remaining"
+      },
+      "disabled": {
+        "jsonName": "disabled",
+        "protoName": "disabled",
+        "number": 8,
+        "repeated": false,
+        "kind": "bool"
+      },
+      "resetTime": {
+        "jsonName": "resetTime",
+        "protoName": "reset_time",
+        "number": 6,
+        "repeated": false,
+        "kind": "message",
+        "messageType": "Timestamp"
+      }
+    },
+    "QuotaSummaryGroup": {
+      "displayName": {
+        "jsonName": "displayName",
+        "protoName": "display_name",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      },
+      "description": {
+        "jsonName": "description",
+        "protoName": "description",
+        "number": 3,
+        "repeated": false,
+        "kind": "string"
+      },
+      "buckets": {
+        "jsonName": "buckets",
+        "protoName": "buckets",
+        "number": 1,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "QuotaSummaryBucket"
+      }
+    },
+    "QuotaSummaryModelAvailability": {
+      "state": {
+        "jsonName": "state",
+        "protoName": "state",
+        "number": 1,
+        "repeated": false,
+        "kind": "enum",
+        "messageType": "ModelAvailabilityState",
+        "enumValues": {
+          "MODEL_AVAILABILITY_STATE_UNSPECIFIED": 0,
+          "MODEL_AVAILABILITY_STATE_OPERATIONAL": 1,
+          "MODEL_AVAILABILITY_STATE_HIGH_TRAFFIC": 2,
+          "MODEL_AVAILABILITY_STATE_CONGESTED": 3
+        }
+      },
+      "explanation": {
+        "jsonName": "explanation",
+        "protoName": "explanation",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "RetrieveUserQuotaSummaryResponse": {
+      "buckets": {
+        "jsonName": "buckets",
+        "protoName": "buckets",
+        "number": 1,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "QuotaSummaryBucket"
+      },
+      "groups": {
+        "jsonName": "groups",
+        "protoName": "groups",
+        "number": 2,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "QuotaSummaryGroup"
+      },
+      "description": {
+        "jsonName": "description",
+        "protoName": "description",
+        "number": 3,
+        "repeated": false,
+        "kind": "string"
+      },
+      "modelAvailabilities": {
+        "jsonName": "modelAvailabilities",
+        "protoName": "model_availabilities",
+        "number": 4,
+        "repeated": false,
+        "kind": "map",
+        "mapKey": "string",
+        "mapValue": {
+          "kind": "message",
+          "messageType": "QuotaSummaryModelAvailability"
+        }
+      },
+      "bankedResets": {
+        "jsonName": "bankedResets",
+        "protoName": "banked_resets",
+        "number": 5,
+        "repeated": true,
+        "kind": "message",
+        "messageType": "QuotaSummaryBankedReset"
+      }
+    },
+    "StringList": {
+      "values": {
+        "jsonName": "values",
+        "protoName": "values",
+        "number": 1,
+        "repeated": true,
+        "kind": "string"
+      }
+    },
+    "SupportedThinkingLevel": {
+      "thinkingSuffix": {
+        "jsonName": "thinkingSuffix",
+        "protoName": "thinking_suffix",
+        "number": 1,
+        "repeated": false,
+        "kind": "string"
+      },
+      "thinkingDisplayName": {
+        "jsonName": "thinkingDisplayName",
+        "protoName": "thinking_display_name",
+        "number": 2,
+        "repeated": false,
+        "kind": "string"
+      }
+    },
+    "TieredModelConfig": {
+      "flashLite": {
+        "jsonName": "flashLite",
+        "protoName": "flash_lite",
+        "number": 1,
+        "repeated": true,
+        "kind": "string"
+      },
+      "flash": {
+        "jsonName": "flash",
+        "protoName": "flash",
+        "number": 2,
+        "repeated": true,
+        "kind": "string"
+      },
+      "pro": {
+        "jsonName": "pro",
+        "protoName": "pro",
+        "number": 3,
+        "repeated": true,
+        "kind": "string"
+      }
+    }
+  }
+}

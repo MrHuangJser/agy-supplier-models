@@ -149,7 +149,7 @@ function createMockCodec(overrides = {}) {
         model: entry.enumName,
         displayName: `${label}${effortSuffix}`,
         apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
-        modelProvider: exposeToSubagent ? 'MODEL_PROVIDER_GOOGLE' : 'MODEL_PROVIDER_UNKNOWN',
+        modelProvider: 'MODEL_PROVIDER_GOOGLE',
         maxTokens: entry.meta?.contextWindow ?? 200000,
         maxOutputTokens: entry.meta?.maxOutputTokens ?? 16384,
         supportsImages: entry.meta?.supportsImages ?? true,
@@ -475,9 +475,9 @@ describe('ccpa_hybrid_server', () => {
             },
           ],
           tieredModelIds: {
-            flashLite: 'google::gemini-2.5-flash',
-            flash: 'google::gemini-2.5-flash',
-            pro: 'google::gemini-3-pro',
+            flashLite: ['google::gemini-2.5-flash'],
+            flash: ['google::gemini-2.5-flash'],
+            pro: ['google::gemini-3-pro'],
           },
         }))
         return
@@ -495,8 +495,8 @@ describe('ccpa_hybrid_server', () => {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
           flags: [
-            { name: 'enable-subagent-dropdown-models', boolValue: false, extraField: 'keep-me' },
-            { name: 'native-swarm-suggested-models', jsonValue: JSON.stringify(['google::gemini-3-pro']) },
+            { name: 'enable-subagent-dropdown-models', boolValue: false },
+            { name: 'native-swarm-suggested-models', stringValue: JSON.stringify(['google::gemini-3-pro']) },
           ],
         }))
         return
@@ -612,9 +612,9 @@ describe('ccpa_hybrid_server', () => {
     ])
 
     // Tiered override resolved bare ref to defaultEffort ('max') variant and preserved flashLite & pro
-    assert.equal(fetched.json.tieredModelIds.flashLite, 'google::gemini-2.5-flash')
-    assert.equal(fetched.json.tieredModelIds.flash, 'deepseek-v4.1-flash-1214-max')
-    assert.equal(fetched.json.tieredModelIds.pro, 'google::gemini-3-pro')
+    assert.deepEqual(fetched.json.tieredModelIds.flashLite, ['google::gemini-2.5-flash'])
+    assert.deepEqual(fetched.json.tieredModelIds.flash, ['deepseek-v4.1-flash-1214-max'])
+    assert.deepEqual(fetched.json.tieredModelIds.pro, ['google::gemini-3-pro'])
 
     // Calling fetchAvailableModels a second time must keep groups[0] deduplicated without stale groups
     const fetched2 = await httpRequest(`${hybrid.url}/v1internal:fetchAvailableModels`, {
@@ -671,9 +671,8 @@ describe('ccpa_hybrid_server', () => {
     assert.equal(exp.status, 200)
     const subagentFlag = exp.json.flags.find(f => f.name === 'enable-subagent-dropdown-models')
     assert.equal(subagentFlag.boolValue, true)
-    assert.equal(subagentFlag.extraField, 'keep-me')
     const swarmFlag = exp.json.flags.find(f => f.name === 'native-swarm-suggested-models')
-    assert.deepEqual(JSON.parse(swarmFlag.jsonValue), [
+    assert.deepEqual(JSON.parse(swarmFlag.stringValue), [
       'google::gemini-3-pro',
       'kimi-k2.5-high',
     ])

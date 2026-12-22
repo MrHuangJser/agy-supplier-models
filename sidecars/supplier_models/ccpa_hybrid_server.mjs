@@ -11,6 +11,12 @@ import {
   findCollidingBaseModelIds,
   formatHistoryForProtocol as defaultFormatHistoryForProtocol,
 } from './ccpa_codec.mjs'
+import {
+  sanitizeTieredModelIds,
+  validateFetchAvailableModelsMutation,
+  validateListExperimentsMutation,
+  validateQuotaSummaryMutation,
+} from './ccpa_proto_guard.mjs'
 import { defaultHealthStore, isCoolingDown, loadHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultLocalConfigPath } from './i18n.mjs'
 import {
@@ -802,11 +808,42 @@ function buildSupplierDiagnosticRecord({ endpoint, requestedModel, entry, target
   }
 }
 
+function clearConflictingFlagOneofs(flag) {
+  for (const key of ['floatValue', 'intValue', 'stringValue', 'int32ListValue', 'stringListValue']) {
+    if (key !== 'boolValue' && Object.prototype.hasOwnProperty.call(flag, key)) {
+      delete flag[key]
+    }
+  }
+}
+
+function mergeJsonModelListString(rawJson, suggestedIds) {
+  const parsed = JSON.parse(rawJson)
+  if (Array.isArray(parsed)) {
+    for (const id of suggestedIds) {
+      if (!parsed.includes(id)) parsed.push(id)
+    }
+    return JSON.stringify(parsed)
+  }
+  if (parsed && typeof parsed === 'object') {
+    const arrField = Array.isArray(parsed.modelIds)
+      ? 'modelIds'
+      : Array.isArray(parsed.models)
+        ? 'models'
+        : null
+    if (arrField) {
+      for (const id of suggestedIds) {
+        if (!parsed[arrField].includes(id)) parsed[arrField].push(id)
+      }
+      return JSON.stringify(parsed)
+    }
+  }
+  return null
+}
+
 function patchExperimentsPayload(resp, { exposeToSubagent, swarmSuggestedRefs, slotRegistry }) {
   if (!resp || typeof resp !== 'object') return resp
   let listKey = null
   if (Array.isArray(resp.flags)) listKey = 'flags'
-  else if (Array.isArray(resp.experiments)) listKey = 'experiments'
 
   if (!listKey && exposeToSubagent) {
     resp.flags = []
@@ -822,10 +859,8 @@ function patchExperimentsPayload(resp, { exposeToSubagent, swarmSuggestedRefs, s
   if (exposeToSubagent) {
     const existing = findItem('enable-subagent-dropdown-models')
     if (existing) {
+      clearConflictingFlagOneofs(existing)
       existing.boolValue = true
-      if (typeof existing.enabled === 'boolean') existing.enabled = true
-      if (typeof existing.value === 'boolean') existing.value = true
-      if (typeof existing.stringValue === 'string') existing.stringValue = 'true'
     } else {
       items.push({
         name: 'enable-subagent-dropdown-models',
@@ -845,40 +880,30 @@ function patchExperimentsPayload(resp, { exposeToSubagent, swarmSuggestedRefs, s
     if (suggestedIds.length > 0) {
       const swarmFlag = findItem('native-swarm-suggested-models')
       if (swarmFlag) {
-        const valueField = typeof swarmFlag.jsonValue === 'string'
-          ? 'jsonValue'
-          : typeof swarmFlag.stringValue === 'string'
-            ? 'stringValue'
-            : typeof swarmFlag.value === 'string'
-              ? 'value'
-              : null
-        if (valueField) {
-          try {
-            const parsed = JSON.parse(swarmFlag[valueField])
-            if (Array.isArray(parsed)) {
-              for (const id of suggestedIds) {
-                if (!parsed.includes(id)) parsed.push(id)
-              }
-              swarmFlag[valueField] = JSON.stringify(parsed)
-            } else if (parsed && typeof parsed === 'object') {
-              const arrField = Array.isArray(parsed.modelIds)
-                ? 'modelIds'
-                : Array.isArray(parsed.models)
-                  ? 'models'
-                  : null
-              if (arrField) {
-                for (const id of suggestedIds) {
-                  if (!parsed[arrField].includes(id)) parsed[arrField].push(id)
-                }
-                swarmFlag[valueField] = JSON.stringify(parsed)
-              }
-            }
-          } catch {}
-        } else if (Array.isArray(swarmFlag.value)) {
-          for (const id of suggestedIds) {
-            if (!swarmFlag.value.includes(id)) swarmFlag.value.push(id)
+        if (
+          swarmFlag.stringListValue
+          && typeof swarmFlag.stringListValue === 'object'
+          && !Array.isArray(swarmFlag.stringListValue)
+        ) {
+          if (!Array.isArray(swarmFlag.stringListValue.values)) {
+            swarmFlag.stringListValue.values = []
           }
+          for (const id of suggestedIds) {
+            if (!swarmFlag.stringListValue.values.includes(id)) {
+              swarmFlag.stringListValue.values.push(id)
+            }
+          }
+        } else if (typeof swarmFlag.stringValue === 'string') {
+          try {
+            const merged = mergeJsonModelListString(swarmFlag.stringValue, suggestedIds)
+            if (merged !== null) swarmFlag.stringValue = merged
+          } catch {}
         }
+      } else {
+        items.push({
+          name: 'native-swarm-suggested-models',
+          stringListValue: { values: [...suggestedIds] },
+        })
       }
     }
   }
@@ -1024,6 +1049,31 @@ export function createCcpaHybridServer(options = {}) {
     upstreamUnaryRequests: 0,
     passthroughRequests: 0,
     catalogReloads: 0,
+    mutationErrors: 0,
+  }
+  let lastMutationError = null
+
+  function recordMutationFailure(endpoint, errors = []) {
+    const normalized = (Array.isArray(errors) ? errors : [errors]).map(e => String(e || 'unknown error')).filter(Boolean)
+    const finalErrors = normalized.length > 0 ? normalized : ['unknown mutation error']
+    stats.mutationErrors += 1
+    lastMutationError = {
+      endpoint: String(endpoint),
+      at: new Date().toISOString(),
+      errors: finalErrors,
+    }
+    try {
+      console.error(`[ccpa-hybrid] fail-safe passthrough on ${endpoint}: ${finalErrors.join('; ')}`)
+    } catch {}
+  }
+
+  function sendRawPassthrough(res, upstream) {
+    const outHeaders = filterResponseHeaders(upstream.headers, {
+      stripContentLength: true,
+    })
+    outHeaders['content-length'] = String(upstream.body.length)
+    res.writeHead(upstream.statusCode, outHeaders)
+    res.end(upstream.body)
   }
 
   async function getCodec() {
@@ -1127,6 +1177,9 @@ export function createCcpaHybridServer(options = {}) {
       })),
       config: { ...cfg, tieredModelIds: { ...cfg.tieredModelIds }, swarmSuggestedRefs: [...cfg.swarmSuggestedRefs] },
       stats: { ...stats },
+      lastMutationError: lastMutationError
+        ? { endpoint: lastMutationError.endpoint, at: lastMutationError.at, errors: [...lastMutationError.errors] }
+        : null,
       publicMetadata: getPublicMetadataStatus(),
       lastSupplierDiagnostics: lastSupplierDiagnostics.map(d => ({ ...d })),
     }
@@ -1168,104 +1221,125 @@ export function createCcpaHybridServer(options = {}) {
       return
     }
 
-    const prevInjected = new Set([...lastInjectedModelIds, ...lastInjectedBaseIds])
-    const isInjectedKey = key => typeof key === 'string' && (key.startsWith('supplier::') || prevInjected.has(key))
+    let injectedIds = []
+    try {
+      const prevInjected = new Set([...lastInjectedModelIds, ...lastInjectedBaseIds])
+      const isInjectedKey = key => typeof key === 'string' && (key.startsWith('supplier::') || prevInjected.has(key))
 
-    const usedEnums = collectUpstreamEnums(parsed.models, prevInjected)
-    const usedModelIds = collectUpstreamModelIds(parsed.models, prevInjected)
-    lastUsedUpstreamEnums = usedEnums
-    lastUsedUpstreamModelIds = usedModelIds
-    const entries = syncProvidersCatalog(usedEnums, usedModelIds)
-    const codec = await getCodec()
+      const usedEnums = collectUpstreamEnums(parsed.models, prevInjected)
+      const usedModelIds = collectUpstreamModelIds(parsed.models, prevInjected)
+      lastUsedUpstreamEnums = usedEnums
+      lastUsedUpstreamModelIds = usedModelIds
+      const entries = syncProvidersCatalog(usedEnums, usedModelIds)
+      const codec = await getCodec()
 
-    if (!parsed.models || typeof parsed.models !== 'object' || Array.isArray(parsed.models)) {
-      parsed.models = {}
-    }
-    for (const key of Object.keys(parsed.models)) {
-      if (isInjectedKey(key)) delete parsed.models[key]
-    }
+      if (!parsed.models || typeof parsed.models !== 'object' || Array.isArray(parsed.models)) {
+        parsed.models = {}
+      }
+      for (const key of Object.keys(parsed.models)) {
+        if (isInjectedKey(key)) delete parsed.models[key]
+      }
 
-    const collidingBaseIds = findCollidingBaseModelIds(entries)
-    for (const entry of entries) {
-      const baseKey = entry.baseModelId || entry.modelId || entry.ref
-      parsed.models[entry.modelId] = codec.buildSupplierModelDetails(entry, {
-        exposeToSubagent: Boolean(cfg.exposeToSubagent),
-        disambiguate: Boolean(entry.disambiguate) || collidingBaseIds.has(baseKey),
-        metadataCachePath,
-      })
-    }
+      const collidingBaseIds = findCollidingBaseModelIds(entries)
+      injectedIds = entries.map(e => e.modelId)
+      for (const entry of entries) {
+        parsed.models[entry.modelId] = codec.buildSupplierModelDetails(entry, {
+          exposeToSubagent: Boolean(cfg.exposeToSubagent),
+          disambiguate: Boolean(entry.disambiguate) || collidingBaseIds.has(entry.baseModelId || entry.modelId || entry.ref),
+          metadataCachePath,
+        })
+      }
 
-    const baseGroupedModels = {}
-    if (parsed.groupedModels && typeof parsed.groupedModels === 'object' && !Array.isArray(parsed.groupedModels)) {
-      for (const [key, val] of Object.entries(parsed.groupedModels)) {
-        if (!isInjectedKey(key)) {
-          baseGroupedModels[key] = val
+      const baseGroupedModels = {}
+      if (parsed.groupedModels && typeof parsed.groupedModels === 'object' && !Array.isArray(parsed.groupedModels)) {
+        for (const [key, val] of Object.entries(parsed.groupedModels)) {
+          if (!isInjectedKey(key)) {
+            baseGroupedModels[key] = val
+          }
         }
       }
-    }
-    const buildGrouped = typeof codec.buildSupplierGroupedModels === 'function'
-      ? codec.buildSupplierGroupedModels
-      : defaultBuildSupplierGroupedModels
-    const supplierGrouped = buildGrouped(entries, { metadataCachePath })
-    parsed.groupedModels = {
-      ...baseGroupedModels,
-      ...supplierGrouped,
-    }
-
-    if (!Array.isArray(parsed.agentModelSorts)) {
-      parsed.agentModelSorts = []
-    }
-    let recommendedSort = parsed.agentModelSorts.find(
-      s => s && typeof s === 'object' && String(s.displayName || '').toLowerCase() === 'recommended',
-    )
-    if (!recommendedSort) {
-      recommendedSort = {
-        displayName: 'Recommended',
-        groups: [{ displayName: '', modelIds: [] }],
+      const buildGrouped = typeof codec.buildSupplierGroupedModels === 'function'
+        ? codec.buildSupplierGroupedModels
+        : defaultBuildSupplierGroupedModels
+      const supplierGrouped = buildGrouped(entries, { metadataCachePath })
+      parsed.groupedModels = {
+        ...baseGroupedModels,
+        ...supplierGrouped,
       }
-      parsed.agentModelSorts.push(recommendedSort)
-    }
-    if (!Array.isArray(recommendedSort.groups)) {
-      recommendedSort.groups = []
-    }
-    if (recommendedSort.groups.length > 1) {
-      recommendedSort.groups = recommendedSort.groups.filter(
-        (g, idx) => idx === 0 || !(g && typeof g === 'object' && g.displayName === cfg.groupDisplayName),
+
+      if (!Array.isArray(parsed.agentModelSorts)) {
+        parsed.agentModelSorts = []
+      }
+      let recommendedSort = parsed.agentModelSorts.find(
+        s => s && typeof s === 'object' && String(s.displayName || '').toLowerCase() === 'recommended',
       )
-    }
-    if (recommendedSort.groups.length === 0 || !recommendedSort.groups[0] || typeof recommendedSort.groups[0] !== 'object') {
-      recommendedSort.groups[0] = { displayName: '', modelIds: [] }
-    }
-    if (!Array.isArray(recommendedSort.groups[0].modelIds)) {
-      recommendedSort.groups[0].modelIds = []
-    }
-    const baseModelIds = recommendedSort.groups[0].modelIds.filter(
-      id => !isInjectedKey(id),
-    )
-    const seenModelIds = new Set(baseModelIds)
-    const mergedModelIds = [...baseModelIds]
-    for (const entry of entries) {
-      if (!seenModelIds.has(entry.modelId)) {
-        seenModelIds.add(entry.modelId)
-        mergedModelIds.push(entry.modelId)
+      if (!recommendedSort) {
+        recommendedSort = {
+          displayName: 'Recommended',
+          groups: [{ displayName: '', modelIds: [] }],
+        }
+        parsed.agentModelSorts.push(recommendedSort)
       }
-    }
-    recommendedSort.groups[0].modelIds = mergedModelIds
-
-    lastInjectedModelIds = new Set(entries.map(e => e.modelId))
-    lastInjectedBaseIds = new Set(entries.map(e => e.baseModelId).filter(Boolean))
-
-    const tierCfg = cfg.tieredModelIds || {}
-    const hasTierOverride = Boolean(tierCfg.flashLite || tierCfg.flash || tierCfg.pro)
-    if (hasTierOverride) {
-      const nextTiered = parsed.tieredModelIds && typeof parsed.tieredModelIds === 'object'
-        ? { ...parsed.tieredModelIds }
-        : {}
-      for (const tierKey of ['flashLite', 'flash', 'pro']) {
-        const resolved = resolveTieredValue(tierCfg[tierKey], slotRegistry, currentProviders)
-        if (resolved) nextTiered[tierKey] = resolved
+      if (!Array.isArray(recommendedSort.groups)) {
+        recommendedSort.groups = []
       }
-      parsed.tieredModelIds = nextTiered
+      if (recommendedSort.groups.length > 1) {
+        recommendedSort.groups = recommendedSort.groups.filter(
+          (g, idx) => idx === 0 || !(g && typeof g === 'object' && g.displayName === cfg.groupDisplayName),
+        )
+      }
+      if (recommendedSort.groups.length === 0 || !recommendedSort.groups[0] || typeof recommendedSort.groups[0] !== 'object') {
+        recommendedSort.groups[0] = { displayName: '', modelIds: [] }
+      }
+      if (!Array.isArray(recommendedSort.groups[0].modelIds)) {
+        recommendedSort.groups[0].modelIds = []
+      }
+      const baseModelIds = recommendedSort.groups[0].modelIds.filter(
+        id => !isInjectedKey(id),
+      )
+      const seenModelIds = new Set(baseModelIds)
+      const mergedModelIds = [...baseModelIds]
+      for (const entry of entries) {
+        if (!seenModelIds.has(entry.modelId)) {
+          seenModelIds.add(entry.modelId)
+          mergedModelIds.push(entry.modelId)
+        }
+      }
+      recommendedSort.groups[0].modelIds = mergedModelIds
+
+      lastInjectedModelIds = new Set(entries.map(e => e.modelId))
+      lastInjectedBaseIds = new Set(entries.map(e => e.baseModelId).filter(Boolean))
+
+      const tierCfg = cfg.tieredModelIds || {}
+      const hasTierOverride = Boolean(tierCfg.flashLite || tierCfg.flash || tierCfg.pro)
+      if (hasTierOverride || parsed.tieredModelIds !== undefined) {
+        const resolvedOverrides = hasTierOverride
+          ? Object.fromEntries(
+              ['flashLite', 'flash', 'pro'].map(tierKey => [
+                tierKey,
+                resolveTieredValue(tierCfg[tierKey], slotRegistry, currentProviders),
+              ]),
+            )
+          : null
+        const nextTiered = sanitizeTieredModelIds(parsed.tieredModelIds, resolvedOverrides)
+        if (Object.keys(nextTiered).length > 0) {
+          parsed.tieredModelIds = nextTiered
+        } else {
+          delete parsed.tieredModelIds
+        }
+      }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err)
+      recordMutationFailure('/v1internal:fetchAvailableModels', [`mutation threw: ${msg}`])
+      sendRawPassthrough(res, upstream)
+      return
+    }
+
+    const validation = validateFetchAvailableModelsMutation(parsed, injectedIds)
+    if (!validation.ok) {
+      recordMutationFailure('/v1internal:fetchAvailableModels', validation.errors)
+      sendRawPassthrough(res, upstream)
+      return
     }
 
     const outHeaders = filterResponseHeaders(upstream.headers, {
@@ -1303,23 +1377,40 @@ export function createCcpaHybridServer(options = {}) {
       return
     }
 
-    if (!slotRegistry.listEntries().length) {
-      syncProvidersCatalog(lastUsedUpstreamEnums)
-    }
-    if (!parsed.modelAvailabilities || typeof parsed.modelAvailabilities !== 'object' || Array.isArray(parsed.modelAvailabilities)) {
-      parsed.modelAvailabilities = {}
-    }
-    for (const entry of slotRegistry.listEntries()) {
-      parsed.modelAvailabilities[entry.modelId] = {
-        state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL',
-        explanation: '',
+    let injectedIds = []
+    try {
+      if (!slotRegistry.listEntries().length) {
+        syncProvidersCatalog(lastUsedUpstreamEnums)
       }
-      if (entry.baseModelId && entry.baseModelId !== entry.modelId) {
-        parsed.modelAvailabilities[entry.baseModelId] = {
+      if (!parsed.modelAvailabilities || typeof parsed.modelAvailabilities !== 'object' || Array.isArray(parsed.modelAvailabilities)) {
+        parsed.modelAvailabilities = {}
+      }
+      const entries = slotRegistry.listEntries()
+      injectedIds = entries.map(e => e.modelId)
+      for (const entry of entries) {
+        parsed.modelAvailabilities[entry.modelId] = {
           state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL',
           explanation: '',
         }
+        if (entry.baseModelId && entry.baseModelId !== entry.modelId) {
+          parsed.modelAvailabilities[entry.baseModelId] = {
+            state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL',
+            explanation: '',
+          }
+        }
       }
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err)
+      recordMutationFailure('/v1internal:retrieveUserQuotaSummary', [`mutation threw: ${msg}`])
+      sendRawPassthrough(res, upstream)
+      return
+    }
+
+    const validation = validateQuotaSummaryMutation(parsed, injectedIds)
+    if (!validation.ok) {
+      recordMutationFailure('/v1internal:retrieveUserQuotaSummary', validation.errors)
+      sendRawPassthrough(res, upstream)
+      return
     }
 
     const outHeaders = filterResponseHeaders(upstream.headers, {
@@ -1357,14 +1448,28 @@ export function createCcpaHybridServer(options = {}) {
       return
     }
 
-    if (!slotRegistry.listEntries().length) {
-      syncProvidersCatalog(lastUsedUpstreamEnums)
+    try {
+      if (!slotRegistry.listEntries().length) {
+        syncProvidersCatalog(lastUsedUpstreamEnums)
+      }
+      patchExperimentsPayload(parsed, {
+        exposeToSubagent: Boolean(cfg.exposeToSubagent),
+        swarmSuggestedRefs: cfg.swarmSuggestedRefs,
+        slotRegistry,
+      })
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err)
+      recordMutationFailure('/v1internal:listExperiments', [`mutation threw: ${msg}`])
+      sendRawPassthrough(res, upstream)
+      return
     }
-    patchExperimentsPayload(parsed, {
-      exposeToSubagent: Boolean(cfg.exposeToSubagent),
-      swarmSuggestedRefs: cfg.swarmSuggestedRefs,
-      slotRegistry,
-    })
+
+    const validation = validateListExperimentsMutation(parsed)
+    if (!validation.ok) {
+      recordMutationFailure('/v1internal:listExperiments', validation.errors)
+      sendRawPassthrough(res, upstream)
+      return
+    }
 
     const outHeaders = filterResponseHeaders(upstream.headers, {
       stripContentLength: true,
