@@ -997,8 +997,12 @@ export function createHybridController({
           : (typeof daemonMod.getLaunchdStatus === 'function' ? await daemonMod.getLaunchdStatus() : null)
       } catch {}
       if (daemonStatus?.loaded || daemonStatus?.installed) {
-        if (process.platform === 'darwin' && typeof daemonMod.installLaunchAgent === 'function') {
-          try { await daemonMod.installLaunchAgent({ port: cfg.port }) } catch {}
+        if (process.platform === 'darwin') {
+          if (typeof daemonMod.ensureBackgroundDaemonInstalled === 'function') {
+            try { await daemonMod.ensureBackgroundDaemonInstalled({ port: cfg.port }) } catch {}
+          } else if (typeof daemonMod.installLaunchAgent === 'function') {
+            try { await daemonMod.installLaunchAgent({ port: cfg.port }) } catch {}
+          }
         } else {
           if (typeof daemonMod.uninstallBackgroundDaemon === 'function') {
             try { await daemonMod.uninstallBackgroundDaemon() } catch {}
@@ -1011,22 +1015,29 @@ export function createHybridController({
     }
     const synced = await syncServer({ serverMod, daemonMod, cfg })
     if (portChanged && synced.running) {
+      let shellRes = null
+      let act = null
       if (cfg.autoBootstrap !== false) {
         if (typeof daemonMod?.ensureShellCloudCodeUrl === 'function') {
-          try { await daemonMod.ensureShellCloudCodeUrl(synced.port) } catch {}
+          try { shellRes = await daemonMod.ensureShellCloudCodeUrl(synced.port) } catch {}
         } else if (typeof daemonMod?.ensureZshrcCloudCodeUrl === 'function') {
-          try { await daemonMod.ensureZshrcCloudCodeUrl(synced.port) } catch {}
+          try { shellRes = await daemonMod.ensureZshrcCloudCodeUrl(synced.port) } catch {}
         }
       }
       if (typeof daemonMod?.activateNativeCloudCodeUrl === 'function') {
         try {
-          await daemonMod.activateNativeCloudCodeUrl(synced.port, {
+          act = await daemonMod.activateNativeCloudCodeUrl(synced.port, {
             lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
             csrfToken: env?.ANTIGRAVITY_CSRF_TOKEN,
             fetchImpl,
             env,
           })
         } catch {}
+      }
+      lastBootstrap = {
+        ...(lastBootstrap || {}),
+        ...(shellRes ? { shellConfigured: Boolean(shellRes.ok) } : {}),
+        ...(act ? { liveActivated: Boolean(act.ok) } : {}),
       }
     }
     const reload = synced.running ? await notifyReload(synced.port) : { ok: false, skipped: true }

@@ -394,6 +394,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.equal(badPortRes.ok, false)
     assert.equal(badPortRes.error, 'invalid_port')
     daemonAlive = false
+    launchdInstalled = false
     const portChangedRes = await controller.updateConfig({ port: 38110 })
     assert.equal(portChangedRes.ok, true)
     assert.equal(portChangedRes.port, 38110)
@@ -829,5 +830,170 @@ console.log(JSON.stringify({ ok: res.ok, mode: res.mode, checks }));`,
     assert.equal(refreshed.nativeRefresh.refreshed, true)
     assert.equal(activateCalls, 1)
     assert.equal(fallbackRefreshCalls, 0)
+  })
+
+  it('surfaces in-process startError (EACCES/EADDRINUSE) and clears it once started cleanly', async () => {
+    let configState = {
+      enabled: true,
+      autoBootstrap: true,
+      port: 50110,
+      host: '127.0.0.1',
+      upstreamUrl: 'http://127.0.0.1:50100',
+    }
+    let startErrorToThrow = Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    let inProcessStarts = 0
+
+    const fakeDeps = {
+      serverMod: {
+        DEFAULT_HYBRID_PORT: 50110,
+        loadHybridConfig: () => ({ ...configState }),
+        saveHybridConfig: patch => {
+          configState = { ...configState, ...patch }
+          return { ...configState }
+        },
+        createCcpaHybridServer: ({ port }) => ({
+          port,
+          async start() {
+            inProcessStarts++
+            if (startErrorToThrow) throw startErrorToThrow
+          },
+          async stop() {},
+          reloadCatalog() {},
+          getStatus() {
+            return { running: true, port, upstreamUrl: configState.upstreamUrl, slotCount: 1 }
+          },
+        }),
+      },
+      daemonMod: {
+        probeHybridServer: async () => ({ alive: false, status: null }),
+        getLaunchdStatus: () => ({ supported: true, installed: false, loaded: false, plistPath: '/tmp/test.plist' }),
+      },
+    }
+
+    const controller = createHybridController({
+      loadDeps: async () => fakeDeps,
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { ok: true } } }),
+      configWatchDir: '',
+      log: () => {},
+    })
+
+    // 1. EACCES during in-process start surfaces in status.startError
+    const booted = await controller.boot()
+    assert.equal(booted.running, false)
+    assert.equal(booted.mode, 'stopped')
+    assert.match(booted.startError, /^EACCES:/)
+    assert.equal(inProcessStarts, 1)
+
+    // 2. EADDRINUSE (no daemon responding) surfaces EADDRINUSE
+    startErrorToThrow = Object.assign(new Error('address already in use'), { code: 'EADDRINUSE' })
+    const addrInUse = await controller.updateConfig({})
+    assert.equal(addrInUse.running, false)
+    assert.equal(addrInUse.mode, 'stopped')
+    assert.match(addrInUse.startError, /^EADDRINUSE:/)
+
+    // 3. Clean start clears startError and enters in-process mode
+    startErrorToThrow = null
+    const recovered = await controller.updateConfig({})
+    assert.equal(recovered.running, true)
+    assert.equal(recovered.mode, 'in-process')
+    assert.equal(recovered.startError, '')
+
+    await controller.stop()
+  })
+
+  it('restarts installed daemon via ensureBackgroundDaemonInstalled on port change and refreshes lastBootstrap', async () => {
+    let configState = {
+      enabled: true,
+      autoBootstrap: true,
+      port: 50110,
+      host: '127.0.0.1',
+      upstreamUrl: 'http://127.0.0.1:50100',
+    }
+    let daemonAlive = true
+    const ensureDaemonPorts = []
+    const installLaunchPorts = []
+    const uninstallCalls = []
+
+    const fakeDeps = {
+      serverMod: {
+        DEFAULT_HYBRID_PORT: 50110,
+        loadHybridConfig: () => ({ ...configState }),
+        saveHybridConfig: patch => {
+          configState = { ...configState, ...patch }
+          return { ...configState }
+        },
+        createCcpaHybridServer: ({ port }) => ({
+          port,
+          async start() { throw new Error('in-process server must not collide with installed daemon') },
+          async stop() {},
+          getStatus() { return { running: true, port, slotCount: 1 } },
+        }),
+      },
+      daemonMod: {
+        probeHybridServer: async port => daemonAlive
+          ? { alive: true, status: { running: true, port, slotCount: 2 } }
+          : { alive: false, status: null },
+        autoBootstrapHybrid: async () => ({
+          ok: true,
+          skipped: false,
+          port: configState.port,
+          daemonInstalled: true,
+          daemonStarted: true,
+          daemonMode: 'launchd',
+          shellConfigured: false,
+          liveActivated: false,
+          fallbackInProcess: false,
+          notes: ['launchd_installed_and_started'],
+        }),
+        getBackgroundDaemonStatus: () => ({ kind: 'launchd', supported: true, installed: daemonAlive, loaded: daemonAlive }),
+        ensureBackgroundDaemonInstalled: async ({ port } = {}) => {
+          ensureDaemonPorts.push(port)
+          daemonAlive = true
+          return { ok: true, mode: 'launchd', port }
+        },
+        installLaunchAgent: async ({ port } = {}) => {
+          installLaunchPorts.push(port)
+          daemonAlive = true
+          return { ok: true, port }
+        },
+        uninstallBackgroundDaemon: async () => {
+          uninstallCalls.push(true)
+          daemonAlive = false
+          return { ok: true }
+        },
+        ensureShellCloudCodeUrl: async port => ({ ok: true, port }),
+        activateNativeCloudCodeUrl: async port => ({ ok: true, port }),
+      },
+    }
+
+    const controller = createHybridController({
+      loadDeps: async () => fakeDeps,
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { ok: true } } }),
+      configWatchDir: '',
+      log: () => {},
+    })
+
+    const booted = await controller.boot()
+    assert.equal(booted.running, true)
+    assert.equal(booted.mode, 'daemon')
+    assert.equal(booted.bootstrap.liveActivated, false)
+
+    // Port change on an installed daemon delegates to ensureBackgroundDaemonInstalled({ port: newPort })
+    // (avoiding direct installLaunchAgent startup race on macOS) and refreshes lastBootstrap
+    const daemonPortChange = await controller.updateConfig({ port: 38120 })
+    assert.equal(daemonPortChange.ok, true)
+    assert.equal(daemonPortChange.port, 38120)
+    assert.equal(daemonPortChange.running, true)
+    assert.equal(daemonPortChange.mode, 'daemon')
+    assert.deepEqual(ensureDaemonPorts, [38120])
+    assert.deepEqual(installLaunchPorts, [])
+    if (process.platform !== 'darwin') {
+      assert.equal(uninstallCalls.length, 1)
+    }
+    assert.equal(daemonPortChange.bootstrap.shellConfigured, true)
+    assert.equal(daemonPortChange.bootstrap.liveActivated, true)
+    assert.deepEqual(daemonPortChange.bootstrap.notes, ['launchd_installed_and_started'])
+
+    await controller.stop()
   })
 })
