@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createContext, runInContext } from 'node:vm'
 import { it } from 'node:test'
-import { createLocale, readPreferredLocale, renderSupplierRuntime } from '../i18n.mjs'
+import { createLocale, readPreferredLocale } from '../i18n.mjs'
 import { EN, EN_DIAGNOSTICS } from '../i18n-en.mjs'
 import { VI, VI_DIAGNOSTICS } from '../i18n-vi.mjs'
 import { renderSidePanel } from '../main.mjs'
@@ -32,21 +32,21 @@ function loadPanel(preference, browserLanguage, savedUiLang = '') {
   const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(html)[1].split(/\ntick\(/)[0]
   const context = createContext({ document, window: {}, navigator: { language: browserLanguage }, localStorage, location: { search: '' }, URLSearchParams })
   runInContext(script, context)
-  const makeToolsRow = runInContext('makeToolsRow', context)
-  return { html, document, nodes, makeToolsRow }
+  return { html, document, nodes }
 }
 
-it('preserves exact upstream Simplified Chinese headings and controls as default fallback', () => {
+it('preserves Simplified Chinese headings and 3-card controls as default fallback', () => {
   const { document, nodes } = loadPanel(undefined, 'de-DE')
   assert.equal(document.documentElement.lang, 'zh-CN')
   assert.equal(document.title, '供应商模型控制台')
   assert.equal(nodes.get('#panelTitle').textContent, '供应商模型控制台')
-  assert.equal(nodes.get('#statusMain').textContent, '读取状态中…')
+  assert.equal(nodes.get('#hybridTitle').textContent, '原生混合网关 (OAuth + 第三方共存)')
+  assert.equal(nodes.get('#hybridBox').textContent, '读取状态中…')
+  assert.equal(nodes.get('#providersTitle').textContent, '供应商与模型管理')
+  assert.equal(nodes.get('#addProviderBtn').textContent, '+ 添加供应商')
   assert.equal(nodes.get('#healthTitle').textContent, '模型状态')
   assert.equal(nodes.get('#probeAll').textContent, '全部测速')
   assert.equal(nodes.get('#resetHealth').textContent, '重置状态')
-  assert.equal(nodes.get('#sessionTitle').textContent, '协作记录')
-  assert.equal(nodes.get('#sessionList').textContent, '暂无记录')
 })
 
 it('renders English UI automatically when browser or config locale is en', () => {
@@ -54,32 +54,15 @@ it('renders English UI automatically when browser or config locale is en', () =>
   assert.equal(document.documentElement.lang, 'en')
   assert.equal(document.title, 'Supplier Models Console')
   assert.equal(nodes.get('#panelTitle').textContent, 'Supplier Models Console')
+  assert.equal(nodes.get('#hybridTitle').textContent, 'Native Hybrid Gateway (OAuth + Third-Party Coexistence)')
+  assert.equal(nodes.get('#providersTitle').textContent, 'Providers & Models')
+  assert.equal(nodes.get('#addProviderBtn').textContent, '+ Add Provider')
   assert.equal(nodes.get('#healthTitle').textContent, 'Model Status')
   assert.equal(nodes.get('#probeAll').textContent, 'Probe All')
   assert.equal(nodes.get('#resetHealth').textContent, 'Reset Status')
-  assert.equal(nodes.get('#sessionTitle').textContent, 'Collaboration History')
-  assert.equal(nodes.get('#sessionList').textContent, 'No records yet')
   assert.equal(loadPanel('en', 'zh-CN').nodes.get('#panelTitle').textContent, 'Supplier Models Console')
   assert.equal(loadPanel('zh-CN', 'en-US').nodes.get('#panelTitle').textContent, '供应商模型控制台')
   assert.equal(loadPanel(undefined, 'zh-CN', 'en').document.documentElement.lang, 'en')
-})
-
-it('renders all three direct-tool modes in each locale with hover hints and marks the selected mode', () => {
-  const modes = ['off', 'web_readonly', 'full']
-  const cases = [
-    ['zh-CN', ['仅聊天', '联网只读', '联网读写']],
-    ['en', ['Chat Only', 'Web + Read', 'Web + Write']],
-    ['vi', ['Chỉ chat', 'Web + chỉ đọc', 'Web + đọc/ghi']],
-  ]
-  for (const [locale, labels] of cases) {
-    const { makeToolsRow } = loadPanel(locale)
-    for (const [index, mode] of modes.entries()) {
-      const buttons = makeToolsRow(mode).children[1].children
-      assert.deepEqual(buttons.map(button => button.textContent), labels, locale)
-      assert.ok(buttons.every(button => typeof button.title === 'string' && button.title.length > 0), locale)
-      assert.deepEqual(buttons.map(button => button.className), modes.map((_, i) => i === index ? 'seg-btn active' : 'seg-btn'))
-    }
-  }
 })
 
 it('uses the saved locale before the browser, and falls back safely', async () => {
@@ -94,7 +77,26 @@ it('uses the saved locale before the browser, and falls back safely', async () =
   assert.equal(loadPanel('fr-FR', 'de-DE').document.documentElement.lang, 'zh-CN')
   assert.equal(readPreferredLocale(new URL('./missing-fixture', import.meta.url)), '')
   assert.ok(!renderSidePanel('</script><script>untrusted()</script>').includes('untrusted()'))
-  assert.ok(!renderSupplierRuntime('</script><script>untrusted()</script>').includes('untrusted()'))
+})
+
+it('has 100% key parity across main.mjs t() calls, EN, and VI catalogs', async () => {
+  const mainSource = await readFile(new URL('../main.mjs', import.meta.url), 'utf8')
+  const usedKeys = new Set()
+  for (const m of mainSource.matchAll(/\bt\(\s*(["'])((?:\\.|(?!\1).)*)\1/g)) {
+    usedKeys.add(m[2])
+  }
+  const initLabelsMatch = mainSource.match(/Object\.entries\((\{[^\n]+\})\)/)
+  assert.ok(initLabelsMatch, 'initial label map should exist in main.mjs')
+  for (const label of Object.values(JSON.parse(initLabelsMatch[1]))) {
+    usedKeys.add(label)
+  }
+
+  for (const key of usedKeys) {
+    assert.ok(Object.hasOwn(EN, key), `Missing EN translation for key: ${key}`)
+    assert.ok(Object.hasOwn(VI, key), `Missing VI translation for key: ${key}`)
+  }
+  assert.deepEqual(Object.keys(EN).sort(), Object.keys(VI).sort(), 'EN and VI message keys must match')
+  assert.deepEqual(Object.keys(EN_DIAGNOSTICS).sort(), Object.keys(VI_DIAGNOSTICS).sort(), 'EN and VI diagnostic keys must match')
 })
 
 it('translates display diagnostics cleanly in en and vi without placeholder typos or stray quotes', () => {
@@ -105,19 +107,9 @@ it('translates display diagnostics cleanly in en and vi without placeholder typo
   assert.equal(zh.diagnostic(source), source)
   assert.equal(en.diagnostic(source), 'Supplier stream idle timeout (90s without new data)')
   assert.equal(vi.diagnostic(source), 'Luồng phản hồi của nhà cung cấp đã hết thời gian chờ (90 giây không có dữ liệu mới)')
-  assert.equal(en.diagnostic('12 条结果 (bing)'), '12 results (bing)')
-  assert.equal(vi.diagnostic('12 条结果 (bing)'), '12 kết quả (bing)')
-  assert.equal(en.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Failed to read CDP page list: HTTP 500')
-  assert.equal(vi.diagnostic('CDP 页面列表读取失败：HTTP 500'), 'Không đọc được danh sách trang CDP: HTTP 500')
-  assert.equal(en.diagnostic('已达到本轮工具调用上限（30 轮），可回复「继续」接着执行。'), 'Reached the tool call limit for this turn (30 rounds). Reply "continue" to keep going.')
-  assert.equal(vi.diagnostic('已达到本轮工具调用上限（30 轮），可回复「继续」接着执行。'), 'Đã đạt giới hạn gọi công cụ cho lượt này (30 vòng). Hãy nhắn "tiếp tục" để chạy tiếp.')
-  assert.equal(en.diagnostic('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。'), 'No open workspace detected; running with web tools only. Open a project folder or set a Default Workspace in the side panel console.')
-  assert.equal(vi.diagnostic('未检测到已打开的工作目录，本次仅启用联网工具；请先打开项目文件夹或在右侧控制台设置工作目录。'), 'Chưa phát hiện thư mục làm việc đang mở; lần này chỉ bật công cụ web. Hãy mở thư mục dự án hoặc đặt Thư mục làm việc mặc định trong bảng điều khiển.')
   assert.equal(en.diagnostic('Unknown upstream error'), 'Unknown upstream error')
-  assert.equal(en.t('思考过程 · {0} · {1} 字', '3.2s', 120), 'Thought for 3.2s · 120 chars')
-  assert.equal(vi.t('{0} 个', 5), '5 mô hình')
-  assert.equal(vi.t('停止'), 'Dừng')
-  assert.equal(vi.t('复制'), 'Sao chép')
+  assert.equal(en.t('{0} 个 (M1500+)', 5), '5 (M1500+)')
+  assert.equal(vi.t('{0} 条', '10,827'), '10,827 mục')
 
   for (const [name, dict] of [['EN', EN], ['EN_DIAG', EN_DIAGNOSTICS], ['VI', VI], ['VI_DIAG', VI_DIAGNOSTICS]]) {
     for (const [key, val] of Object.entries(dict)) {

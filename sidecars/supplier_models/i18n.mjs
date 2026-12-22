@@ -1,23 +1,9 @@
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { EN, EN_DIAGNOSTICS } from './i18n-en.mjs'
 import { VI, VI_DIAGNOSTICS } from './i18n-vi.mjs'
 
-let cachedRuntime = null
-let cachedRuntimeHash = null
-function getRuntimeSource() {
-  if (cachedRuntime === null) {
-    cachedRuntime = readFileSync(new URL('./runtime.js', import.meta.url), 'utf8')
-    cachedRuntimeHash = createHash('sha256').update(cachedRuntime).digest('hex').slice(0, 12)
-  }
-  return cachedRuntime
-}
-export function runtimeSourceHash() {
-  if (cachedRuntimeHash === null) getRuntimeSource()
-  return cachedRuntimeHash
-}
 const CATALOGS = {
   en: { messages: EN, diagnostics: EN_DIAGNOSTICS },
   vi: { messages: VI, diagnostics: VI_DIAGNOSTICS },
@@ -35,7 +21,7 @@ export function readPreferredLocale(configPath = defaultLocalConfigPath()) {
   } catch { return '' }
 }
 
-// Serialized into the panel and injected renderer: keep this factory self-contained.
+// Serialized into the side panel: keep this factory self-contained.
 export function createLocale(preferred, language, catalogs = CATALOGS) {
   const supported = value => {
     const tag = typeof value === 'string' ? value.trim().toLowerCase() : ''
@@ -77,16 +63,11 @@ export function createLocale(preferred, language, catalogs = CATALOGS) {
   return { locale, setting, t, diagnostic }
 }
 
-// Only the normalized setting and checked-in strings are passed to either browser surface.
+// Only the normalized setting and checked-in strings are passed to the side panel.
 const scriptJson = value => JSON.stringify(value).replace(/</g, '\\u003c')
 export const normalizePreferredLocale = preferred => createLocale(preferred, '', {}).setting
 
 export function localeExpression(preferred) {
   const setting = normalizePreferredLocale(preferred)
   return `(${createLocale.toString()})(${scriptJson(setting)}, globalThis.navigator?.language, ${scriptJson(CATALOGS)})`
-}
-
-export function renderSupplierRuntime(preferred) {
-  const hash = scriptJson(runtimeSourceHash())
-  return `${getRuntimeSource().trimEnd()}(Object.assign(${localeExpression(preferred)}, { runtimeHash: ${hash} }))`
 }

@@ -1,13 +1,13 @@
 {
   "name": "agy-supplier-models",
   "displayName": "供应商模型直连",
-  "version": "1.7.6",
-  "description": "把 WorkBuddy、百度搭子等自定义供应商模型直接加入 Antigravity 聊天框，支持一键开关多模型并发盲评混合与蜂群模式混合启用第三方模型，由主力模型自主调度协作。",
+  "version": "2.0.0",
+  "description": "原生 CCPA 混合网关：让 Google OAuth 与 OpenAI / Responses / Anthropic / Gemini 第三方模型 100% 原生共存于 Antigravity 模型选择器，支持原生思考深度档位、Subagent/Swarm 原生调用、控制台内免 JSON 配置与零配置自动托管。",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },
   "suggestedPrompts": [
-    "打开模型选择列表，选用供应商模型回答",
-    "用混合 Orchestrator 模式拆解任务，并发调度多个第三方模型在隔离 worktree 中协作完成",
-    "用 supplier_parallel 让多个第三方模型交叉评审当前代码"
+    "在原生模型选择器中切换已配置的第三方模型开始对话",
+    "在右侧供应商模型控制台添加或测试新的 OpenAI / Anthropic / Gemini 供应商",
+    "在 Swarm 或 Subagent 任务中混合调度原生 Google 与第三方模型"
   ]
 }

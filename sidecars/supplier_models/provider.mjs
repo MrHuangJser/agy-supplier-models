@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
 import { defaultLocalConfigPath } from './i18n.mjs'
+import { DEFAULT_METADATA_CACHE_PATH, lookupPublicModelMetadata } from './model_metadata_catalog.mjs'
 
 const SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
 const PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
@@ -89,12 +90,37 @@ function hasExplicitReasoningConfig(provider, model = provider?.model) {
   )
 }
 
-export function modelReasoningEfforts(provider, model = provider?.model) {
+function resolveMetadataCachePath(explicitPath) {
+  if (explicitPath !== undefined) return explicitPath
+  if (process.env.AGY_SUPPLIER_METADATA_CACHE !== undefined) return process.env.AGY_SUPPLIER_METADATA_CACHE
+  return DEFAULT_METADATA_CACHE_PATH
+}
+
+export function modelReasoningEfforts(provider, model = provider?.model, options = {}) {
   const metaRaw = provider?.meta?.reasoningEfforts !== undefined
     ? provider.meta.reasoningEfforts
     : provider?.modelMeta?.[model]?.reasoningEfforts
   if (metaRaw !== undefined) return normalizeReasoningEfforts(metaRaw) ?? []
   if (provider?.reasoningEfforts !== undefined) return normalizeReasoningEfforts(provider.reasoningEfforts) ?? []
+  if (model) {
+    try {
+      const publicMeta = lookupPublicModelMetadata(String(model), {
+        ...(options?.catalogIndex !== undefined ? { index: options.catalogIndex } : {}),
+        cachePath: resolveMetadataCachePath(options?.metadataCachePath),
+        providerName: provider?.name,
+        protocol: provider?.protocol,
+      })
+      if (publicMeta) {
+        if (Array.isArray(publicMeta.reasoningEfforts) && publicMeta.reasoningEfforts.length > 0) {
+          const normalized = normalizeReasoningEfforts(publicMeta.reasoningEfforts)
+          if (normalized && normalized.length > 0) return normalized
+        }
+        if (publicMeta.supportsThinking === false) {
+          return []
+        }
+      }
+    } catch {}
+  }
   return inferReasoningEfforts(model, provider?.protocol)
 }
 
@@ -113,6 +139,92 @@ function readJson(file) {
   try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
 }
 
+function positiveInt(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined
+}
+
+function nonNegInt(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined
+}
+
+function cleanSupportedMimeTypes(raw) {
+  if (!raw) return undefined
+  if (Array.isArray(raw)) {
+    const out = {}
+    for (const item of raw) {
+      const k = String(item || '').trim().toLowerCase()
+      if (k) out[k] = true
+    }
+    return Object.keys(out).length ? out : undefined
+  }
+  if (typeof raw === 'object') {
+    const out = {}
+    for (const [k, v] of Object.entries(raw)) {
+      const key = String(k || '').trim().toLowerCase()
+      if (key && typeof v === 'boolean') out[key] = v
+    }
+    return Object.keys(out).length ? out : undefined
+  }
+  return undefined
+}
+
+function cleanModelMetaEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out = { ...raw }
+  const contextWindow = positiveInt(raw.contextWindow ?? raw.maxContextTokens ?? raw.maxInputTokens)
+  if (contextWindow) out.contextWindow = contextWindow
+  const maxOutputTokens = positiveInt(raw.maxOutputTokens ?? raw.max_output_tokens)
+  if (maxOutputTokens) out.maxOutputTokens = maxOutputTokens
+  if (typeof raw.supportsImages === 'boolean') out.supportsImages = raw.supportsImages
+  if (typeof raw.supportsThinking === 'boolean') out.supportsThinking = raw.supportsThinking
+  const thinkingBudget = raw.thinkingBudget !== undefined ? nonNegInt(raw.thinkingBudget) : undefined
+  if (thinkingBudget !== undefined) out.thinkingBudget = thinkingBudget
+  const supportedMimeTypes = cleanSupportedMimeTypes(raw.supportedMimeTypes)
+  if (supportedMimeTypes) out.supportedMimeTypes = supportedMimeTypes
+  if (typeof raw.displayName === 'string') out.displayName = raw.displayName.trim()
+  if (typeof raw.tagTitle === 'string') out.tagTitle = raw.tagTitle.trim()
+  if (typeof raw.description === 'string') out.description = raw.description.trim()
+  if (typeof raw.recommended === 'boolean') out.recommended = raw.recommended
+  return out
+}
+
+function cleanModelMeta(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return undefined
+  const out = {}
+  for (const [modelKey, entry] of Object.entries(rawMap)) {
+    const key = String(modelKey || '').trim()
+    if (!key) continue
+    const cleaned = cleanModelMetaEntry(entry)
+    if (cleaned) out[key] = cleaned
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+function mergeModelMeta(baseMeta, overrideMeta) {
+  if (!baseMeta && !overrideMeta) return undefined
+  if (!baseMeta) return overrideMeta
+  if (!overrideMeta) return baseMeta
+  const out = { ...baseMeta }
+  for (const [k, v] of Object.entries(overrideMeta)) {
+    out[k] = baseMeta[k] && typeof baseMeta[k] === 'object' ? { ...baseMeta[k], ...v } : v
+  }
+  return out
+}
+
+function resolveMaxOutputTokens(provider, overrideMaxOutputTokens) {
+  const fromOverride = positiveInt(overrideMaxOutputTokens)
+  if (fromOverride) return fromOverride
+  const fromMeta = positiveInt(provider?.meta?.maxOutputTokens ?? provider?.meta?.max_output_tokens)
+  if (fromMeta) return fromMeta
+  const fromProviderOut = positiveInt(provider?.maxOutputTokens ?? provider?.max_output_tokens)
+  if (fromProviderOut) return fromProviderOut
+  const fromMaxTokens = positiveInt(provider?.maxTokens)
+  if (fromMaxTokens) return fromMaxTokens
+  return undefined
+}
+
 function cleanProvider(raw) {
   if (!raw || typeof raw !== 'object') return null
   const protocol = String(raw.protocol || raw.provider || '').trim().toLowerCase()
@@ -123,10 +235,9 @@ function cleanProvider(raw) {
   const name = String(raw.name || id).trim()
   const models = Array.isArray(raw.models) ? raw.models.map(String).map(s => s.trim()).filter(Boolean) : []
   if (!id || !name || !models.length) return null
-  const maxTokens = Number(raw.maxTokens ?? raw.max_tokens)
-  const modelMeta = raw.modelMeta && typeof raw.modelMeta === 'object' && !Array.isArray(raw.modelMeta)
-    ? raw.modelMeta
-    : undefined
+  const maxTokens = positiveInt(raw.maxTokens ?? raw.max_tokens)
+  const maxOutputTokens = positiveInt(raw.maxOutputTokens ?? raw.max_output_tokens)
+  const modelMeta = cleanModelMeta(raw.modelMeta)
   const reasoningEfforts = raw.reasoningEfforts !== undefined
     ? (normalizeReasoningEfforts(raw.reasoningEfforts) ?? [])
     : undefined
@@ -137,7 +248,8 @@ function cleanProvider(raw) {
     baseUrl,
     apiKey: String(raw.apiKey || '').trim(),
     models: [...new Set(models)],
-    ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { maxTokens: Math.floor(maxTokens) } : {}),
+    ...(maxTokens ? { maxTokens } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
     ...(modelMeta ? { modelMeta } : {}),
     ...(reasoningEfforts !== undefined ? { reasoningEfforts } : {}),
   }
@@ -172,9 +284,14 @@ export function loadCatalog({
     const provider = cleanProvider(raw)
     if (!provider) continue
     const previous = merged.get(provider.id)
-    const next = previous ? { ...previous, ...provider, models: provider.models } : provider
+    const mergedMeta = mergeModelMeta(previous?.modelMeta, provider.modelMeta)
+    const next = previous
+      ? { ...previous, ...provider, models: provider.models, ...(mergedMeta ? { modelMeta: mergedMeta } : {}) }
+      : provider
     const hasExplicitMax = raw && typeof raw === 'object' && ('maxTokens' in raw || 'max_tokens' in raw)
     if (hasExplicitMax && !provider.maxTokens) delete next.maxTokens
+    const hasExplicitMaxOut = raw && typeof raw === 'object' && ('maxOutputTokens' in raw || 'max_output_tokens' in raw)
+    if (hasExplicitMaxOut && !provider.maxOutputTokens) delete next.maxOutputTokens
     merged.set(provider.id, next)
   }
   const list = [...merged.values()]
@@ -189,13 +306,27 @@ export function publicCatalog(providers = loadCatalog()) {
     id: p.id,
     name: p.name,
     protocol: p.protocol,
-    models: p.models.map(model => ({
-      ref: `${p.id}::${model}`,
-      label: `${p.name} / ${model}`,
-      provider: p.name,
-      model,
-      reasoningEfforts: modelReasoningEfforts(p, model),
-    })),
+    models: p.models.map(model => {
+      const rawMeta = p.modelMeta?.[model]
+      const meta = cleanModelMetaEntry(rawMeta)
+      return {
+        ref: `${p.id}::${model}`,
+        label: `${p.name} / ${model}`,
+        provider: p.name,
+        model,
+        reasoningEfforts: modelReasoningEfforts(p, model),
+        ...(meta?.displayName ? { displayName: meta.displayName } : {}),
+        ...(meta?.tagTitle ? { tagTitle: meta.tagTitle } : {}),
+        ...(meta?.description ? { description: meta.description } : {}),
+        ...(meta?.contextWindow ? { contextWindow: meta.contextWindow } : {}),
+        ...(meta?.maxOutputTokens ? { maxOutputTokens: meta.maxOutputTokens } : {}),
+        ...(typeof meta?.supportsImages === 'boolean' ? { supportsImages: meta.supportsImages } : {}),
+        ...(typeof meta?.supportsThinking === 'boolean' ? { supportsThinking: meta.supportsThinking } : {}),
+        ...(meta?.thinkingBudget !== undefined ? { thinkingBudget: meta.thinkingBudget } : {}),
+        ...(meta?.supportedMimeTypes ? { supportedMimeTypes: meta.supportedMimeTypes } : {}),
+        ...(meta ? { meta } : {}),
+      }
+    }),
   }))
 }
 
@@ -208,14 +339,17 @@ export function findModel(ref, providers = loadCatalog()) {
   const provider = providers.find(p => p.id === providerId)
   if (!provider) throw new Error(`provider not found: ${providerId}`)
   if (!provider.models.includes(model)) throw new Error(`model not found: ${model}`)
-  const meta = provider.modelMeta?.[model]
-  const hasExplicitMetaMax = Boolean(meta && typeof meta === 'object' && ('maxTokens' in meta || 'max_tokens' in meta))
-  const metaMaxTokens = Number(meta?.maxTokens ?? meta?.max_tokens)
+  const rawMeta = provider.modelMeta?.[model]
+  const meta = cleanModelMetaEntry(rawMeta)
+  const hasExplicitMetaMax = Boolean(rawMeta && typeof rawMeta === 'object' && ('maxTokens' in rawMeta || 'max_tokens' in rawMeta))
+  const metaMaxTokens = Number(rawMeta?.maxTokens ?? rawMeta?.max_tokens)
   const out = {
     ...provider,
     model,
     reasoningEfforts: modelReasoningEfforts({ ...provider, meta }, model),
-    ...(meta && typeof meta === 'object' ? { meta } : {}),
+    ...(meta ? { meta } : {}),
+    ...(meta?.contextWindow ? { contextWindow: meta.contextWindow } : {}),
+    ...(meta?.maxOutputTokens ? { maxOutputTokens: meta.maxOutputTokens } : {}),
   }
   if (hasExplicitMetaMax) {
     if (Number.isFinite(metaMaxTokens) && metaMaxTokens > 0) out.maxTokens = Math.floor(metaMaxTokens)
@@ -266,37 +400,47 @@ export function endpointFor(provider) {
   }
 }
 
-const DATA_IMAGE_PREFIX_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,/i
+const DATA_IMAGE_PREFIX_RE = /^data:(image\/[a-z0-9.+-]+);base64,/i
+const DATA_MEDIA_PREFIX_RE = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,/i
 const MAX_IMAGES_PER_MESSAGE = 4
 const MAX_IMAGE_DATA_URL_CHARS = 5_600_000
 const MAX_TOTAL_IMAGE_CHARS = 12_000_000
 
-export function cleanImages(images) {
+export function cleanImages(images, options = {}) {
   if (!Array.isArray(images) || !images.length) return []
+  const maxImages = positiveInt(options?.maxImages) ?? MAX_IMAGES_PER_MESSAGE
+  const allowAllMedia = Boolean(options?.allowAllMedia)
+  const maxImageChars = positiveInt(options?.maxImageChars) ?? MAX_IMAGE_DATA_URL_CHARS
+  const maxTotalChars = positiveInt(options?.maxTotalChars)
+    ?? (maxImages > MAX_IMAGES_PER_MESSAGE ? Math.max(MAX_TOTAL_IMAGE_CHARS, maxImages * 3_000_000) : MAX_TOTAL_IMAGE_CHARS)
+  const prefixRe = allowAllMedia ? DATA_MEDIA_PREFIX_RE : DATA_IMAGE_PREFIX_RE
   const out = []
   let totalChars = 0
   for (const item of images) {
-    if (out.length >= MAX_IMAGES_PER_MESSAGE) break
-    const rawUrl = typeof item === 'string' ? item : String(item?.dataUrl || item?.url || '')
-    const trimmed = rawUrl.trim()
-    if (!trimmed || trimmed.length > MAX_IMAGE_DATA_URL_CHARS) continue
-    const match = trimmed.match(DATA_IMAGE_PREFIX_RE)
+    if (out.length >= maxImages) break
+    const rawUrl = typeof item === 'string'
+      ? item
+      : (item?.dataUrl || item?.url || (item?.mimeType && item?.base64 ? `data:${item.mimeType};base64,${item.base64}` : ''))
+    const trimmed = String(rawUrl || '').trim()
+    if (!trimmed || trimmed.length > maxImageChars) continue
+    const match = trimmed.match(prefixRe)
     if (!match) continue
-    const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase()
+    const rawMime = match[1].toLowerCase()
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
     const base64 = trimmed.slice(match[0].length).replace(/\s+/g, '')
     if (base64.length < 4 || /[^A-Za-z0-9+/=]/.test(base64)) continue
     const padIdx = base64.indexOf('=')
     if (padIdx !== -1 && /[^=]/.test(base64.slice(padIdx))) continue
     const dataUrl = `data:${mimeType};base64,${base64}`
-    if (totalChars + dataUrl.length > MAX_TOTAL_IMAGE_CHARS) break
+    if (totalChars + dataUrl.length > maxTotalChars) break
     totalChars += dataUrl.length
     out.push({ mimeType, base64, dataUrl })
   }
   return out
 }
 
-export function formatProtocolMessages(messages, protocol) {
-  const normalized = normalizeMessages(messages, protocol)
+export function formatProtocolMessages(messages, protocol, options = {}) {
+  const normalized = normalizeMessages(messages, protocol, options)
   if (protocol === 'openai') {
     return normalized.map(m => {
       if (!m.images?.length) return { role: m.role, content: m.content }
@@ -336,10 +480,11 @@ export function formatProtocolMessages(messages, protocol) {
   })
 }
 
-export function normalizeMessages(messages, protocol) {
+export function normalizeMessages(messages, protocol, options = {}) {
+  const maxImages = positiveInt(options?.maxImages) ?? MAX_IMAGES_PER_MESSAGE
   const cleaned = (Array.isArray(messages) ? messages : [])
     .map(m => {
-      const images = cleanImages(m?.images)
+      const images = cleanImages(m?.images, options)
       return {
         role: m?.role === 'assistant' ? 'assistant' : 'user',
         content: String(m?.content || '').trim(),
@@ -354,7 +499,7 @@ export function normalizeMessages(messages, protocol) {
     const prev = out[out.length - 1]
     if (prev && prev.role === msg.role) {
       if (msg.content) prev.content = prev.content ? `${prev.content}\n\n${msg.content}` : msg.content
-      if (msg.images?.length) prev.images = [...(prev.images || []), ...msg.images].slice(0, MAX_IMAGES_PER_MESSAGE)
+      if (msg.images?.length) prev.images = [...(prev.images || []), ...msg.images].slice(0, maxImages)
     } else {
       out.push({ ...msg, ...(msg.images ? { images: [...msg.images] } : {}) })
     }
@@ -362,16 +507,18 @@ export function normalizeMessages(messages, protocol) {
   return out
 }
 
-function bodyFor(provider, messages, system, reasoning = '') {
+function bodyFor(provider, messages, system, reasoning = '', options = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
-  const formatted = formatProtocolMessages(messages, provider.protocol)
+  const formatted = formatProtocolMessages(messages, provider.protocol, options)
+  const maxOut = resolveMaxOutputTokens(provider, options?.maxOutputTokens)
   if (provider.protocol === 'openai') {
     return {
       model: provider.model,
       messages: [...(system ? [{ role: 'system', content: system }] : []), ...formatted],
       stream: true,
-      ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
+      ...(options?.includeUsage ? { stream_options: { include_usage: true } } : {}),
+      ...(maxOut ? { max_tokens: maxOut } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
     }
   }
@@ -381,12 +528,12 @@ function bodyFor(provider, messages, system, reasoning = '') {
       instructions: system || undefined,
       input: formatted,
       stream: true,
-      max_output_tokens: provider.maxTokens || 8192,
+      max_output_tokens: maxOut || 8192,
       ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
     }
   }
   if (provider.protocol === 'anthropic') {
-    const baseMax = provider.maxTokens || 8192
+    const baseMax = maxOut || 8192
     return {
       model: provider.model,
       system: system || undefined,
@@ -403,14 +550,14 @@ function bodyFor(provider, messages, system, reasoning = '') {
     contents: formatted,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
-      maxOutputTokens: provider.maxTokens || 8192,
+      maxOutputTokens: maxOut || 8192,
       ...(thinkingConfig ? { thinkingConfig } : {}),
     },
   }
 }
 
-export function buildRequestBody(provider, messages, system = '', reasoning = '') {
-  return bodyFor(provider, messages, system, reasoning)
+export function buildRequestBody(provider, messages, system = '', reasoning = '', options = {}) {
+  return bodyFor(provider, messages, system, reasoning, options)
 }
 
 function textFrom(value) {
@@ -528,6 +675,75 @@ export function extractDelta(provider, payload, { streaming = true } = {}) {
   }).join('')
 }
 
+export function extractUsage(provider, payload, prevUsage = null) {
+  if (!payload) return null
+  const num = v => {
+    const n = Number(v)
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0
+  }
+  if (provider?.protocol === 'openai') {
+    const u = payload?.usage
+    if (!u || typeof u !== 'object') return null
+    const promptTokens = num(u.prompt_tokens ?? u.input_tokens)
+    const rawCompletion = num(u.completion_tokens ?? u.output_tokens)
+    const cachedTokens = num(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? u.cached_tokens)
+    const thoughtsTokens = num(u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens ?? u.reasoning_tokens)
+    const completionTokens = Math.max(rawCompletion - thoughtsTokens, 0)
+    const totalTokens = num(u.total_tokens) || (promptTokens + rawCompletion)
+    return { promptTokens, completionTokens, thoughtsTokens, cachedTokens, totalTokens }
+  }
+  if (provider?.protocol === 'openai-responses') {
+    const u = payload?.response?.usage || payload?.usage
+    if (!u || typeof u !== 'object') return null
+    const promptTokens = num(u.input_tokens ?? u.prompt_tokens)
+    const rawCompletion = num(u.output_tokens ?? u.completion_tokens)
+    const cachedTokens = num(u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens)
+    const thoughtsTokens = num(u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens)
+    const completionTokens = Math.max(rawCompletion - thoughtsTokens, 0)
+    const totalTokens = num(u.total_tokens) || (promptTokens + rawCompletion)
+    return { promptTokens, completionTokens, thoughtsTokens, cachedTokens, totalTokens }
+  }
+  if (provider?.protocol === 'anthropic') {
+    const u = payload?.type === 'message_start' ? payload?.message?.usage : payload?.usage
+    if (!u || typeof u !== 'object') return null
+    const prevCacheCreation = prevUsage?._cacheCreationTokens ?? prevUsage?.cacheCreationTokens ?? 0
+    const prevRawInput = prevUsage?._rawInputTokens !== undefined
+      ? prevUsage._rawInputTokens
+      : (prevUsage?.rawInputTokens !== undefined
+        ? prevUsage.rawInputTokens
+        : Math.max((prevUsage?.promptTokens || 0) - (prevUsage?.cachedTokens || 0) - prevCacheCreation, 0))
+    const rawInputTokens = u.input_tokens !== undefined ? num(u.input_tokens) : prevRawInput
+    const cachedTokens = u.cache_read_input_tokens !== undefined
+      ? num(u.cache_read_input_tokens)
+      : (prevUsage?.cachedTokens || 0)
+    const cacheCreationTokens = u.cache_creation_input_tokens !== undefined
+      ? num(u.cache_creation_input_tokens)
+      : prevCacheCreation
+    const promptTokens = rawInputTokens + cachedTokens + cacheCreationTokens
+    const completionTokens = u.output_tokens !== undefined ? num(u.output_tokens) : (prevUsage?.completionTokens || 0)
+    const thoughtsTokens = prevUsage?.thoughtsTokens || 0
+    const totalTokens = promptTokens + completionTokens + thoughtsTokens
+    const result = { promptTokens, completionTokens, thoughtsTokens, cachedTokens, totalTokens }
+    Object.defineProperties(result, {
+      _rawInputTokens: { value: rawInputTokens, enumerable: false },
+      _cacheCreationTokens: { value: cacheCreationTokens, enumerable: false },
+    })
+    return result
+  }
+  const items = Array.isArray(payload) ? payload : [payload]
+  let u = null
+  for (const item of items) {
+    if (item?.usageMetadata && typeof item.usageMetadata === 'object') u = item.usageMetadata
+  }
+  if (!u) return null
+  const promptTokens = num(u.promptTokenCount)
+  const completionTokens = num(u.candidatesTokenCount)
+  const thoughtsTokens = num(u.thoughtsTokenCount)
+  const cachedTokens = num(u.cachedContentTokenCount)
+  const totalTokens = num(u.totalTokenCount) || (promptTokens + completionTokens + thoughtsTokens)
+  return { promptTokens, completionTokens, thoughtsTokens, cachedTokens, totalTokens }
+}
+
 function requireCompleteResponse(provider, payload) {
   if (provider.protocol === 'openai-responses' && responseIncomplete(payload) === 'max_output_tokens') {
     throw new Error('响应已达到长度限制，请继续提问或缩小请求范围。')
@@ -613,20 +829,32 @@ export async function streamCompletion({
   reasoning = '',
   onDelta,
   onReasoning,
+  onUsage,
   onActivity,
   onConnected,
   onKeepalive,
   keepaliveTimeoutMs = 420_000,
+  includeUsage = false,
+  maxOutputTokens,
+  maxImages,
+  allowAllMedia = false,
+  returnDetails = false,
+  fetchImpl = fetch,
   signal,
   providers = loadCatalog(),
 }) {
-  const provider = findModel(ref, providers)
+  const provider = typeof ref === 'object' && ref?.protocol ? ref : findModel(ref, providers)
   const { url, headers } = endpointFor(provider)
   const startedAt = Date.now()
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: 'POST',
     headers,
-    body: JSON.stringify(bodyFor(provider, messages, system, reasoning)),
+    body: JSON.stringify(bodyFor(provider, messages, system, reasoning, {
+      includeUsage,
+      maxOutputTokens,
+      maxImages,
+      allowAllMedia,
+    })),
     signal,
   })
   if (!res.ok) {
@@ -637,10 +865,18 @@ export async function streamCompletion({
   const contentType = (res.headers.get('content-type') || '').toLowerCase()
   let full = ''
   let reasoningFull = ''
+  let usage = null
   let receivedPayload = false
   let keepaliveCount = 0
   const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
   const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+  const recordUsage = payload => {
+    const nextUsage = extractUsage(provider, payload, usage)
+    if (nextUsage) {
+      usage = nextUsage
+      onUsage?.(usage)
+    }
+  }
 
   if (!contentType.includes('text/event-stream')) {
     const data = await res.json()
@@ -653,11 +889,12 @@ export async function streamCompletion({
     for (const item of items) {
       emitReasoning(extractReasoning(provider, item))
       emit(extractDelta(provider, item, { streaming: false }))
+      recordUsage(item)
     }
     if (!full && !reasoningFull) {
       throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
     }
-    return full
+    return returnDetails ? { text: full, reasoning: reasoningFull, usage } : full
   }
 
   const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
@@ -681,6 +918,7 @@ export async function streamCompletion({
     const errMsg = extractError(provider, payload)
     if (errMsg) throw new Error(errMsg)
     requireCompleteResponse(provider, payload)
+    recordUsage(payload)
     const rText = extractReasoning(provider, payload)
     if (rText) emitReasoning(rText)
     const dText = extractDelta(provider, payload, { streaming: true })
@@ -728,7 +966,7 @@ export async function streamCompletion({
   if (!full && !reasoningFull) {
     throw new Error('供应商返回空内容（可能触发拦截、配额不足或接口格式不兼容）')
   }
-  return full
+  return returnDetails ? { text: full, reasoning: reasoningFull, usage } : full
 }
 
 export function resolveModelRef(refOrQuery, providers = loadCatalog()) {
@@ -744,13 +982,12 @@ export function resolveModelRef(refOrQuery, providers = loadCatalog()) {
         || `${p.name}/${m}`.toLowerCase() === lower
         || `${p.name} / ${m}`.toLowerCase() === lower
       ) {
-        matches.push({ ...p, model: m, ref: `${p.id}::${m}` })
+        matches.push({ ref: `${p.id}::${m}` })
       }
     }
   }
   if (matches.length === 1) {
-    const { ref: _ref, ...rest } = matches[0]
-    return rest
+    return findModel(matches[0].ref, providers)
   }
   if (!matches.length) throw new Error(`model not found: ${query}`)
   throw new Error(`ambiguous model "${query}", matches: ${matches.map(x => x.ref).join(', ')}`)
@@ -805,20 +1042,101 @@ function safeParseArgs(raw) {
   }
 }
 
+function formatToolChoiceForProtocol(protocol, toolChoice, hasTools) {
+  if (!toolChoice) {
+    if (protocol === 'openai' && hasTools) return { tool_choice: 'auto' }
+    return {}
+  }
+  if (typeof toolChoice === 'object' && toolChoice.name) {
+    const name = String(toolChoice.name).trim()
+    if (!name) return {}
+    if (protocol === 'openai') return { tool_choice: { type: 'function', function: { name } } }
+    if (protocol === 'openai-responses') return { tool_choice: { type: 'function', name } }
+    if (protocol === 'anthropic') return { tool_choice: { type: 'tool', name } }
+    return { toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [name] } } }
+  }
+  const mode = String(toolChoice).trim().toLowerCase()
+  if (!mode) return {}
+  if (protocol === 'openai') {
+    if (mode === 'auto' || mode === 'none' || mode === 'required') return { tool_choice: mode }
+    return hasTools ? { tool_choice: 'auto' } : {}
+  }
+  if (protocol === 'openai-responses') {
+    if (mode === 'auto' || mode === 'none' || mode === 'required') return { tool_choice: mode }
+    return {}
+  }
+  if (protocol === 'anthropic') {
+    if (mode === 'auto') return { tool_choice: { type: 'auto' } }
+    if (mode === 'none') return { tool_choice: { type: 'none' } }
+    if (mode === 'required' || mode === 'any') return { tool_choice: { type: 'any' } }
+    return {}
+  }
+  if (mode === 'auto') return { toolConfig: { functionCallingConfig: { mode: 'AUTO' } } }
+  if (mode === 'none') return { toolConfig: { functionCallingConfig: { mode: 'NONE' } } }
+  if (mode === 'required' || mode === 'any') return { toolConfig: { functionCallingConfig: { mode: 'ANY' } } }
+  return {}
+}
+
+function formatResponseFormatForProtocol(protocol, responseFormat) {
+  if (!responseFormat || typeof responseFormat !== 'object') return {}
+  const mime = String(responseFormat.responseMimeType || '').trim().toLowerCase()
+  const schema = responseFormat.responseSchema && typeof responseFormat.responseSchema === 'object'
+    ? responseFormat.responseSchema
+    : null
+  if (protocol === 'openai') {
+    if (schema) return { response_format: { type: 'json_schema', json_schema: { name: 'response', schema } } }
+    if (mime === 'application/json') return { response_format: { type: 'json_object' } }
+    return {}
+  }
+  if (protocol === 'openai-responses') {
+    if (schema) return { text: { format: { type: 'json_schema', name: 'response', schema } } }
+    if (mime === 'application/json') return { text: { format: { type: 'json_object' } } }
+    return {}
+  }
+  if (protocol === 'gemini') {
+    return {
+      ...(mime ? { responseMimeType: mime } : {}),
+      ...(schema ? { responseSchema: schema } : {}),
+    }
+  }
+  return {}
+}
+
 export async function completeTurn({
   ref,
   messages,
   system = '',
   reasoning = '',
   tools = [],
+  toolChoice,
+  responseFormat,
+  maxOutputTokens,
+  temperature,
+  topP,
+  topK,
+  stopSequences,
+  maxImages,
+  allowAllMedia = false,
+  onUsage,
+  fetchImpl = fetch,
   signal,
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = nonStreamingEndpointFor(provider)
-  const body = turnBodyFor(provider, messages, system, reasoning, tools, false)
+  const body = turnBodyFor(provider, messages, system, reasoning, tools, false, {
+    toolChoice,
+    responseFormat,
+    maxOutputTokens,
+    temperature,
+    topP,
+    topK,
+    stopSequences,
+    maxImages,
+    allowAllMedia,
+  })
 
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
@@ -829,13 +1147,25 @@ export async function completeTurn({
     throw new Error(redactText(`HTTP ${res.status}: ${errText.slice(0, 500)}`, providers))
   }
   const data = await res.json()
-  return parseTurnJson(provider, data, providers)
+  const parsed = parseTurnJson(provider, data, providers)
+  if (parsed.usage) onUsage?.(parsed.usage)
+  return parsed
 }
 
-function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false) {
+export function turnBodyFor(provider, messages, system = '', reasoning = '', tools = [], stream = false, options = {}) {
   const effort = resolveEffortForModel(provider, reasoning)
   const budget = reasoningBudget(effort)
   const toolDefs = Array.isArray(tools) ? tools : []
+  const maxOut = resolveMaxOutputTokens(provider, options?.maxOutputTokens)
+  const hasTools = toolDefs.length > 0
+  const toolChoicePart = formatToolChoiceForProtocol(provider.protocol, options?.toolChoice, hasTools)
+  const respFormatPart = formatResponseFormatForProtocol(provider.protocol, options?.responseFormat)
+  const temp = typeof options?.temperature === 'number' && Number.isFinite(options.temperature) ? options.temperature : undefined
+  const topP = typeof options?.topP === 'number' && Number.isFinite(options.topP) ? options.topP : undefined
+  const topK = typeof options?.topK === 'number' && Number.isFinite(options.topK) ? Math.floor(options.topK) : undefined
+  const stopSeqs = Array.isArray(options?.stopSequences) && options.stopSequences.length
+    ? options.stopSequences.map(String)
+    : undefined
 
   if (provider.protocol === 'openai') {
     const list = Array.isArray(messages) ? messages : []
@@ -844,15 +1174,20 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       model: provider.model,
       messages: [...(system && !hasSys ? [{ role: 'system', content: system }] : []), ...list],
       stream,
-      ...(provider.maxTokens ? { max_tokens: provider.maxTokens } : {}),
+      ...(stream && options?.includeUsage ? { stream_options: { include_usage: true } } : {}),
+      ...(maxOut ? { max_tokens: maxOut } : {}),
       ...(effort ? { reasoning_effort: effort } : {}),
-      ...(toolDefs.length ? {
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { top_p: topP } : {}),
+      ...(stopSeqs ? { stop: stopSeqs } : {}),
+      ...respFormatPart,
+      ...(hasTools ? {
         tools: toolDefs.map(t => ({
           type: 'function',
           function: { name: t.name, description: t.description, parameters: t.parameters },
         })),
-        tool_choice: 'auto',
       } : {}),
+      ...(hasTools || options?.toolChoice === 'none' ? toolChoicePart : {}),
     }
   }
   if (provider.protocol === 'openai-responses') {
@@ -861,9 +1196,12 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
       instructions: system || undefined,
       input: Array.isArray(messages) ? messages : [],
       stream,
-      max_output_tokens: provider.maxTokens || 8192,
+      max_output_tokens: maxOut || 8192,
       ...(effort && effort !== 'off' ? { reasoning: { effort, summary: 'auto' } } : {}),
-      ...(toolDefs.length ? {
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { top_p: topP } : {}),
+      ...respFormatPart,
+      ...(hasTools ? {
         tools: toolDefs.map(t => ({
           type: 'function',
           name: t.name,
@@ -871,29 +1209,41 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
           parameters: t.parameters,
         })),
       } : {}),
+      ...(hasTools || options?.toolChoice === 'none' ? toolChoicePart : {}),
     }
   }
   if (provider.protocol === 'anthropic') {
-    const baseMax = provider.maxTokens || 8192
+    const baseMax = maxOut || 8192
     return {
       model: provider.model,
       system: system || undefined,
       messages: Array.isArray(messages) ? messages : [],
       stream,
       max_tokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
-      ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
-      ...(toolDefs.length ? {
+      ...(budget
+        ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } }
+        : (temp !== undefined ? { temperature: temp } : {})),
+      ...(!budget && topP !== undefined ? { top_p: topP } : {}),
+      ...(!budget && topK !== undefined ? { top_k: topK } : {}),
+      ...(stopSeqs ? { stop_sequences: stopSeqs } : {}),
+      ...(hasTools ? {
         tools: toolDefs.map(t => ({
           name: t.name,
           description: t.description,
           input_schema: t.parameters,
         })),
       } : {}),
+      ...(hasTools || options?.toolChoice === 'none' ? toolChoicePart : {}),
     }
   }
   const contents = (Array.isArray(messages) ? messages : []).map(m => {
     if (Array.isArray(m?.parts)) return { role: m.role === 'assistant' ? 'model' : (m.role || 'user'), parts: m.parts }
-    return { role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user', parts: [{ text: String(m?.content || '') }] }
+    const parts = []
+    const imgs = cleanImages(m?.images, options)
+    for (const img of imgs) parts.push({ inlineData: { mimeType: img.mimeType, data: img.base64 } })
+    const text = String(m?.content || '')
+    if (text || !parts.length) parts.push({ text })
+    return { role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user', parts }
   })
   const thinkingConfig = effort === 'off'
     ? { thinkingBudget: 0 }
@@ -902,10 +1252,15 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     contents,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
-      maxOutputTokens: provider.maxTokens || 8192,
+      maxOutputTokens: maxOut || 8192,
       ...(thinkingConfig ? { thinkingConfig } : {}),
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { topP } : {}),
+      ...(topK !== undefined ? { topK } : {}),
+      ...(stopSeqs ? { stopSequences: stopSeqs } : {}),
+      ...respFormatPart,
     },
-    ...(toolDefs.length ? {
+    ...(hasTools ? {
       tools: [{
         functionDeclarations: toolDefs.map(t => ({
           name: t.name,
@@ -914,6 +1269,7 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
         })),
       }],
     } : {}),
+    ...(hasTools || options?.toolChoice === 'none' ? toolChoicePart : {}),
   }
 }
 
@@ -923,6 +1279,7 @@ function parseTurnJson(provider, data, providers) {
     const errMsg = extractError(provider, item)
     if (errMsg) throw new Error(redactText(errMsg, providers))
   }
+  const usage = extractUsage(provider, data)
   if (provider.protocol === 'openai') {
     const msg = data?.choices?.[0]?.message || {}
     const rawText = textFrom(msg.content)
@@ -941,7 +1298,7 @@ function parseTurnJson(provider, data, providers) {
         arguments: safeParseArgs(tc?.function?.arguments),
       }))
       .filter(tc => tc.name)
-    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || '') }
+    return { protocol: 'openai', text, reasoning: rText, toolCalls, rawAssistant: msg, finishReason: String(data?.choices?.[0]?.finish_reason || ''), usage }
   }
   if (provider.protocol === 'openai-responses') {
     const output = Array.isArray(data?.output) ? data.output : []
@@ -956,7 +1313,7 @@ function parseTurnJson(provider, data, providers) {
         name: item.name,
         arguments: safeParseArgs(item.arguments),
       }))
-    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason }
+    return { protocol: 'openai-responses', text, reasoning: rText, toolCalls, rawOutput: output, finishReason, usage }
   }
   if (provider.protocol === 'anthropic') {
     const content = Array.isArray(data?.content) ? data.content : []
@@ -969,7 +1326,7 @@ function parseTurnJson(provider, data, providers) {
         name: b.name,
         arguments: safeParseArgs(b.input),
       }))
-    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || '') }
+    return { protocol: 'anthropic', text, reasoning: rText, toolCalls, rawContent: content, finishReason: String(data?.stop_reason || ''), usage }
   }
   const parts = items.flatMap(item => Array.isArray(item?.candidates?.[0]?.content?.parts) ? item.candidates[0].content.parts : [])
   const rText = extractReasoning(provider, items)
@@ -977,12 +1334,12 @@ function parseTurnJson(provider, data, providers) {
   const toolCalls = parts
     .filter(p => p?.functionCall?.name)
     .map((p, idx) => ({
-      id: `gem_fc_${idx}`,
+      id: p.functionCall.id || `gem_fc_${idx}`,
       name: p.functionCall.name,
       arguments: safeParseArgs(p.functionCall.args),
     }))
   const gemReason = String(items.findLast(item => item?.candidates?.[0]?.finishReason)?.candidates[0].finishReason || '')
-  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason }
+  return { protocol: 'gemini', text, reasoning: rText, toolCalls, rawParts: parts, finishReason: gemReason, usage }
 }
 
 export async function streamTurnWithTools({
@@ -991,12 +1348,24 @@ export async function streamTurnWithTools({
   system = '',
   reasoning = '',
   tools = [],
+  toolChoice,
+  responseFormat,
+  maxOutputTokens,
+  temperature,
+  topP,
+  topK,
+  stopSequences,
+  maxImages,
+  allowAllMedia = false,
+  includeUsage = false,
   onDelta,
   onReasoning,
   onToolDelta,
+  onUsage,
   onActivity,
   onConnected,
   onKeepalive,
+  fetchImpl = fetch,
   signal,
   idleTimeoutMs = 240_000,
   keepaliveTimeoutMs = 420_000,
@@ -1004,7 +1373,18 @@ export async function streamTurnWithTools({
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
   const { url, headers } = endpointFor(provider)
-  const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
+  const body = turnBodyFor(provider, messages, system, reasoning, tools, true, {
+    toolChoice,
+    responseFormat,
+    maxOutputTokens,
+    temperature,
+    topP,
+    topK,
+    stopSequences,
+    maxImages,
+    allowAllMedia,
+    includeUsage,
+  })
   const startedAt = Date.now()
 
   const idleAc = new AbortController()
@@ -1019,7 +1399,7 @@ export async function streamTurnWithTools({
   bumpIdle()
 
   try {
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
@@ -1036,19 +1416,29 @@ export async function streamTurnWithTools({
       const parsed = parseTurnJson(provider, data, providers)
       if (parsed.reasoning) onReasoning?.(parsed.reasoning, parsed.reasoning)
       if (parsed.text) onDelta?.(parsed.text, parsed.text)
+      if (parsed.usage) onUsage?.(parsed.usage)
       return parsed
     }
 
     let full = ''
     let reasoningFull = ''
+    let usage = null
     let receivedPayload = false
     let keepaliveCount = 0
     const emit = text => { if (text) { receivedPayload = true; full += text; onDelta?.(text, full) } }
     const emitReasoning = text => { if (text) { receivedPayload = true; reasoningFull += text; onReasoning?.(text, reasoningFull) } }
+    const recordUsage = payload => {
+      const nextUsage = extractUsage(provider, payload, usage)
+      if (nextUsage) {
+        usage = nextUsage
+        onUsage?.(usage)
+      }
+    }
     const splitter = provider.protocol === 'openai' ? createThinkSplitter(emitReasoning, emit) : null
 
     const oaiToolMap = new Map()
     const respItemsById = new Map()
+    const respItemKeyByIndex = new Map()
     let respFinalOutput = null
     const anthBlocks = new Map()
     const gemParts = []
@@ -1069,6 +1459,7 @@ export async function streamTurnWithTools({
       try { payload = JSON.parse(raw) } catch { return }
       const errMsg = extractError(provider, payload)
       if (errMsg) throw new Error(redactText(errMsg, providers))
+      recordUsage(payload)
 
       if (provider.protocol === 'openai') {
         const fr = payload?.choices?.[0]?.finish_reason
@@ -1102,20 +1493,57 @@ export async function streamTurnWithTools({
         if (rText) emitReasoning(rText)
         const dText = extractDelta(provider, payload, { streaming: true })
         if (dText) emit(dText)
-        if (payload?.type === 'response.output_item.added' && payload?.item?.id) {
-          const item = { ...payload.item, arguments: payload.item.arguments || '' }
-          respItemsById.set(payload.item.id, item)
+        if (payload?.type === 'response.output_item.added' && payload?.item) {
+          const itemKey = payload.item.id || payload.item.call_id || `idx_${payload.output_index ?? respItemsById.size}`
+          const item = { ...payload.item, id: itemKey, arguments: payload.item.arguments || '' }
+          respItemsById.set(itemKey, item)
+          if (payload.output_index !== undefined && payload.output_index !== null) {
+            respItemKeyByIndex.set(payload.output_index, itemKey)
+          }
           if (item.type === 'function_call' && item.name) {
             receivedPayload = true
-            onToolDelta?.({ index: respItemsById.size - 1, id: item.call_id || item.id, name: item.name, argsChars: String(item.arguments || '').length })
+            onToolDelta?.({ index: payload.output_index ?? (respItemsById.size - 1), id: item.call_id || item.id, name: item.name, argsChars: String(item.arguments || '').length })
           }
-        } else if (payload?.type === 'response.function_call_arguments.delta' && payload?.item_id) {
-          const cur = respItemsById.get(payload.item_id) || { type: 'function_call', id: payload.item_id, call_id: payload.item_id, name: '', arguments: '' }
+        } else if (payload?.type === 'response.function_call_arguments.delta' && (payload?.item_id || payload?.output_index !== undefined)) {
+          const itemKey = (payload.item_id && respItemsById.has(payload.item_id))
+            ? payload.item_id
+            : ((payload.output_index !== undefined && respItemKeyByIndex.has(payload.output_index))
+              ? respItemKeyByIndex.get(payload.output_index)
+              : (payload.item_id || `idx_${payload.output_index}`))
+          const cur = respItemsById.get(itemKey) || { type: 'function_call', id: itemKey, call_id: itemKey, name: '', arguments: '' }
           cur.arguments = `${cur.arguments || ''}${payload.delta || ''}`
-          respItemsById.set(payload.item_id, cur)
-          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length }) }
-        } else if (payload?.type === 'response.output_item.done' && payload?.item?.id) {
-          respItemsById.set(payload.item.id, payload.item)
+          respItemsById.set(itemKey, cur)
+          if (payload.output_index !== undefined && payload.output_index !== null) {
+            respItemKeyByIndex.set(payload.output_index, itemKey)
+          }
+          if (cur.name) { receivedPayload = true; onToolDelta?.({ index: payload.output_index ?? 0, id: cur.call_id || cur.id, name: cur.name, argsChars: cur.arguments.length }) }
+        } else if (payload?.type === 'response.function_call_arguments.done' && (payload?.item_id || payload?.output_index !== undefined)) {
+          const itemKey = (payload.item_id && respItemsById.has(payload.item_id))
+            ? payload.item_id
+            : ((payload.output_index !== undefined && respItemKeyByIndex.has(payload.output_index))
+              ? respItemKeyByIndex.get(payload.output_index)
+              : (payload.item_id || `idx_${payload.output_index}`))
+          const cur = respItemsById.get(itemKey) || { type: 'function_call', id: itemKey, call_id: itemKey, name: payload.name || '', arguments: '' }
+          if (payload.name && !cur.name) cur.name = payload.name
+          if (typeof payload.arguments === 'string') cur.arguments = payload.arguments
+          respItemsById.set(itemKey, cur)
+          if (payload.output_index !== undefined && payload.output_index !== null) {
+            respItemKeyByIndex.set(payload.output_index, itemKey)
+          }
+        } else if (payload?.type === 'response.output_item.done' && payload?.item) {
+          const itemKey = (payload.item.id && respItemsById.has(payload.item.id))
+            ? payload.item.id
+            : ((payload.output_index !== undefined && respItemKeyByIndex.has(payload.output_index))
+              ? respItemKeyByIndex.get(payload.output_index)
+              : (payload.item.id || payload.item.call_id || `idx_${payload.output_index ?? respItemsById.size}`))
+          const prev = respItemsById.get(itemKey)
+          const merged = prev
+            ? { ...prev, ...payload.item, arguments: payload.item.arguments || prev.arguments || '' }
+            : payload.item
+          respItemsById.set(itemKey, merged)
+          if (payload.output_index !== undefined && payload.output_index !== null) {
+            respItemKeyByIndex.set(payload.output_index, itemKey)
+          }
         } else if (['response.completed', 'response.incomplete'].includes(payload?.type) && Array.isArray(payload?.response?.output)) {
           respFinalOutput = payload.response.output
         }
@@ -1237,12 +1665,20 @@ export async function streamTurnWithTools({
         toolCalls: toolCalls.map(({ _rawArgs, ...rest }) => rest),
         rawAssistant,
         finishReason,
+        usage,
       }
     }
 
     if (provider.protocol === 'openai-responses') {
       const streamedOutput = [...respItemsById.values()]
-      const rawOutput = respFinalOutput || streamedOutput
+      const rawOutput = respFinalOutput?.length
+        ? respFinalOutput.map(item => {
+            if (item?.type !== 'function_call' || item.arguments) return item
+            const streamed = (item.id && respItemsById.get(item.id))
+              || streamedOutput.find(s => s?.type === 'function_call' && ((item.call_id && s.call_id === item.call_id) || (item.id && s.id === item.id)))
+            return streamed?.arguments ? { ...item, arguments: streamed.arguments } : item
+          })
+        : streamedOutput
       rejectTruncatedResponseCalls(finishReason, rawOutput, streamedOutput)
       const toolCalls = rawOutput
         .filter(item => item?.type === 'function_call' && item?.name)
@@ -1251,7 +1687,7 @@ export async function streamTurnWithTools({
           name: item.name,
           arguments: safeParseArgs(item.arguments),
         }))
-      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason }
+      return { protocol: 'openai-responses', text: full, reasoning: reasoningFull, toolCalls, rawOutput, finishReason, usage }
     }
 
     if (provider.protocol === 'anthropic') {
@@ -1269,17 +1705,17 @@ export async function streamTurnWithTools({
           name: b.name,
           arguments: safeParseArgs(b.input),
         }))
-      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason }
+      return { protocol: 'anthropic', text: full, reasoning: reasoningFull, toolCalls, rawContent, finishReason, usage }
     }
 
     const toolCalls = gemParts
       .filter(p => p?.functionCall?.name)
       .map((p, idx) => ({
-        id: `gem_fc_${idx}`,
+        id: p.functionCall.id || `gem_fc_${idx}`,
         name: p.functionCall.name,
         arguments: safeParseArgs(p.functionCall.args),
       }))
-    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason }
+    return { protocol: 'gemini', text: full, reasoning: reasoningFull, toolCalls, rawParts: gemParts, finishReason, usage }
   } finally {
     if (idleTimer) clearTimeout(idleTimer)
   }

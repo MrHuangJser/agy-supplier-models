@@ -1,13 +1,12 @@
 {
   "name": "agy-supplier-models-sidecar",
-  "version": "1.7.6",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Antigravity sidecar and MCP server for supplier models and third-party tool-use subagents.",
+  "description": "Antigravity Native CCPA Hybrid Gateway sidecar for Google OAuth and third-party supplier model coexistence.",
   "main": "main.mjs",
   "scripts": {
     "start": "node main.mjs",
-    "mcp": "node mcp.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "engines": { "node": ">=20" }

@@ -7,19 +7,26 @@ import { after, before, describe, it } from 'node:test'
 import {
   buildRequestBody,
   cleanImages,
+  completeTurn,
   endpointFor,
   extractDelta,
   extractError,
   extractReasoning,
+  extractUsage,
   findModel,
   formatProtocolMessages,
   loadCatalog,
+  modelReasoningEfforts,
   normalizeMessages,
   publicCatalog,
   reasoningBudget,
   streamCompletion,
   streamTurnWithTools,
+  turnBodyFor,
 } from '../provider.mjs'
+
+const prevMetadataCacheEnv = process.env.AGY_SUPPLIER_METADATA_CACHE
+process.env.AGY_SUPPLIER_METADATA_CACHE = path.join(os.tmpdir(), `agy-prov-no-cache-${process.pid}.json`)
 
 let server
 let baseUrl = ''
@@ -37,6 +44,8 @@ before(async () => {
 
 after(async () => {
   await new Promise(resolve => server.close(resolve))
+  if (prevMetadataCacheEnv === undefined) delete process.env.AGY_SUPPLIER_METADATA_CACHE
+  else process.env.AGY_SUPPLIER_METADATA_CACHE = prevMetadataCacheEnv
 })
 
 const mkProviders = (protocol, url = `${baseUrl}/v1`, models = ['m1']) => [
@@ -625,5 +634,384 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
       }),
       /保活心跳/,
     )
+  })
+})
+
+describe('provider.mjs rich modelMeta, usage reporting, and multimodal/tool options', () => {
+  it('preserves rich modelMeta and prioritizes maxOutputTokens without ever sending contextWindow as output limit', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sup-rich-meta-'))
+    const shared = path.join(tmp, 'ai-providers.json')
+    const local = path.join(tmp, 'config.json')
+    fs.writeFileSync(shared, JSON.stringify({
+      providers: [{
+        id: 'soul',
+        name: 'Soul BCE',
+        protocol: 'openai-responses',
+        baseUrl: 'https://codes.soulapp-inc.cn/bce/responses',
+        apiKey: 'sk-soul',
+        maxTokens: 8192,
+        models: ['deepseek-v4.1-flash-1214', 'ctx-only-model'],
+        modelMeta: {
+          'deepseek-v4.1-flash-1214': {
+            contextWindow: 1000000,
+            maxOutputTokens: 250000,
+            supportsImages: true,
+            supportsThinking: true,
+            thinkingBudget: 16384,
+            supportedMimeTypes: { 'image/png': true, 'image/jpeg': true },
+            displayName: 'DeepSeek V4.1 Flash',
+            tagTitle: 'Soul BCE',
+            description: '1M context model',
+          },
+          'ctx-only-model': {
+            maxContextTokens: 1000000,
+          },
+        },
+      }],
+    }))
+    const catalog = loadCatalog({ localStore: local, sharedStore: shared })
+    const ds = findModel('soul::deepseek-v4.1-flash-1214', catalog)
+    assert.equal(ds.contextWindow, 1000000)
+    assert.equal(ds.maxOutputTokens, 250000)
+    assert.equal(ds.meta.displayName, 'DeepSeek V4.1 Flash')
+    assert.equal(ds.meta.tagTitle, 'Soul BCE')
+    assert.equal(ds.meta.thinkingBudget, 16384)
+    assert.equal(ds.meta.supportsImages, true)
+    assert.equal(ds.meta.supportsThinking, true)
+    assert.deepEqual(ds.meta.supportedMimeTypes, { 'image/png': true, 'image/jpeg': true })
+
+    // Verify endpointFor preserves https://codes.soulapp-inc.cn/bce/responses verbatim
+    assert.equal(endpointFor(ds).url, 'https://codes.soulapp-inc.cn/bce/responses')
+
+    // maxOutputTokens takes precedence over provider.maxTokens
+    const dsBody = buildRequestBody(ds, [{ role: 'user', content: 'hi' }])
+    assert.equal(dsBody.max_output_tokens, 250000)
+
+    // contextWindow is NEVER accidentally sent as max_output_tokens
+    const ctxOnly = findModel('soul::ctx-only-model', catalog)
+    assert.equal(ctxOnly.contextWindow, 1000000)
+    assert.equal(ctxOnly.maxOutputTokens, undefined)
+    const ctxBody = buildRequestBody(ctxOnly, [{ role: 'user', content: 'hi' }])
+    assert.equal(ctxBody.max_output_tokens, 8192)
+    assert.notEqual(ctxBody.max_output_tokens, 1000000)
+
+    // publicCatalog exposes rich metadata
+    const pub = publicCatalog(catalog)
+    const dsPub = pub[0].models.find(m => m.model === 'deepseek-v4.1-flash-1214')
+    assert.equal(dsPub.contextWindow, 1000000)
+    assert.equal(dsPub.maxOutputTokens, 250000)
+    assert.equal(dsPub.displayName, 'DeepSeek V4.1 Flash')
+    assert.equal(dsPub.supportsImages, true)
+
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('reports normalized token usage across all 4 protocols in streamTurnWithTools, streamCompletion, and completeTurn', async () => {
+    // 1. OpenAI (streaming + includeUsage)
+    let capturedBody = null
+    handler = (_req, res, body) => {
+      capturedBody = JSON.parse(body)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n')
+      res.write('data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165,"prompt_tokens_details":{"cached_tokens":30},"completion_tokens_details":{"reasoning_tokens":15}}}\n\n')
+      res.end('data: [DONE]\n\n')
+    }
+    const oaiUsages = []
+    const oaiTurn = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      includeUsage: true,
+      onUsage: u => oaiUsages.push(u),
+    })
+    assert.deepEqual(capturedBody.stream_options, { include_usage: true })
+    assert.deepEqual(oaiTurn.usage, {
+      promptTokens: 120,
+      completionTokens: 30,
+      thoughtsTokens: 15,
+      cachedTokens: 30,
+      totalTokens: 165,
+    })
+    assert.equal(oaiUsages.length, 1)
+
+    let scUsage = null
+    const scText = await streamCompletion({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai'),
+      includeUsage: true,
+      onUsage: u => { scUsage = u },
+    })
+    assert.equal(scText, 'hello')
+    assert.equal(scUsage.totalTokens, 165)
+
+    // 2. OpenAI Responses (response.completed)
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"response.output_text.delta","delta":"ok"}\n\n')
+      res.end('data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":200,"output_tokens":80,"total_tokens":280,"input_tokens_details":{"cached_tokens":50},"output_tokens_details":{"reasoning_tokens":25}}}}\n\n')
+    }
+    const respTurn = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('openai-responses'),
+    })
+    assert.deepEqual(respTurn.usage, {
+      promptTokens: 200,
+      completionTokens: 55,
+      thoughtsTokens: 25,
+      cachedTokens: 50,
+      totalTokens: 280,
+    })
+
+    // 3. Anthropic (message_start + message_delta merge including cache_read + cache_creation)
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"type":"message_start","message":{"usage":{"input_tokens":310,"cache_read_input_tokens":100,"cache_creation_input_tokens":50,"output_tokens":1}}}\n\n')
+      res.write('data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n')
+      res.write('data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n')
+      res.write('data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}\n\n')
+      res.end('data: {"type":"message_stop"}\n\n')
+    }
+    const anthTurn = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('anthropic'),
+    })
+    assert.deepEqual(anthTurn.usage, {
+      promptTokens: 460,
+      completionTokens: 42,
+      thoughtsTokens: 0,
+      cachedTokens: 100,
+      totalTokens: 502,
+    })
+
+    // 4. Gemini (usageMetadata in non-streaming completeTurn)
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+        usageMetadata: {
+          promptTokenCount: 500,
+          candidatesTokenCount: 90,
+          thoughtsTokenCount: 40,
+          cachedContentTokenCount: 150,
+          totalTokenCount: 630,
+        },
+      }))
+    }
+    const gemTurn = await completeTurn({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'hi' }],
+      providers: mkProviders('gemini', `${baseUrl}/v1beta`),
+    })
+    assert.deepEqual(gemTurn.usage, {
+      promptTokens: 500,
+      completionTokens: 90,
+      thoughtsTokens: 40,
+      cachedTokens: 150,
+      totalTokens: 630,
+    })
+
+    // Sanity check direct extractUsage helper (including reasoning subtraction & Anthropic cache carry-forward)
+    assert.equal(extractUsage({ protocol: 'openai' }, { choices: [] }), null)
+
+    assert.deepEqual(
+      extractUsage({ protocol: 'openai' }, {
+        usage: {
+          prompt_tokens: 1000,
+          completion_tokens: 400,
+          completion_tokens_details: { reasoning_tokens: 350 },
+        },
+      }),
+      {
+        promptTokens: 1000,
+        completionTokens: 50,
+        thoughtsTokens: 350,
+        cachedTokens: 0,
+        totalTokens: 1400,
+      },
+    )
+
+    assert.deepEqual(
+      extractUsage({ protocol: 'openai-responses' }, {
+        response: {
+          usage: {
+            input_tokens: 100,
+            output_tokens: 20,
+            output_tokens_details: { reasoning_tokens: 30 },
+          },
+        },
+      }),
+      {
+        promptTokens: 100,
+        completionTokens: 0,
+        thoughtsTokens: 30,
+        cachedTokens: 0,
+        totalTokens: 120,
+      },
+    )
+
+    const anthStart = extractUsage({ protocol: 'anthropic' }, {
+      type: 'message_start',
+      message: {
+        usage: {
+          input_tokens: 500,
+          cache_read_input_tokens: 10000,
+          cache_creation_input_tokens: 2000,
+          output_tokens: 2,
+        },
+      },
+    })
+    assert.deepEqual(anthStart, {
+      promptTokens: 12500,
+      completionTokens: 2,
+      thoughtsTokens: 0,
+      cachedTokens: 10000,
+      totalTokens: 12502,
+    })
+    const anthDelta = extractUsage({ protocol: 'anthropic' }, {
+      type: 'message_delta',
+      usage: {
+        output_tokens: 120,
+        cache_read_input_tokens: 10500,
+      },
+    }, anthStart)
+    assert.deepEqual(anthDelta, {
+      promptTokens: 13000,
+      completionTokens: 120,
+      thoughtsTokens: 0,
+      cachedTokens: 10500,
+      totalTokens: 13120,
+    })
+  })
+
+  it('supports maxImages override, allowAllMedia, toolChoice, and responseFormat in turnBodyFor', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    const pdf = 'data:application/pdf;base64,JVBERi0xLjQ='
+    const sixPngs = Array.from({ length: 6 }, () => png)
+
+    // Default cap remains 4 for legacy callers
+    assert.equal(cleanImages(sixPngs).length, 4)
+    assert.equal(cleanImages(sixPngs, { maxImages: 16 }).length, 6)
+    assert.equal(cleanImages([pdf]).length, 0)
+    assert.equal(cleanImages([pdf], { allowAllMedia: true }).length, 1)
+
+    const tools = [{ name: 'lookup', description: 'Lookup', parameters: { type: 'object', properties: {} } }]
+    const responseFormat = {
+      responseMimeType: 'application/json',
+      responseSchema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    }
+
+    const oaiBody = turnBodyFor({ protocol: 'openai', model: 'gpt-4o' }, [{ role: 'user', content: 'hi' }], '', '', tools, true, {
+      toolChoice: { name: 'lookup' },
+      responseFormat,
+      includeUsage: true,
+    })
+    assert.deepEqual(oaiBody.tool_choice, { type: 'function', function: { name: 'lookup' } })
+    assert.equal(oaiBody.response_format.type, 'json_schema')
+    assert.deepEqual(oaiBody.stream_options, { include_usage: true })
+
+    const respBody = turnBodyFor({ protocol: 'openai-responses', model: 'gpt-5' }, [{ role: 'user', content: 'hi' }], '', '', tools, true, {
+      toolChoice: 'required',
+      responseFormat,
+    })
+    assert.equal(respBody.tool_choice, 'required')
+    assert.equal(respBody.text.format.type, 'json_schema')
+
+    const anthBody = turnBodyFor({ protocol: 'anthropic', model: 'claude-4' }, [{ role: 'user', content: 'hi' }], '', '', tools, true, {
+      toolChoice: 'required',
+    })
+    assert.deepEqual(anthBody.tool_choice, { type: 'any' })
+
+    const gemBody = turnBodyFor({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], '', '', tools, true, {
+      toolChoice: { name: 'lookup' },
+      responseFormat,
+    })
+    assert.deepEqual(gemBody.toolConfig, { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['lookup'] } })
+    assert.equal(gemBody.generationConfig.responseMimeType, 'application/json')
+  })
+
+  it('tracks parallel openai-responses function_call deltas by output_index and preserves streamed arguments when response.completed omits them', async () => {
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      // Item 0 has no item.id (only call_id + output_index); delta arrives with output_index only
+      res.write('data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_idx_0","name":"read_file","arguments":""}}\n\n')
+      res.write('data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\\"path\\":\\"a.txt\\"}"}\n\n')
+      // Item 1 has item.id; response.completed omits arguments -> must preserve streamed arguments
+      res.write('data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_idx_1","name":"read_file","arguments":""}}\n\n')
+      res.write('data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\\"path\\":\\"b.txt\\"}"}\n\n')
+      res.end('data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_idx_0","name":"read_file","arguments":""},{"id":"fc_1","type":"function_call","call_id":"call_idx_1","name":"read_file","arguments":""}]}}\n\n')
+    }
+
+    const res = await streamTurnWithTools({
+      ref: 'p1::m1',
+      messages: [{ role: 'user', content: 'read both' }],
+      tools: [{ name: 'read_file', description: 'read', parameters: { type: 'object' } }],
+      providers: mkProviders('openai-responses'),
+    })
+    assert.deepEqual(res.toolCalls, [
+      { id: 'call_idx_0', name: 'read_file', arguments: { path: 'a.txt' } },
+      { id: 'call_idx_1', name: 'read_file', arguments: { path: 'b.txt' } },
+    ])
+  })
+
+  it('resolves modelReasoningEfforts with priority explicit modelMeta > provider > public catalog cache > inference fallback', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-prov-meta-cache-'))
+    const cachePath = path.join(tmp, 'public-catalog.json')
+    fs.writeFileSync(cachePath, JSON.stringify({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      entries: {
+        'gpt-5.2': {
+          contextWindow: 400000,
+          maxOutputTokens: 128000,
+          supportsImages: true,
+          supportsThinking: true,
+          reasoningEfforts: ['off', 'low', 'medium', 'high', 'xhigh'],
+          defaultEffort: 'medium',
+          source: 'models.dev',
+        },
+        'custom-no-think': {
+          contextWindow: 128000,
+          supportsThinking: false,
+          source: 'models.dev',
+        },
+      },
+    }), 'utf8')
+
+    // 1. Public cache overrides inferReasoningEfforts fallback (gpt-5 inferred is minimal..high; public is off,low,medium,high,xhigh)
+    assert.deepEqual(
+      modelReasoningEfforts({ id: 'p', name: 'OpenAI', protocol: 'openai' }, 'gpt-5.2', { metadataCachePath: cachePath }),
+      ['off', 'low', 'medium', 'high', 'xhigh'],
+    )
+    // 2. Public cache supportsThinking=false returns [] instead of default inferred efforts
+    assert.deepEqual(
+      modelReasoningEfforts({ id: 'p', name: 'Custom', protocol: 'openai' }, 'custom-no-think', { metadataCachePath: cachePath }),
+      [],
+    )
+    // 3. Explicit provider.reasoningEfforts overrides public cache
+    assert.deepEqual(
+      modelReasoningEfforts({ id: 'p', name: 'OpenAI', protocol: 'openai', reasoningEfforts: ['low', 'high'] }, 'gpt-5.2', { metadataCachePath: cachePath }),
+      ['low', 'high'],
+    )
+    // 4. Explicit modelMeta.reasoningEfforts overrides both provider and public cache
+    assert.deepEqual(
+      modelReasoningEfforts({
+        id: 'p',
+        name: 'OpenAI',
+        protocol: 'openai',
+        reasoningEfforts: ['low', 'high'],
+        modelMeta: { 'gpt-5.2': { reasoningEfforts: ['minimal', 'max'] } },
+      }, 'gpt-5.2', { metadataCachePath: cachePath }),
+      ['minimal', 'max'],
+    )
+    // 5. Missing/corrupt cache safely falls back to inferReasoningEfforts without throwing
+    assert.deepEqual(
+      modelReasoningEfforts({ id: 'p', name: 'OpenAI', protocol: 'openai' }, 'gpt-5.2', { metadataCachePath: path.join(tmp, 'missing.json') }),
+      ['minimal', 'low', 'medium', 'high'],
+    )
+
+    fs.rmSync(tmp, { recursive: true, force: true })
   })
 })
