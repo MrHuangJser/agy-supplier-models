@@ -387,6 +387,10 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     )
     assert.deepEqual(pickHybridConfigPatch({ defaultSwarmWorkerModel: '   ' }), { defaultSwarmWorkerModel: '' })
     assert.deepEqual(pickHybridConfigPatch({ defaultSwarmWorkerModel: 123 }), {})
+    assert.deepEqual(
+      pickHybridConfigPatch({ swarmRoleModels: { verifier: ' gemini-4-neon-high ', monitor: ' gemini-4-hydrogen-low ', ignored: 'x' } }),
+      { swarmRoleModels: { verifier: 'gemini-4-neon-high', monitor: 'gemini-4-hydrogen-low' } },
+    )
     assert.deepEqual(pickHybridConfigPatch({ port: 50112 }), { port: 50112 })
 
     // 8. Port update validates range and restarts in-process server onto new port
