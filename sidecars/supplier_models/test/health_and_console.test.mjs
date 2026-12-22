@@ -159,6 +159,10 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.ok(SIDE_PANEL_HTML.includes('公共元信息库'))
     assert.ok(SIDE_PANEL_HTML.includes('刷新公共元信息库'))
     assert.ok(SIDE_PANEL_HTML.includes('exposeToSubagent'))
+    assert.ok(SIDE_PANEL_HTML.includes('defaultSwarmWorkerModel'))
+    assert.ok(SIDE_PANEL_HTML.includes('默认蜂群力工模型'))
+    assert.ok(SIDE_PANEL_HTML.includes('跟随主会话（默认）'))
+    assert.ok(SIDE_PANEL_HTML.includes('PreToolUse'))
     assert.ok(SIDE_PANEL_HTML.includes('flashLite'))
     assert.ok(SIDE_PANEL_HTML.includes('热刷新原生模型'))
     assert.ok(SIDE_PANEL_HTML.includes('高级与手动管理'))
@@ -206,6 +210,8 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     const enHtml = renderSidePanel('en')
     const viHtml = renderSidePanel('vi')
     assert.ok(enHtml.includes('Native Hybrid Gateway (OAuth + Third-Party Coexistence)'))
+    assert.ok(enHtml.includes('Default Swarm Worker Model'))
+    assert.ok(enHtml.includes('Follow Main Session (Default)'))
     assert.ok(enHtml.includes('Hot-Refresh Native Models'))
     assert.ok(enHtml.includes('Public Metadata Cache'))
     assert.ok(enHtml.includes('Refresh Metadata Cache'))
@@ -215,6 +221,8 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.ok(enHtml.includes('Auto-fill Meta'))
     assert.ok(enHtml.includes('Save & Refresh AGY'))
     assert.ok(viHtml.includes('Cổng lai gốc (OAuth + Bên thứ ba song song)'))
+    assert.ok(viHtml.includes('Mô hình mặc định cho Worker Swarm'))
+    assert.ok(viHtml.includes('Theo phiên chính (Mặc định)'))
     assert.ok(viHtml.includes('Làm mới nóng mô hình gốc'))
     assert.ok(viHtml.includes('Kho thông số công khai'))
     assert.ok(viHtml.includes('Quản lý nhà cung cấp & Mô hình'))
@@ -229,6 +237,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
       exposeToSubagent: true,
       tieredModelIds: { flashLite: '', flash: '', pro: '' },
       swarmSuggestedRefs: [],
+      defaultSwarmWorkerModel: '',
     }
     let daemonAlive = true
     let launchdInstalled = false
@@ -321,14 +330,16 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.equal(booted.publicMetadata.count, 10827)
     assert.equal(inProcessStarts, 0)
 
-    // 2. Update tier routing config -> posts reload
+    // 2. Update tier routing & defaultSwarmWorkerModel config -> posts reload
     const afterCfg = await controller.updateConfig({
       exposeToSubagent: false,
       tieredModelIds: { flashLite: 'p1::glm-5.3', flash: '', pro: 'p1::kimi-k3.1-pro' },
+      defaultSwarmWorkerModel: '  deepseek-v4.1-flash-1214  ',
     })
     assert.equal(afterCfg.ok, true)
     assert.equal(afterCfg.hybridConfig.exposeToSubagent, false)
     assert.equal(afterCfg.hybridConfig.tieredModelIds.pro, 'p1::kimi-k3.1-pro')
+    assert.equal(afterCfg.hybridConfig.defaultSwarmWorkerModel, 'deepseek-v4.1-flash-1214')
     assert.equal(reloadCalls.length, 1)
 
     // 3. Hot-refresh native models -> reloads hybrid server AND invokes daemonMod.triggerNativeModelRefresh
@@ -362,11 +373,13 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.equal(zshrcConfigured, true)
     assert.equal(inst.status.mode, 'daemon')
 
-    // 7. Pick config patch sanitizes ports and types
+    // 7. Pick config patch sanitizes ports, strings, and types
     assert.deepEqual(
-      pickHybridConfigPatch({ enabled: true, autoBootstrap: false, port: 80, upstreamUrl: ' http://127.0.0.1:50100 ', exposeToSubagent: false }),
-      { enabled: true, autoBootstrap: false, upstreamUrl: 'http://127.0.0.1:50100', exposeToSubagent: false },
+      pickHybridConfigPatch({ enabled: true, autoBootstrap: false, port: 80, upstreamUrl: ' http://127.0.0.1:50100 ', exposeToSubagent: false, defaultSwarmWorkerModel: '  deepseek-v4.1-flash-1214  ' }),
+      { enabled: true, autoBootstrap: false, upstreamUrl: 'http://127.0.0.1:50100', exposeToSubagent: false, defaultSwarmWorkerModel: 'deepseek-v4.1-flash-1214' },
     )
+    assert.deepEqual(pickHybridConfigPatch({ defaultSwarmWorkerModel: '   ' }), { defaultSwarmWorkerModel: '' })
+    assert.deepEqual(pickHybridConfigPatch({ defaultSwarmWorkerModel: 123 }), {})
     assert.deepEqual(pickHybridConfigPatch({ port: 50112 }), { port: 50112 })
 
     await controller.stop()

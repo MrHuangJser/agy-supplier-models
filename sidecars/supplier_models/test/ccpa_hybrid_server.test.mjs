@@ -240,7 +240,7 @@ describe('slot_registry', () => {
     writeFileSync(storePath, JSON.stringify({
       version: 1,
       slots: {
-        'soul::deepseek-v4.1-flash-1214#high': 2500,
+        'soul::deepseek-v4.1-flash-1214#max': 2500,
         'plain::gpt-4o': 1021, // forbidden + out of range -> must reallocate
       },
     }), 'utf8')
@@ -261,18 +261,23 @@ describe('slot_registry', () => {
       seenEnums.add(entry.enumNum)
     }
 
-    // Default effort ('high') emitted first for deepseek, followed by canonical ascending remainder
+    // Default effort ('max', highest supported) emitted first for deepseek, followed by canonical ascending remainder
     const dsEntries = entries1.filter(e => e.ref === 'soul::deepseek-v4.1-flash-1214')
-    assert.deepEqual(dsEntries.map(e => e.effort), ['high', 'minimal', 'low', 'medium', 'max'])
+    assert.deepEqual(dsEntries.map(e => e.effort), ['max', 'minimal', 'low', 'medium', 'high'])
     assert.deepEqual(dsEntries[0].efforts, ['minimal', 'low', 'medium', 'high', 'max'])
-    assert.equal(dsEntries[0].defaultEffort, 'high')
-    assert.equal(dsEntries[0].modelId, 'deepseek-v4.1-flash-1214-high')
+    assert.equal(dsEntries[0].defaultEffort, 'max')
+    assert.equal(dsEntries[0].modelId, 'deepseek-v4.1-flash-1214-max')
     assert.equal(dsEntries[0].baseModelId, 'deepseek-v4.1-flash-1214')
-    assert.equal(dsEntries[0].legacyModelId, 'supplier::soul/deepseek-v4.1-flash-1214-high')
+    assert.equal(dsEntries[0].legacyModelId, 'supplier::soul/deepseek-v4.1-flash-1214-max')
     assert.equal(dsEntries[0].legacyBaseModelId, 'supplier::soul/deepseek-v4.1-flash-1214')
-    assert.equal(dsEntries[0].slotKey, 'soul::deepseek-v4.1-flash-1214#high')
+    assert.equal(dsEntries[0].slotKey, 'soul::deepseek-v4.1-flash-1214#max')
     assert.equal(dsEntries[0].enumNum, 2502)
     assert.equal(dsEntries[0].enumName, 'MODEL_PLACEHOLDER_M1502')
+
+    // Kimi K2.5 supports ['low', 'medium', 'high'] -> highest ('high') emitted first
+    const kimiEntries = entries1.filter(e => e.ref === 'openrouter::kimi-k2.5')
+    assert.deepEqual(kimiEntries.map(e => e.effort), ['high', 'low', 'medium'])
+    assert.equal(kimiEntries[0].defaultEffort, 'high')
 
     // Non-reasoning models remain single plain entries without effort suffix
     const gpt4oEntry = entries1.find(e => e.ref === 'plain::gpt-4o')
@@ -292,7 +297,7 @@ describe('slot_registry', () => {
     // Verify atomic file persistence keyed by slotKey
     const saved = JSON.parse(readFileSync(storePath, 'utf8'))
     assert.equal(saved.version, 1)
-    assert.equal(saved.slots['soul::deepseek-v4.1-flash-1214#high'], 2502)
+    assert.equal(saved.slots['soul::deepseek-v4.1-flash-1214#max'], 2502)
     assert.equal(saved.slots['plain::gpt-4o'], gpt4oEntry.enumNum)
 
     // Reload registry in fresh instance -> keeps exact persisted slots even if 2500 is now free
@@ -302,17 +307,45 @@ describe('slot_registry', () => {
     assert.equal(entries2.find(e => e.ref === 'plain::gpt-4o')?.enumNum, gpt4oEntry.enumNum)
 
     // Exact clean variant, bare clean baseModelId, legacy supplier:: IDs, ref#effort, and bare ref resolution
-    assert.equal(reg2.resolveByModelId('deepseek-v4.1-flash-1214-high')?.enumNum, 2502)
-    assert.equal(reg2.resolveByModelId('deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-high')
+    assert.equal(reg2.resolveByModelId('deepseek-v4.1-flash-1214-max')?.enumNum, 2502)
+    assert.equal(reg2.resolveByModelId('deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-max')
     assert.equal(reg2.resolveByModelId('deepseek-v4.1-flash-1214-low')?.effort, 'low')
-    assert.equal(reg2.resolveByModelId('supplier::soul/deepseek-v4.1-flash-1214-high')?.enumNum, 2502)
-    assert.equal(reg2.resolveByModelId('supplier::soul/deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-high')
+    assert.equal(reg2.resolveByModelId('supplier::soul/deepseek-v4.1-flash-1214-max')?.enumNum, 2502)
+    assert.equal(reg2.resolveByModelId('supplier::soul/deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-max')
     assert.equal(reg2.resolveByModelId('supplier::soul/deepseek-v4.1-flash-1214-low')?.effort, 'low')
-    assert.equal(reg2.resolveByRef('soul::deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-high')
+    assert.equal(reg2.resolveByRef('soul::deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-max')
     assert.equal(reg2.resolveByRef('soul::deepseek-v4.1-flash-1214#low')?.modelId, 'deepseek-v4.1-flash-1214-low')
-    assert.equal(reg2.resolveByEnum(2502)?.modelId, 'deepseek-v4.1-flash-1214-high')
+    assert.equal(reg2.resolveByEnum(2502)?.modelId, 'deepseek-v4.1-flash-1214-max')
     assert.equal(reg2.resolveByEnum(gpt4oEntry.enumName)?.ref, 'plain::gpt-4o')
     assert.equal(reg2.listEntries().length, 15)
+
+    // Explicit meta.defaultEffort override is respected; highest effort applies when omitted (e.g. qwen4 -> xhigh)
+    const reg3 = createSlotRegistry({ storePath: join(dir, 'explicit-slots.json') })
+    const entries3 = reg3.syncCatalog([
+      {
+        id: 'soul',
+        name: 'Soul',
+        protocol: 'openai-responses',
+        baseUrl: 'https://soul.example.com/responses',
+        apiKey: 'sk',
+        models: ['deepseek-v4.1-flash-1214', 'qwen4-35b-a3b'],
+        modelMeta: {
+          'deepseek-v4.1-flash-1214': {
+            reasoningEfforts: ['off', 'low', 'high', 'max'],
+            defaultEffort: 'low',
+          },
+        },
+      },
+    ])
+    const dsCustom = entries3.filter(e => e.ref === 'soul::deepseek-v4.1-flash-1214')
+    assert.deepEqual(dsCustom.map(e => e.effort), ['low', 'off', 'high', 'max'])
+    assert.equal(dsCustom[0].defaultEffort, 'low')
+    assert.equal(reg3.resolveByModelId('deepseek-v4.1-flash-1214')?.modelId, 'deepseek-v4.1-flash-1214-low')
+
+    const qwen4Custom = entries3.filter(e => e.ref === 'soul::qwen4-35b-a3b')
+    assert.deepEqual(qwen4Custom.map(e => e.effort), ['xhigh', 'off', 'low', 'high'])
+    assert.equal(qwen4Custom[0].defaultEffort, 'xhigh')
+    assert.equal(reg3.resolveByModelId('qwen4-35b-a3b')?.modelId, 'qwen4-35b-a3b-xhigh')
   })
 
   it('disambiguates colliding modelIds with --providerId while keeping slotKeys stable and legacy lookup compatible', () => {
@@ -511,21 +544,21 @@ describe('ccpa_hybrid_server', () => {
     assert.equal(fetched.status, 200)
     assert.ok(fetched.json.models['google::gemini-3-pro'])
     assert.equal('supplier::stale/old-model' in fetched.json.models, false)
-    assert.ok(fetched.json.models['deepseek-v4.1-flash-1214-high'])
+    assert.ok(fetched.json.models['deepseek-v4.1-flash-1214-max'])
     assert.ok(fetched.json.models['deepseek-v4.1-flash-1214-low'])
-    // 2500 was claimed by google::gemini-3-pro -> deepseek-high collided with 2500 and reallocated to M1513
+    // 2500 was claimed by google::gemini-3-pro -> deepseek-max collided with 2500 and reallocated to M1513
     // while all other variants preserved their existing slots without churning.
-    const dsHighDetails = fetched.json.models['deepseek-v4.1-flash-1214-high']
+    const dsMaxDetails = fetched.json.models['deepseek-v4.1-flash-1214-max']
     const dsMinDetails = fetched.json.models['deepseek-v4.1-flash-1214-minimal']
-    const qwenHighDetails = fetched.json.models['qwen-3.5-coder-high']
+    const qwenMaxDetails = fetched.json.models['qwen-3.5-coder-max']
     const kimiHighDetails = fetched.json.models['kimi-k2.5-high']
-    assert.notEqual(dsHighDetails.model, 'MODEL_PLACEHOLDER_M1500')
-    assert.equal(dsHighDetails.model, 'MODEL_PLACEHOLDER_M1513')
+    assert.notEqual(dsMaxDetails.model, 'MODEL_PLACEHOLDER_M1500')
+    assert.equal(dsMaxDetails.model, 'MODEL_PLACEHOLDER_M1513')
     assert.equal(dsMinDetails.model, 'MODEL_PLACEHOLDER_M1501')
-    assert.equal(qwenHighDetails.model, 'MODEL_PLACEHOLDER_M1505')
+    assert.equal(qwenMaxDetails.model, 'MODEL_PLACEHOLDER_M1505')
     assert.equal(kimiHighDetails.model, 'MODEL_PLACEHOLDER_M1510')
-    assert.equal(dsHighDetails.modelProvider, 'MODEL_PROVIDER_GOOGLE')
-    assert.equal(dsHighDetails.maxTokens, 1000000)
+    assert.equal(dsMaxDetails.modelProvider, 'MODEL_PROVIDER_GOOGLE')
+    assert.equal(dsMaxDetails.maxTokens, 1000000)
 
     // groupedModels preserves Google groups, strips stale supplier:: groups, and adds active supplier groups
     assert.ok(fetched.json.groupedModels['google::gemini-3-pro'])
@@ -539,7 +572,7 @@ describe('ccpa_hybrid_server', () => {
         { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
         { thinkingSuffix: 'max', thinkingDisplayName: 'Max' },
       ],
-      defaultThinkingSuffix: 'high',
+      defaultThinkingSuffix: 'max',
     })
     assert.deepEqual(fetched.json.groupedModels['kimi-k2.5'], {
       displayName: 'kimi-k2.5',
@@ -552,16 +585,16 @@ describe('ccpa_hybrid_server', () => {
     })
 
     const expectedVariantOrder = [
-      'deepseek-v4.1-flash-1214-high',
+      'deepseek-v4.1-flash-1214-max',
       'deepseek-v4.1-flash-1214-minimal',
       'deepseek-v4.1-flash-1214-low',
       'deepseek-v4.1-flash-1214-medium',
-      'deepseek-v4.1-flash-1214-max',
-      'qwen-3.5-coder-high',
+      'deepseek-v4.1-flash-1214-high',
+      'qwen-3.5-coder-max',
       'qwen-3.5-coder-off',
       'qwen-3.5-coder-low',
       'qwen-3.5-coder-medium',
-      'qwen-3.5-coder-max',
+      'qwen-3.5-coder-high',
       'kimi-k2.5-high',
       'kimi-k2.5-low',
       'kimi-k2.5-medium',
@@ -578,9 +611,9 @@ describe('ccpa_hybrid_server', () => {
       ...expectedVariantOrder,
     ])
 
-    // Tiered override resolved bare ref to defaultEffort ('high') variant and preserved flashLite & pro
+    // Tiered override resolved bare ref to defaultEffort ('max') variant and preserved flashLite & pro
     assert.equal(fetched.json.tieredModelIds.flashLite, 'google::gemini-2.5-flash')
-    assert.equal(fetched.json.tieredModelIds.flash, 'deepseek-v4.1-flash-1214-high')
+    assert.equal(fetched.json.tieredModelIds.flash, 'deepseek-v4.1-flash-1214-max')
     assert.equal(fetched.json.tieredModelIds.pro, 'google::gemini-3-pro')
 
     // Calling fetchAvailableModels a second time must keep groups[0] deduplicated without stale groups
@@ -682,16 +715,16 @@ describe('ccpa_hybrid_server', () => {
     cleanups.push(() => hybrid.stop())
 
     const expectedSupplierIds = [
-      'deepseek-v4.1-flash-1214-high',
+      'deepseek-v4.1-flash-1214-max',
       'deepseek-v4.1-flash-1214-minimal',
       'deepseek-v4.1-flash-1214-low',
       'deepseek-v4.1-flash-1214-medium',
-      'deepseek-v4.1-flash-1214-max',
-      'qwen-3.5-coder-high',
+      'deepseek-v4.1-flash-1214-high',
+      'qwen-3.5-coder-max',
       'qwen-3.5-coder-off',
       'qwen-3.5-coder-low',
       'qwen-3.5-coder-medium',
-      'qwen-3.5-coder-max',
+      'qwen-3.5-coder-high',
       'kimi-k2.5-high',
       'kimi-k2.5-low',
       'kimi-k2.5-medium',
@@ -814,7 +847,7 @@ describe('ccpa_hybrid_server', () => {
     assert.equal(supplierUnary.status, 200)
     assert.equal(
       supplierUnary.json.response.candidates[0].content.parts[0].text,
-      '[high] unary deepseek-v4.1-flash-1214: unary-ping',
+      '[max] unary deepseek-v4.1-flash-1214: unary-ping',
     )
 
     // Google model unary generateContent -> forwarded verbatim
@@ -1145,7 +1178,7 @@ describe('ccpa_hybrid_server', () => {
     })
     assert.equal(fetched.status, 200)
 
-    // Multi-effort models populate groupedModels; plain non-reasoning gpt-4o does NOT
+    // Multi-effort models populate groupedModels with highest supported effort as default; plain non-reasoning gpt-4o does NOT
     assert.deepEqual(fetched.json.groupedModels['deepseek-v4.1-flash-1214'], {
       displayName: 'DeepSeek V4.1 Flash 1214',
       supportedThinkingLevels: [
@@ -1155,7 +1188,7 @@ describe('ccpa_hybrid_server', () => {
         { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
         { thinkingSuffix: 'max', thinkingDisplayName: 'Max' },
       ],
-      defaultThinkingSuffix: 'high',
+      defaultThinkingSuffix: 'max',
     })
     assert.deepEqual(fetched.json.groupedModels['qwen4-35b-a3b'], {
       displayName: 'qwen4-35b-a3b',
@@ -1165,10 +1198,15 @@ describe('ccpa_hybrid_server', () => {
         { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
         { thinkingSuffix: 'xhigh', thinkingDisplayName: 'Extra High' },
       ],
-      defaultThinkingSuffix: 'high',
+      defaultThinkingSuffix: 'xhigh',
     })
     assert.equal('gpt-4o--soul_bce' in fetched.json.groupedModels, false)
     assert.equal('gpt-4o--soul_chat' in fetched.json.groupedModels, false)
+
+    // Recommended group lists the highest-effort variant FIRST among each model's siblings
+    const e2eRecommendedIds = fetched.json.agentModelSorts[0].groups[0].modelIds
+    assert.equal(e2eRecommendedIds.find(id => id.startsWith('deepseek-v4.1-flash-1214-')), 'deepseek-v4.1-flash-1214-max')
+    assert.equal(e2eRecommendedIds.find(id => id.startsWith('qwen4-35b-a3b-')), 'qwen4-35b-a3b-xhigh')
 
     // Verify dropdown UI fixes & 1M inferred context on real ModelDetails
     const dsHigh = fetched.json.models['deepseek-v4.1-flash-1214-high']
@@ -1177,7 +1215,7 @@ describe('ccpa_hybrid_server', () => {
     const gpt4oChat = fetched.json.models['gpt-4o--soul_chat']
     assert.equal(dsHigh.displayName, 'DeepSeek V4.1 Flash 1214 (High)')
     assert.equal(dsHigh.maxTokens, 1000000)
-    assert.equal(dsHigh.maxOutputTokens, 250000)
+    assert.equal(dsHigh.maxOutputTokens, 200000)
     assert.equal(Number.isInteger(dsHigh.thinkingLevel), true)
     assert.equal(dsHigh.thinkingLevel, 4)
     assert.equal('tagTitle' in dsHigh, false)
@@ -1390,7 +1428,8 @@ describe('ccpa_hybrid_server', () => {
     assert.equal(fetchHits, 1)
     assert.ok(st.json.stats.catalogReloads >= 1)
 
-    // fetchAvailableModels reflects public metadata (1M context, 128k output, PDF support, medium default)
+    // fetchAvailableModels reflects public metadata (1M context, 128k output, PDF support),
+    // while keeping highest effort ('max') as default instead of downgrading to public cache's 'medium'
     const fetched = await httpRequest(`${hybrid.url}/v1internal:fetchAvailableModels`, {
       method: 'POST',
       body: {},
@@ -1401,7 +1440,8 @@ describe('ccpa_hybrid_server', () => {
     assert.equal(fetched.json.models[variantKey].maxTokens, 1000000)
     assert.equal(fetched.json.models[variantKey].maxOutputTokens, 128000)
     assert.equal(fetched.json.models[variantKey].supportedMimeTypes['application/pdf'], true)
-    assert.equal(fetched.json.groupedModels['claude-opus-4-6'].defaultThinkingSuffix, 'medium')
+    assert.equal(fetched.json.groupedModels['claude-opus-4-6'].defaultThinkingSuffix, 'max')
+    assert.equal(fetched.json.agentModelSorts[0].groups[0].modelIds[0], 'claude-opus-4-6-max')
 
     // Regular reload when cache is fresh does NOT refetch; ?refreshMetadata=1 forces a background refetch
     await httpRequest(`${hybrid.url}/__supplier_hybrid_reload`, { method: 'POST' })

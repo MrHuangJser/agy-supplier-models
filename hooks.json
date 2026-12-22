@@ -1,0 +1,16 @@
+{
+  "swarm-default-worker-model": {
+    "PreToolUse": [
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/swarm_default_worker.mjs",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

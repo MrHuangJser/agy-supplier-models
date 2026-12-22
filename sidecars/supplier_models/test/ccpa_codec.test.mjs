@@ -717,7 +717,9 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
     assert.equal(details.apiProvider, 'API_PROVIDER_GOOGLE_GEMINI')
     assert.equal(details.modelProvider, 'MODEL_PROVIDER_GOOGLE')
     assert.equal(details.maxTokens, 1000000)
-    assert.equal(details.maxOutputTokens, 250000)
+    // Capped to maxTokens - checkpointMaxTokenLimit (1M - 800k = 200k) so language_server's
+    // ClampCheckpointConfigForModelInfo keeps the full 800k checkpoint denominator intact.
+    assert.equal(details.maxOutputTokens, 200000)
     assert.equal(details.supportsImages, true)
     assert.equal(details.supportsThinking, true)
     assert.equal(details.thinkingBudget, 16384)
@@ -791,7 +793,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       meta: {},
     })
     assert.equal(dsWithoutMeta.maxTokens, 1_000_000)
-    assert.equal(dsWithoutMeta.maxOutputTokens, 250_000)
+    assert.equal(dsWithoutMeta.maxOutputTokens, 200_000)
     assert.equal(dsWithoutMeta.tagDescription, 'Soul BCE · openai-responses · 1M ctx')
 
     const qwen4WithoutMeta = buildSupplierModelDetails({
@@ -832,7 +834,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       baseModelId: 'deepseek-v4.1-flash-1214',
       ref: 'soul_bce::deepseek-v4.1-flash-1214',
       effort: 'high',
-      defaultEffort: 'high',
+      defaultEffort: 'max',
       efforts: dsEfforts,
       enumNum: 2500,
       enumName: 'MODEL_PLACEHOLDER_M1500',
@@ -854,7 +856,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       baseModelId: 'qwen4-35b-a3b--soul_bce',
       ref: 'soul_bce::qwen4-35b-a3b',
       effort: 'off',
-      defaultEffort: 'high',
+      defaultEffort: 'xhigh',
       efforts: qwenEfforts,
       enumNum: 2502,
       enumName: 'MODEL_PLACEHOLDER_M1502',
@@ -874,7 +876,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       baseModelId: 'qwen4-35b-a3b--openrouter',
       ref: 'openrouter::qwen4-35b-a3b',
       effort: 'high',
-      defaultEffort: 'high',
+      defaultEffort: 'xhigh',
       efforts: qwenEfforts,
       enumNum: 2504,
       enumName: 'MODEL_PLACEHOLDER_M1504',
@@ -954,7 +956,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
     assert.equal(gpt4oSoulDetails.displayName, 'gpt-4o (Soul BCE)')
     assert.equal(gpt4oSoulDetails.supportsThinking, false)
 
-    // Grouped models: canonical ascending order, no entry for non-reasoning gpt-4o, colliding models disambiguated
+    // Grouped models: canonical ascending order, highest default effort, no entry for non-reasoning gpt-4o, colliding models disambiguated
     const grouped = buildSupplierGroupedModels(allEntries)
     assert.deepEqual(grouped['deepseek-v4.1-flash-1214'], {
       displayName: 'DeepSeek V4.1 Flash 1214',
@@ -965,7 +967,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
         { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
         { thinkingSuffix: 'max', thinkingDisplayName: 'Max' },
       ],
-      defaultThinkingSuffix: 'high',
+      defaultThinkingSuffix: 'max',
     })
     assert.deepEqual(grouped['qwen4-35b-a3b--soul_bce'], {
       displayName: 'qwen4-35b-a3b (Soul BCE)',
@@ -975,11 +977,24 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
         { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
         { thinkingSuffix: 'xhigh', thinkingDisplayName: 'Extra High' },
       ],
-      defaultThinkingSuffix: 'high',
+      defaultThinkingSuffix: 'xhigh',
     })
     assert.equal(grouped['qwen4-35b-a3b--openrouter'].displayName, 'qwen4-35b-a3b (OpenRouter)')
+    assert.equal(grouped['qwen4-35b-a3b--openrouter'].defaultThinkingSuffix, 'xhigh')
     assert.equal('gpt-4o--soul_bce' in grouped, false)
     assert.equal('gpt-4o--openrouter' in grouped, false)
+
+    // When entry.defaultEffort is absent, buildSupplierGroupedModels falls back to the highest supported effort
+    const fallbackGrouped = buildSupplierGroupedModels([
+      {
+        baseModelId: 'kimi-k2.5',
+        efforts: ['low', 'medium', 'high'],
+        provider: openrouterProvider,
+        model: 'kimi-k2.5',
+        meta: {},
+      },
+    ])
+    assert.equal(fallbackGrouped['kimi-k2.5'].defaultThinkingSuffix, 'high')
 
     // Family SVG icon resolution
     assert.equal(resolveModelIconFamily('deepseek-v4.1-flash-1214'), 'deepseek')
@@ -1276,13 +1291,14 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       },
     }), 'utf8')
 
-    // 1. Direct match from public cache overrides inferred limits (200k/64k -> 1M/128k), adds application/pdf, and sets defaultThinkingSuffix='medium'
+    // 1. Direct match from public cache overrides inferred limits (200k/64k -> 1M/128k), adds application/pdf,
+    //    and MUST NOT let publicMeta.defaultEffort='medium' downgrade defaultThinkingSuffix below highest ('max')
     const claudeEntry = {
-      modelId: 'claude-opus-4-6-high',
+      modelId: 'claude-opus-4-6-max',
       baseModelId: 'claude-opus-4-6',
       ref: 'anth::claude-opus-4-6',
-      effort: 'high',
-      defaultEffort: 'high',
+      effort: 'max',
+      defaultEffort: 'max',
       efforts: ['off', 'low', 'medium', 'high', 'max'],
       enumName: 'MODEL_PLACEHOLDER_M1510',
       provider: { id: 'anth', name: 'Anthropic', protocol: 'anthropic' },
@@ -1297,7 +1313,18 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
     assert.equal(claudeDetails.supportedMimeTypes['application/pdf'], true)
 
     const grouped = buildSupplierGroupedModels([claudeEntry], { metadataCachePath: cachePath })
-    assert.equal(grouped['claude-opus-4-6'].defaultThinkingSuffix, 'medium')
+    assert.equal(grouped['claude-opus-4-6'].defaultThinkingSuffix, 'max')
+
+    // Explicit user meta.defaultEffort still overrides when valid and supported; invalid values fall back to highest
+    const groupedExplicit = buildSupplierGroupedModels([
+      { ...claudeEntry, meta: { defaultEffort: 'low' } },
+    ], { metadataCachePath: cachePath })
+    assert.equal(groupedExplicit['claude-opus-4-6'].defaultThinkingSuffix, 'low')
+
+    const groupedInvalidExplicit = buildSupplierGroupedModels([
+      { ...claudeEntry, defaultEffort: '', meta: { defaultEffort: 'nonexistent' } },
+    ], { metadataCachePath: cachePath })
+    assert.equal(groupedInvalidExplicit['claude-opus-4-6'].defaultThinkingSuffix, 'max')
 
     // 2. Direct text-only public match sets supportsImages=false and empty supportedMimeTypes
     const textOnlyDetails = buildSupplierModelDetails({
@@ -1336,7 +1363,7 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       meta: {},
     }, { metadataCachePath: cachePath })
     assert.equal(dsDetails.maxTokens, 1000000)
-    assert.equal(dsDetails.maxOutputTokens, 250000)
+    assert.equal(dsDetails.maxOutputTokens, 200000)
     assert.equal(dsDetails.supportsImages, true)
     assert.equal(dsDetails.supportedMimeTypes['image/png'], true)
 
@@ -1425,6 +1452,80 @@ describe('ccpa_codec.mjs ModelDetails & SSE/unary streaming through supplier', (
       use_last_planner_model: true,
       use_model_reported_token_count: true,
     })
+  })
+
+  it('caps reported ModelDetails.maxOutputTokens so language_server clamp preserves full 80% checkpoint limit (fixes 655.4k bug)', async () => {
+    const parseCheckpointer = details => JSON.parse(
+      details.modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue,
+    )
+
+    // 1. deepseek-v4.1-flash-1214 with models.dev 1,048,576 ctx / 393,216 maxOutputTokens:
+    //    checkpointMaxTokenLimit = floor(1_048_576 * 0.8) = 838_860 (838.9k).
+    //    Previously reporting 393,216 caused language_server to clamp 838,860 down to 655,360 (655.4k).
+    const dsDetails = buildSupplierModelDetails({
+      modelId: 'deepseek-v4.1-flash-1214',
+      enumName: 'MODEL_PLACEHOLDER_M1500',
+      provider: { id: 'soul_bce', name: 'Soul BCE', protocol: 'openai-responses' },
+      model: 'deepseek-v4.1-flash-1214',
+      meta: {
+        contextWindow: 1_048_576,
+        maxOutputTokens: 393_216,
+      },
+    })
+    const dsCheckpoint = parseCheckpointer(dsDetails)
+    assert.equal(dsDetails.maxTokens, 1_048_576)
+    assert.equal(dsCheckpoint.max_token_limit, 838_860)
+    assert.equal(dsDetails.maxOutputTokens, 209_716)
+    assert.ok(dsDetails.maxTokens - dsDetails.maxOutputTokens >= dsCheckpoint.max_token_limit)
+    assert.equal(Math.min(dsCheckpoint.max_token_limit, dsDetails.maxTokens - dsDetails.maxOutputTokens), 838_860)
+
+    // 2. qwen4-35b-a3b with 1,000,000 ctx / 262,144 maxOutputTokens:
+    //    checkpointMaxTokenLimit = 800,000 must survive language_server's clamp intact.
+    const qwenDetails = buildSupplierModelDetails({
+      modelId: 'qwen4-35b-a3b',
+      enumName: 'MODEL_PLACEHOLDER_M1501',
+      provider: { id: 'qwen4', name: 'qwen4', protocol: 'openai-responses' },
+      model: 'qwen4-35b-a3b',
+      meta: {
+        contextWindow: 1_000_000,
+        maxOutputTokens: 262_144,
+      },
+    })
+    const qwenCheckpoint = parseCheckpointer(qwenDetails)
+    assert.equal(qwenDetails.maxTokens, 1_000_000)
+    assert.equal(qwenCheckpoint.max_token_limit, 800_000)
+    assert.equal(qwenDetails.maxOutputTokens, 200_000)
+    assert.ok(qwenDetails.maxTokens - qwenDetails.maxOutputTokens >= qwenCheckpoint.max_token_limit)
+    assert.equal(Math.min(qwenCheckpoint.max_token_limit, qwenDetails.maxTokens - qwenDetails.maxOutputTokens), 800_000)
+
+    // 3. Upstream request payload still sends full meta.maxOutputTokens (393,216), unaffected by ModelDetails cap.
+    let capturedUpstreamBody = null
+    await completeCcpaThroughSupplier({
+      target: {
+        id: 'soul_bce',
+        name: 'Soul BCE',
+        protocol: 'openai-responses',
+        baseUrl: 'https://codes.soulapp-inc.cn/bce/responses',
+        apiKey: 'sk-test',
+        model: 'deepseek-v4.1-flash-1214',
+        meta: {
+          contextWindow: 1_048_576,
+          maxOutputTokens: 393_216,
+        },
+      },
+      ccpaBody: {
+        request: { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] },
+      },
+      fetchImpl: async (_url, init) => {
+        capturedUpstreamBody = JSON.parse(init.body)
+        return new Response(JSON.stringify({
+          status: 'completed',
+          output_text: 'OK',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })
+    assert.equal(capturedUpstreamBody.max_output_tokens, 393_216)
   })
 
   it('normalizes role="context" and role="developer" to "user" in formatHistoryForProtocol(..., "gemini")', () => {

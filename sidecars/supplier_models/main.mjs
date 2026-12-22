@@ -660,6 +660,9 @@ export function pickHybridConfigPatch(data) {
   if (Array.isArray(data.swarmSuggestedRefs)) {
     patch.swarmSuggestedRefs = [...new Set(data.swarmSuggestedRefs.map(s => String(s || '').trim()).filter(Boolean))]
   }
+  if (typeof data.defaultSwarmWorkerModel === 'string') {
+    patch.defaultSwarmWorkerModel = data.defaultSwarmWorkerModel.trim()
+  }
   return patch
 }
 
@@ -672,6 +675,7 @@ function defaultHybridConfigFallback(port = DEFAULT_HYBRID_PORT_FALLBACK) {
     exposeToSubagent: true,
     tieredModelIds: { flashLite: '', flash: '', pro: '' },
     swarmSuggestedRefs: [],
+    defaultSwarmWorkerModel: '',
   }
 }
 
@@ -1379,6 +1383,50 @@ function buildTierOptions(catalog, currentVal) {
   }
   return opts
 }
+function buildSwarmWorkerOptions(catalog, gw, currentVal) {
+  const opts = [{ value: '', label: t("跟随主会话（默认）") }]
+  const seen = new Set([''])
+  const entries = Array.isArray(gw?.entries) ? gw.entries : []
+  if (entries.length) {
+    const byRef = new Map()
+    for (const e of entries) {
+      const ref = String(e?.ref || '')
+      if (!ref) continue
+      const isDefault = !e.effort || !e.defaultEffort || e.effort === e.defaultEffort
+      if (!byRef.has(ref) || isDefault) byRef.set(ref, e)
+    }
+    for (const e of byRef.values()) {
+      const val = String(e.modelId || e.baseModelId || e.ref || '').trim()
+      if (!val || seen.has(val)) continue
+      seen.add(val)
+      const prov = String(e.providerName || e.providerId || '').trim()
+      opts.push({ value: val, label: prov ? (prov + ' / ' + val) : val })
+    }
+  } else {
+    const modelCounts = new Map()
+    for (const p of (catalog || [])) {
+      for (const m of (p.models || [])) {
+        const key = String(m || '').trim().toLowerCase()
+        if (key) modelCounts.set(key, (modelCounts.get(key) || 0) + 1)
+      }
+    }
+    for (const p of (catalog || [])) {
+      for (const m of (p.models || [])) {
+        const cleanModel = String(m || '').trim()
+        if (!cleanModel) continue
+        const hasCollision = (modelCounts.get(cleanModel.toLowerCase()) || 0) > 1
+        const val = hasCollision ? (p.id + '::' + cleanModel) : cleanModel
+        if (seen.has(val)) continue
+        seen.add(val)
+        opts.push({ value: val, label: p.name + ' / ' + cleanModel })
+      }
+    }
+  }
+  if (currentVal && !seen.has(currentVal)) {
+    opts.push({ value: currentVal, label: currentVal })
+  }
+  return opts
+}
 function renderHybrid(h, catalog) {
   const box = document.getElementById('hybridBox')
   const badge = document.getElementById('hybridBadge')
@@ -1456,6 +1504,52 @@ function renderHybrid(h, catalog) {
   if (h.available === false) {
     nodes.push(el('div', 'muted', t("网关模块尚未就绪")))
   }
+
+  const swarmWorkerVal = String(cfg.defaultSwarmWorkerModel || '')
+  const swarmWorkerOpts = buildSwarmWorkerOptions(catalog, gw, swarmWorkerVal)
+  const swarmWorkerActive = swarmWorkerOpts.find(o => o.value === swarmWorkerVal) || swarmWorkerOpts[0]
+  const swarmHint = t("设置后，/swarm 未显式指定 model 的力工将通过原生 PreToolUse Hook 自动使用该模型（自动跳过 monitor/narrator，保留显式指定的 model）")
+  const swarmWrap = el('div', 'tier-list')
+  const swarmRow = el('div', 'tier-row')
+  const swarmLbl = el('span', 'tier-label', t("默认蜂群力工模型"))
+  swarmLbl.title = swarmHint
+  swarmRow.appendChild(swarmLbl)
+  const swarmPicker = el('div', 'tier-picker')
+  const swarmTrig = el('button', 'btn tier-trigger', swarmWorkerActive.label)
+  swarmTrig.type = 'button'
+  swarmTrig.dataset.picker = 'swarmWorker'
+  swarmTrig.title = (swarmWorkerVal || t("跟随主会话（默认）")) + ' · ' + swarmHint
+  swarmTrig.addEventListener('click', () => {
+    openTierPicker = openTierPicker === 'swarmWorker' ? '' : 'swarmWorker'
+    renderHybrid(lastHybridData, lastCatalogData)
+  })
+  swarmPicker.appendChild(swarmTrig)
+  swarmRow.appendChild(swarmPicker)
+  swarmWrap.appendChild(swarmRow)
+  swarmWrap.appendChild(el('div', 'muted', swarmHint))
+  if (openTierPicker === 'swarmWorker') {
+    const menu = el('div', 'tier-menu')
+    for (const opt of swarmWorkerOpts) {
+      const optBtn = el('button', 'tier-opt' + (opt.value === swarmWorkerVal ? ' active' : ''), opt.label)
+      optBtn.type = 'button'
+      optBtn.addEventListener('click', async () => {
+        optBtn.disabled = true
+        openTierPicker = ''
+        try {
+          const res = await postApi('/api/hybrid/config', { defaultSwarmWorkerModel: opt.value })
+          if (res && res.ok === false && res.error) {
+            document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
+          }
+          await tick(true)
+        } catch (e) {
+          document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
+        }
+      })
+      menu.appendChild(optBtn)
+    }
+    swarmWrap.appendChild(menu)
+  }
+  nodes.push(swarmWrap)
 
   const actions = el('div', 'hybrid-actions')
   const refreshBtn = el('button', 'btn', t("热刷新原生模型"))

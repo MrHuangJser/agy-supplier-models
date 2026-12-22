@@ -5,6 +5,7 @@ import {
   reasoningBudget,
   streamTurnWithTools,
 } from './provider.mjs'
+import { pickDefaultEffort } from './slot_registry.mjs'
 
 export const EFFORT_DISPLAY_NAMES = {
   off: 'Off',
@@ -1362,6 +1363,7 @@ export function buildSupplierModelDetails(
   const checkpointMaxTokenLimit = Math.max(32_000, Math.min(Math.floor(maxTokens * 0.8), maxTokens - reserve))
   const checkpointTokenThreshold = Math.min(50_000, Math.max(8_000, Math.floor(checkpointMaxTokenLimit * 0.25)))
   const checkpointMaxOutputTokens = Math.min(maxOutputTokens, 32_768)
+  const reportedMaxOutputTokens = Math.min(maxOutputTokens, Math.max(0, maxTokens - checkpointMaxTokenLimit))
 
   return {
     model: entry.enumName,
@@ -1369,7 +1371,7 @@ export function buildSupplierModelDetails(
     apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
     modelProvider: exposeToSubagent ? 'MODEL_PROVIDER_GOOGLE' : mapModelProvider(provider, model),
     maxTokens,
-    maxOutputTokens,
+    maxOutputTokens: reportedMaxOutputTokens,
     supportsImages,
     supportsThinking,
     thinkingBudget,
@@ -1403,15 +1405,11 @@ export function buildSupplierModelDetails(
   }
 }
 
-export function buildSupplierGroupedModels(entries = [], { metadataCachePath, catalogIndex } = {}) {
+export function buildSupplierGroupedModels(entries = [], _options = {}) {
   const grouped = {}
   if (!Array.isArray(entries)) return grouped
 
   const collidingBaseIds = findCollidingBaseModelIds(entries)
-  const lookupOpts = {
-    ...(metadataCachePath !== undefined ? { metadataCachePath } : {}),
-    ...(catalogIndex !== undefined ? { catalogIndex } : {}),
-  }
 
   for (const entry of entries) {
     if (!entry || !entry.baseModelId) continue
@@ -1423,10 +1421,18 @@ export function buildSupplierGroupedModels(entries = [], { metadataCachePath, ca
       disambiguate: Boolean(entry.disambiguate) || collidingBaseIds.has(entry.baseModelId),
     })
 
-    const publicMeta = resolvePublicMeta(entry.model, entry.provider, lookupOpts)
-    const defaultThinkingSuffix = publicMeta?.defaultEffort && efforts.includes(publicMeta.defaultEffort)
-      ? publicMeta.defaultEffort
-      : (entry.defaultEffort || efforts[0])
+    const meta = entry.meta || entry.provider?.modelMeta?.[entry.model] || {}
+    const explicitDefault = typeof meta?.defaultEffort === 'string'
+      ? meta.defaultEffort.trim().toLowerCase()
+      : ''
+    const entryDefault = typeof entry.defaultEffort === 'string'
+      ? entry.defaultEffort.trim().toLowerCase()
+      : ''
+    const defaultThinkingSuffix = (explicitDefault && efforts.includes(explicitDefault))
+      ? explicitDefault
+      : (entryDefault && efforts.includes(entryDefault))
+        ? entryDefault
+        : pickDefaultEffort(efforts)
 
     grouped[entry.baseModelId] = {
       displayName: baseDisplayName,

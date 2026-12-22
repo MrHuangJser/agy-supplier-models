@@ -54,6 +54,7 @@ export const DEFAULT_HYBRID_CONFIG = Object.freeze({
   groupDisplayName: 'Third-Party Suppliers',
   tieredModelIds: Object.freeze({ flashLite: '', flash: '', pro: '' }),
   swarmSuggestedRefs: Object.freeze([]),
+  defaultSwarmWorkerModel: '',
   proxyUrl: '',
 })
 
@@ -155,6 +156,9 @@ function normalizeHybridConfig(raw = {}) {
       pro: typeof rawTiered.pro === 'string' ? rawTiered.pro.trim() : '',
     },
     swarmSuggestedRefs,
+    defaultSwarmWorkerModel: typeof input.defaultSwarmWorkerModel === 'string'
+      ? input.defaultSwarmWorkerModel.trim()
+      : '',
     proxyUrl: typeof input.proxyUrl === 'string' ? input.proxyUrl.trim() : '',
   }
 }

@@ -9,7 +9,7 @@ export const SLOT_MAX = 2650 // MODEL_PLACEHOLDER_M1650
 export const FORBIDDEN_ENUMS = new Set([0, 326, 1021])
 
 const CANONICAL_EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const DEFAULT_EFFORT_PREFERENCE = ['high', 'medium', 'low', 'xhigh', 'max', 'minimal', 'off']
+export const DEFAULT_EFFORT_PRIORITY = ['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'off']
 
 export const DEFAULT_SLOTS_FILE = join(
   homedir(),
@@ -123,11 +123,16 @@ function canonicalizeEfforts(rawEfforts) {
   return ordered
 }
 
-function pickDefaultEffort(efforts) {
-  for (const candidate of DEFAULT_EFFORT_PREFERENCE) {
+export function pickDefaultEffort(efforts, explicitDefaultEffort = '') {
+  if (!Array.isArray(efforts) || efforts.length === 0) return ''
+  const explicit = typeof explicitDefaultEffort === 'string'
+    ? explicitDefaultEffort.trim().toLowerCase()
+    : ''
+  if (explicit && efforts.includes(explicit)) return explicit
+  for (const candidate of DEFAULT_EFFORT_PRIORITY) {
     if (efforts.includes(candidate)) return candidate
   }
-  return efforts[0] || ''
+  return efforts[efforts.length - 1] || ''
 }
 
 function* candidateSlots() {
@@ -215,7 +220,7 @@ export function createSlotRegistry({
       const legacyBaseModelId = `supplier::${provider.id}/${model}`
 
       if (efforts.length >= 2) {
-        const defaultEffort = pickDefaultEffort(efforts)
+        const defaultEffort = pickDefaultEffort(efforts, meta?.defaultEffort)
         const orderedEfforts = [defaultEffort, ...efforts.filter(e => e !== defaultEffort)]
         for (const effort of orderedEfforts) {
           const slotKey = `${ref}#${effort}`
