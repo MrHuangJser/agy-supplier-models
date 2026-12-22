@@ -2,7 +2,7 @@
   "name": "agy-supplier-models",
   "displayName": "供应商模型直连",
   "version": "2.0.0",
-  "description": "原生 CCPA 混合网关：让 Google OAuth 与 OpenAI / Responses / Anthropic / Gemini 第三方模型 100% 原生共存于 Antigravity 模型选择器，支持原生思考深度档位、Subagent/Swarm 原生调用、控制台内免 JSON 配置与零配置自动托管。",
+  "description": "原生 CCPA 混合网关：让 Google OAuth 与 OpenAI / Responses / Anthropic / Gemini 第三方模型 100% 原生共存于 Antigravity 模型选择器，支持原生思考深度档位、智能分角色 Swarm 模型路由、Fail-Safe Proto 契约防熔断、控制台内免 JSON 配置与零配置自动托管。",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },
   "suggestedPrompts": [
