@@ -663,6 +663,13 @@ export function pickHybridConfigPatch(data) {
   if (typeof data.defaultSwarmWorkerModel === 'string') {
     patch.defaultSwarmWorkerModel = data.defaultSwarmWorkerModel.trim()
   }
+  if (data.swarmRoleModels && typeof data.swarmRoleModels === 'object' && !Array.isArray(data.swarmRoleModels)) {
+    const roles = {}
+    for (const key of ['verifier', 'researcher', 'monitor', 'narrator']) {
+      if (typeof data.swarmRoleModels[key] === 'string') roles[key] = data.swarmRoleModels[key].trim()
+    }
+    if (Object.keys(roles).length) patch.swarmRoleModels = roles
+  }
   return patch
 }
 
@@ -676,6 +683,7 @@ function defaultHybridConfigFallback(port = DEFAULT_HYBRID_PORT_FALLBACK) {
     tieredModelIds: { flashLite: '', flash: '', pro: '' },
     swarmSuggestedRefs: [],
     defaultSwarmWorkerModel: '',
+    swarmRoleModels: { verifier: '', researcher: '', monitor: '', narrator: '' },
   }
 }
 
@@ -1305,8 +1313,8 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .tier-label{font-size:11.5px;color:var(--ag-muted);flex:none}
 .tier-picker{position:relative;flex:1;min-width:0;display:flex;justify-content:flex-end}
 .tier-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tier-menu{display:flex;flex-direction:column;gap:2px;margin-top:4px;padding:4px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated);max-height:160px;overflow:auto}
-.tier-opt{appearance:none;border:0;background:transparent;color:var(--ag-fg);text-align:left;padding:4px 7px;border-radius:5px;font-size:11.5px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tier-menu{display:flex;flex-direction:column;gap:2px;margin-top:4px;padding:4px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated);max-height:240px;overflow-y:auto;overflow-x:hidden}
+.tier-opt{appearance:none;border:0;background:transparent;color:var(--ag-fg);text-align:left;padding:5px 8px;border-radius:5px;font-size:11.5px;line-height:1.4;min-height:26px;flex:none;width:100%;box-sizing:border-box;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tier-opt:hover{background:var(--ag-surface-hover)}
 .tier-opt.active{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);color:var(--ag-ok-fg);font-weight:500}
 .hybrid-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:4px}
@@ -1470,24 +1478,49 @@ function buildTierOptions(catalog, currentVal) {
   }
   return opts
 }
-function buildSwarmWorkerOptions(catalog, gw, currentVal) {
-  const opts = [{ value: '', label: t("跟随主会话（默认）") }]
-  const seen = new Set([''])
+const NATIVE_SWARM_MODELS = [
+  ['gemini-4-neon-low', 'Gemini Neon (Low)'],
+  ['gemini-4-neon-medium', 'Gemini Neon (Medium)'],
+  ['gemini-4-neon-high', 'Gemini Neon (High)'],
+  ['gemini-4-neon-xhigh', 'Gemini Neon (XHigh)'],
+  ['gemini-4-carbon-low', 'Gemini Carbon (Low)'],
+  ['gemini-4-carbon-medium', 'Gemini Carbon (Medium)'],
+  ['gemini-4-carbon-high', 'Gemini Carbon (High)'],
+  ['gemini-4-hydrogen-low', 'Gemini Hydrogen (Low)'],
+  ['gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)'],
+  ['gemini-4-hydrogen-high', 'Gemini Hydrogen (High)'],
+  ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)'],
+  ['claude-sonnet-5-5-high', 'Claude Sonnet 5.5 (High)'],
+]
+function formatEffortBadge(effort) {
+  const e = String(effort || '').trim().toLowerCase()
+  if (!e) return ''
+  if (e === 'xhigh') return 'XHigh'
+  return e.charAt(0).toUpperCase() + e.slice(1)
+}
+function buildSwarmWorkerOptions(catalog, gw, currentVal, roleKind = 'worker') {
+  const opts = []
+  const seen = new Set()
+  if (roleKind === 'verifier' || roleKind === 'researcher') {
+    opts.push({ value: '', label: t("跟随默认力工（默认）") })
+    opts.push({ value: '__follow_main__', label: t("跟随主会话") })
+    seen.add('')
+    seen.add('__follow_main__')
+  } else {
+    opts.push({ value: '', label: t("跟随主会话（默认）") })
+    seen.add('')
+  }
   const entries = Array.isArray(gw?.entries) ? gw.entries : []
   if (entries.length) {
-    const byRef = new Map()
     for (const e of entries) {
-      const ref = String(e?.ref || '')
-      if (!ref) continue
-      const isDefault = !e.effort || !e.defaultEffort || e.effort === e.defaultEffort
-      if (!byRef.has(ref) || isDefault) byRef.set(ref, e)
-    }
-    for (const e of byRef.values()) {
       const val = String(e.modelId || e.baseModelId || e.ref || '').trim()
       if (!val || seen.has(val)) continue
       seen.add(val)
       const prov = String(e.providerName || e.providerId || '').trim()
-      opts.push({ value: val, label: prov ? (prov + ' / ' + val) : val })
+      const base = String(e.model || e.baseModelId || val).trim()
+      const eff = formatEffortBadge(e.effort)
+      const modelLabel = eff ? (base + ' (' + eff + ')') : base
+      opts.push({ value: val, label: prov ? (prov + ' / ' + modelLabel) : modelLabel })
     }
   } else {
     const modelCounts = new Map()
@@ -1509,6 +1542,12 @@ function buildSwarmWorkerOptions(catalog, gw, currentVal) {
       }
     }
   }
+  const nativePrefix = t("原生") + ' / '
+  for (const [nativeId, nativeLabel] of NATIVE_SWARM_MODELS) {
+    if (seen.has(nativeId)) continue
+    seen.add(nativeId)
+    opts.push({ value: nativeId, label: nativePrefix + nativeLabel })
+  }
   if (currentVal && !seen.has(currentVal)) {
     opts.push({ value: currentVal, label: currentVal })
   }
@@ -1518,6 +1557,9 @@ function renderHybrid(h, catalog) {
   const box = document.getElementById('hybridBox')
   const badge = document.getElementById('hybridBadge')
   if (!box || !badge) return
+  const prevMenu = typeof box.querySelector === 'function' ? box.querySelector('.tier-menu') : null
+  const prevMenuFor = prevMenu?.dataset?.menuFor || ''
+  const prevMenuScrollTop = Number(prevMenu?.scrollTop || 0)
   lastHybridData = h
   lastCatalogData = catalog || []
   if (!h) {
@@ -1697,50 +1739,72 @@ function renderHybrid(h, catalog) {
     nodes.push(el('div', 'muted', t("网关模块尚未就绪")))
   }
 
-  const swarmWorkerVal = String(cfg.defaultSwarmWorkerModel || '')
-  const swarmWorkerOpts = buildSwarmWorkerOptions(catalog, gw, swarmWorkerVal)
-  const swarmWorkerActive = swarmWorkerOpts.find(o => o.value === swarmWorkerVal) || swarmWorkerOpts[0]
-  const swarmHint = t("设置后，/swarm 未显式指定 model 的力工将通过原生 PreToolUse Hook 自动使用该模型（自动跳过 monitor/narrator，保留显式指定的 model）")
+  const swarmRoles = (cfg.swarmRoleModels && typeof cfg.swarmRoleModels === 'object') ? cfg.swarmRoleModels : {}
+  const swarmHint = t("未显式指定 model 的 /swarm 成员按角色自动路由（支持第三方全档位与原生模型；主控跟随主会话选择器，显式指定的 model 优先保留）")
   const swarmWrap = el('div', 'tier-list')
-  const swarmRow = el('div', 'tier-row')
-  const swarmLbl = el('span', 'tier-label', t("默认蜂群力工模型"))
-  swarmLbl.title = swarmHint
-  swarmRow.appendChild(swarmLbl)
-  const swarmPicker = el('div', 'tier-picker')
-  const swarmTrig = el('button', 'btn tier-trigger', swarmWorkerActive.label)
-  swarmTrig.type = 'button'
-  swarmTrig.dataset.picker = 'swarmWorker'
-  swarmTrig.title = (swarmWorkerVal || t("跟随主会话（默认）")) + ' · ' + swarmHint
-  swarmTrig.addEventListener('click', () => {
-    openTierPicker = openTierPicker === 'swarmWorker' ? '' : 'swarmWorker'
-    renderHybrid(lastHybridData, lastCatalogData)
-  })
-  swarmPicker.appendChild(swarmTrig)
-  swarmRow.appendChild(swarmPicker)
-  swarmWrap.appendChild(swarmRow)
-  swarmWrap.appendChild(el('div', 'muted', swarmHint))
-  if (openTierPicker === 'swarmWorker') {
-    const menu = el('div', 'tier-menu')
-    for (const opt of swarmWorkerOpts) {
-      const optBtn = el('button', 'tier-opt' + (opt.value === swarmWorkerVal ? ' active' : ''), opt.label)
-      optBtn.type = 'button'
-      optBtn.addEventListener('click', async () => {
-        optBtn.disabled = true
-        openTierPicker = ''
-        try {
-          const res = await postApi('/api/hybrid/config', { defaultSwarmWorkerModel: opt.value })
-          if (res && res.ok === false && res.error) {
-            document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
+  swarmWrap.append(el('div', 'sw-title', t("蜂群分角色模型路由")))
+  const swarmRoleSpecs = [
+    { key: 'worker', pickerId: 'swarmWorker', label: t("默认力工 (worker)"), val: String(cfg.defaultSwarmWorkerModel || '') },
+    { key: 'verifier', pickerId: 'swarmRole:verifier', label: t("审查/验收 (verifier)"), val: String(swarmRoles.verifier || '') },
+    { key: 'researcher', pickerId: 'swarmRole:researcher', label: t("调研/规划 (researcher)"), val: String(swarmRoles.researcher || '') },
+    { key: 'monitor', pickerId: 'swarmRole:monitor', label: t("监控 (monitor)"), val: String(swarmRoles.monitor || '') },
+    { key: 'narrator', pickerId: 'swarmRole:narrator', label: t("解说 (narrator)"), val: String(swarmRoles.narrator || '') },
+  ]
+  for (const spec of swarmRoleSpecs) {
+    const roleOpts = buildSwarmWorkerOptions(catalog, gw, spec.val, spec.key)
+    const roleActive = roleOpts.find(o => o.value === spec.val) || roleOpts[0]
+    const row = el('div', 'tier-row')
+    const lbl = el('span', 'tier-label', spec.label)
+    lbl.title = swarmHint
+    row.appendChild(lbl)
+    const picker = el('div', 'tier-picker')
+    const trig = el('button', 'btn tier-trigger', roleActive.label)
+    trig.type = 'button'
+    trig.dataset.picker = spec.pickerId
+    trig.title = (spec.val || roleActive.label) + ' · ' + swarmHint
+    trig.addEventListener('click', () => {
+      openTierPicker = openTierPicker === spec.pickerId ? '' : spec.pickerId
+      renderHybrid(lastHybridData, lastCatalogData)
+    })
+    picker.appendChild(trig)
+    row.appendChild(picker)
+    swarmWrap.appendChild(row)
+    if (openTierPicker === spec.pickerId) {
+      const menu = el('div', 'tier-menu')
+      menu.dataset.menuFor = spec.pickerId
+      for (const opt of roleOpts) {
+        const optBtn = el('button', 'tier-opt' + (opt.value === spec.val ? ' active' : ''), opt.label)
+        optBtn.type = 'button'
+        optBtn.addEventListener('click', async () => {
+          optBtn.disabled = true
+          openTierPicker = ''
+          try {
+            const payload = spec.key === 'worker'
+              ? { defaultSwarmWorkerModel: opt.value }
+              : {
+                  swarmRoleModels: {
+                    verifier: String(swarmRoles.verifier || ''),
+                    researcher: String(swarmRoles.researcher || ''),
+                    monitor: String(swarmRoles.monitor || ''),
+                    narrator: String(swarmRoles.narrator || ''),
+                    [spec.key]: opt.value,
+                  },
+                }
+            const res = await postApi('/api/hybrid/config', payload)
+            if (res && res.ok === false && res.error) {
+              document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
+            }
+            await tick(true)
+          } catch (e) {
+            document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
           }
-          await tick(true)
-        } catch (e) {
-          document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
-        }
-      })
-      menu.appendChild(optBtn)
+        })
+        menu.appendChild(optBtn)
+      }
+      swarmWrap.appendChild(menu)
     }
-    swarmWrap.appendChild(menu)
   }
+  swarmWrap.appendChild(el('div', 'muted', swarmHint))
   nodes.push(swarmWrap)
 
   const actions = el('div', 'hybrid-actions')
@@ -1811,6 +1875,7 @@ function renderHybrid(h, catalog) {
       tierWrap.appendChild(row)
       if (openTierPicker === tierKey) {
         const menu = el('div', 'tier-menu')
+        menu.dataset.menuFor = tierKey
         for (const opt of opts) {
           const optBtn = el('button', 'tier-opt' + (opt.value === currentVal ? ' active' : ''), opt.label)
           optBtn.type = 'button'
@@ -1892,6 +1957,12 @@ function renderHybrid(h, catalog) {
   }
 
   box.replaceChildren(...nodes)
+  if (openTierPicker && prevMenuFor === openTierPicker && prevMenuScrollTop > 0 && typeof box.querySelector === 'function') {
+    const nextMenu = box.querySelector('.tier-menu')
+    if (nextMenu && nextMenu.dataset?.menuFor === openTierPicker) {
+      nextMenu.scrollTop = prevMenuScrollTop
+    }
+  }
 }
 
 function openProviderForm(existing = null) {
@@ -2536,7 +2607,12 @@ async function tick(force = false) {
     if (!force && (sig === lastSig || openPortEditor)) return
     lastSig = sig
 
-    renderHybrid(hybridData, d.catalog)
+    if (!force && openTierPicker) {
+      lastHybridData = hybridData
+      lastCatalogData = d.catalog || []
+    } else {
+      renderHybrid(hybridData, d.catalog)
+    }
     document.getElementById('ver').textContent = 'v' + (d.version || '')
     const running = Boolean(hybridData?.running)
     const connDot = document.getElementById('connDot')

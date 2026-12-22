@@ -61,6 +61,7 @@ export const DEFAULT_HYBRID_CONFIG = Object.freeze({
   tieredModelIds: Object.freeze({ flashLite: '', flash: '', pro: '' }),
   swarmSuggestedRefs: Object.freeze([]),
   defaultSwarmWorkerModel: '',
+  swarmRoleModels: Object.freeze({ verifier: '', researcher: '', monitor: '', narrator: '' }),
   proxyUrl: '',
 })
 
@@ -128,6 +129,9 @@ function normalizeHybridConfig(raw = {}) {
   const rawTiered = input.tieredModelIds && typeof input.tieredModelIds === 'object' && !Array.isArray(input.tieredModelIds)
     ? input.tieredModelIds
     : {}
+  const rawSwarmRoles = input.swarmRoleModels && typeof input.swarmRoleModels === 'object' && !Array.isArray(input.swarmRoleModels)
+    ? input.swarmRoleModels
+    : {}
   const swarmSuggestedRefs = Array.isArray(input.swarmSuggestedRefs)
     ? [...new Set(input.swarmSuggestedRefs.map(s => String(s || '').trim()).filter(Boolean))]
     : []
@@ -165,6 +169,12 @@ function normalizeHybridConfig(raw = {}) {
     defaultSwarmWorkerModel: typeof input.defaultSwarmWorkerModel === 'string'
       ? input.defaultSwarmWorkerModel.trim()
       : '',
+    swarmRoleModels: {
+      verifier: typeof rawSwarmRoles.verifier === 'string' ? rawSwarmRoles.verifier.trim() : '',
+      researcher: typeof rawSwarmRoles.researcher === 'string' ? rawSwarmRoles.researcher.trim() : '',
+      monitor: typeof rawSwarmRoles.monitor === 'string' ? rawSwarmRoles.monitor.trim() : '',
+      narrator: typeof rawSwarmRoles.narrator === 'string' ? rawSwarmRoles.narrator.trim() : '',
+    },
     proxyUrl: typeof input.proxyUrl === 'string' ? input.proxyUrl.trim() : '',
   }
 }
@@ -187,6 +197,10 @@ export function saveHybridConfig(patch, configPath = process.env.AGY_SUPPLIER_HY
     tieredModelIds: {
       ...current.tieredModelIds,
       ...(incoming.tieredModelIds && typeof incoming.tieredModelIds === 'object' ? incoming.tieredModelIds : {}),
+    },
+    swarmRoleModels: {
+      ...current.swarmRoleModels,
+      ...(incoming.swarmRoleModels && typeof incoming.swarmRoleModels === 'object' ? incoming.swarmRoleModels : {}),
     },
   })
   writeJsonAtomic(configPath, merged)
@@ -1175,7 +1189,12 @@ export function createCcpaHybridServer(options = {}) {
         coolingDown: isCoolingDown(e.ref, healthStorePath).cooling,
         health: healthSnapshot[e.ref] || null,
       })),
-      config: { ...cfg, tieredModelIds: { ...cfg.tieredModelIds }, swarmSuggestedRefs: [...cfg.swarmSuggestedRefs] },
+      config: {
+        ...cfg,
+        tieredModelIds: { ...cfg.tieredModelIds },
+        swarmRoleModels: { ...cfg.swarmRoleModels },
+        swarmSuggestedRefs: [...cfg.swarmSuggestedRefs],
+      },
       stats: { ...stats },
       lastMutationError: lastMutationError
         ? { endpoint: lastMutationError.endpoint, at: lastMutationError.at, errors: [...lastMutationError.errors] }

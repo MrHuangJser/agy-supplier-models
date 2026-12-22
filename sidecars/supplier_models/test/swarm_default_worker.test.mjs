@@ -246,4 +246,77 @@ describe('hooks.json + hooks/swarm_default_worker.mjs', () => {
       overwrite: { model: 'my-plugin-data-model' },
     })
   })
+
+  it('persists swarmRoleModels and routes verifier, researcher, monitor, narrator, and __follow_main__ accurately', () => {
+    assert.deepEqual(DEFAULT_HYBRID_CONFIG.swarmRoleModels, {
+      verifier: '',
+      researcher: '',
+      monitor: '',
+      narrator: '',
+    })
+
+    const dir = makeTmpDir()
+    const cfgPath = join(dir, 'hybrid-config.json')
+    const saved = saveHybridConfig({
+      defaultSwarmWorkerModel: 'gsds/deepseek-v4.1-flash-1214-max',
+      swarmRoleModels: {
+        verifier: '  magpie-3/claude/claude-opus-5-6-high  ',
+        researcher: ' gemini-4-neon-low ',
+        monitor: ' gemini-4-hydrogen-low ',
+        narrator: ' gemini-4-hydrogen-medium ',
+      },
+    }, cfgPath)
+    assert.deepEqual(saved.swarmRoleModels, {
+      verifier: 'magpie-3/claude/claude-opus-5-6-high',
+      researcher: 'gemini-4-neon-low',
+      monitor: 'gemini-4-hydrogen-low',
+      narrator: 'gemini-4-hydrogen-medium',
+    })
+
+    const env = {
+      AGY_SUPPLIER_HYBRID_CONFIG: cfgPath,
+      AGY_SUPPLIER_LOCAL_STORE: join(dir, 'missing-local.json'),
+      AGY_SUPPLIER_SHARED_STORE: join(dir, 'missing-shared.json'),
+    }
+
+    // Verifier family -> verifier model
+    for (const name of ['verifier', 'verifier-1', 'reviewer', 'code-reviewer', 'auditor', 'qa-2']) {
+      assert.deepEqual(runHook({
+        toolCall: { name: 'swarm', args: { action: 'add', name, brief: 'Verify' } },
+      }, env), { decision: 'allow', overwrite: { model: 'magpie-3/claude/claude-opus-5-6-high' } })
+    }
+
+    // Researcher family -> researcher native model
+    for (const name of ['researcher', 'explorer', 'planner-1', 'architect', 'investigator']) {
+      assert.deepEqual(runHook({
+        toolCall: { name: 'swarm', args: { action: 'add', name, brief: 'Explore' } },
+      }, env), { decision: 'allow', overwrite: { model: 'gemini-4-neon-low' } })
+    }
+
+    // Monitor & narrator explicitly configured -> routed
+    assert.deepEqual(runHook({
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'monitor', brief: 'Watch' } },
+    }, env), { decision: 'allow', overwrite: { model: 'gemini-4-hydrogen-low' } })
+    assert.deepEqual(runHook({
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'narrator-2', brief: 'Narrate' } },
+    }, env), { decision: 'allow', overwrite: { model: 'gemini-4-hydrogen-medium' } })
+
+    // Regular worker -> defaultSwarmWorkerModel
+    assert.deepEqual(runHook({
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'frontend', brief: 'Build UI' } },
+    }, env), { decision: 'allow', overwrite: { model: 'gsds/deepseek-v4.1-flash-1214-max' } })
+
+    // Explicit model always overrides role config
+    assert.deepEqual(runHook({
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'verifier', model: 'gemini-4-neon-xhigh', brief: 'Verify' } },
+    }, env), { decision: 'allow' })
+
+    // __follow_main__ skips fallback to defaultSwarmWorkerModel
+    saveHybridConfig({ swarmRoleModels: { verifier: '__follow_main__' } }, cfgPath)
+    assert.deepEqual(runHook({
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'verifier', brief: 'Verify on main' } },
+    }, env), { decision: 'allow' })
+    // Other role keys stay intact after partial merge
+    assert.equal(loadHybridConfig(cfgPath).swarmRoleModels.monitor, 'gemini-4-hydrogen-low')
+  })
 })

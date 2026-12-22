@@ -3,7 +3,11 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const ALLOW_ONLY = JSON.stringify({ decision: 'allow' })
-const SUPPORT_ROLE_RE = /^(?:monitor|narrator)(?:-\d+)?$/i
+const FOLLOW_MAIN_SENTINEL = '__follow_main__'
+const MONITOR_ROLE_RE = /^monitor(?:-\d+)?$/i
+const NARRATOR_ROLE_RE = /^narrator(?:-\d+)?$/i
+const VERIFIER_ROLE_RE = /^(?:verifier|verify|reviewer|review|code-review(?:er)?|auditor|qa|checker)(?:-\d+)?$/i
+const RESEARCHER_ROLE_RE = /^(?:researcher|research|explorer|explore|investigator|analyst|planner|architect)(?:-\d+)?$/i
 
 async function readStdinText() {
   const chunks = []
@@ -22,16 +26,51 @@ function resolveHybridConfigPath() {
   return join(dataDir, 'hybrid-config.json')
 }
 
-function readDefaultSwarmWorkerModel() {
+function readSwarmRoutingConfig() {
   try {
     const raw = readFileSync(resolveHybridConfigPath(), 'utf8')
     const cfg = JSON.parse(raw)
-    return typeof cfg?.defaultSwarmWorkerModel === 'string'
-      ? cfg.defaultSwarmWorkerModel.trim()
-      : ''
+    const roles = cfg?.swarmRoleModels && typeof cfg.swarmRoleModels === 'object' && !Array.isArray(cfg.swarmRoleModels)
+      ? cfg.swarmRoleModels
+      : {}
+    return {
+      defaultWorker: typeof cfg?.defaultSwarmWorkerModel === 'string' ? cfg.defaultSwarmWorkerModel.trim() : '',
+      roles: {
+        verifier: typeof roles.verifier === 'string' ? roles.verifier.trim() : '',
+        researcher: typeof roles.researcher === 'string' ? roles.researcher.trim() : '',
+        monitor: typeof roles.monitor === 'string' ? roles.monitor.trim() : '',
+        narrator: typeof roles.narrator === 'string' ? roles.narrator.trim() : '',
+      },
+    }
   } catch {
-    return ''
+    return {
+      defaultWorker: '',
+      roles: { verifier: '', researcher: '', monitor: '', narrator: '' },
+    }
   }
+}
+
+function pickModelForWorker(workerName, routing) {
+  const name = String(workerName || '').trim()
+  if (MONITOR_ROLE_RE.test(name)) {
+    const m = routing.roles.monitor
+    return m && m !== FOLLOW_MAIN_SENTINEL ? m : ''
+  }
+  if (NARRATOR_ROLE_RE.test(name)) {
+    const m = routing.roles.narrator
+    return m && m !== FOLLOW_MAIN_SENTINEL ? m : ''
+  }
+  if (VERIFIER_ROLE_RE.test(name)) {
+    const m = routing.roles.verifier
+    if (m === FOLLOW_MAIN_SENTINEL) return ''
+    if (m) return m
+  } else if (RESEARCHER_ROLE_RE.test(name)) {
+    const m = routing.roles.researcher
+    if (m === FOLLOW_MAIN_SENTINEL) return ''
+    if (m) return m
+  }
+  const fallback = routing.defaultWorker
+  return fallback && fallback !== FOLLOW_MAIN_SENTINEL ? fallback : ''
 }
 
 async function resolveConfiguredModel(rawModel) {
@@ -99,12 +138,8 @@ async function main() {
   }
 
   const workerName = String(args.name || '').trim()
-  if (SUPPORT_ROLE_RE.test(workerName)) {
-    process.stdout.write(`${ALLOW_ONLY}\n`)
-    return
-  }
-
-  const configured = readDefaultSwarmWorkerModel()
+  const routing = readSwarmRoutingConfig()
+  const configured = pickModelForWorker(workerName, routing)
   if (!configured) {
     process.stdout.write(`${ALLOW_ONLY}\n`)
     return
