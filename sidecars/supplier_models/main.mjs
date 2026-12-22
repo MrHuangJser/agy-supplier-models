@@ -983,7 +983,20 @@ export function createHybridController({
     const port = Number(cfg.port) || Number(serverMod?.DEFAULT_HYBRID_PORT) || DEFAULT_HYBRID_PORT_FALLBACK
     const reload = await notifyReload(port)
     let nativeRefresh = { ok: false, method: 'none', refreshed: false, reason: 'missing_ls_credentials' }
-    if (typeof daemonMod?.triggerNativeModelRefresh === 'function') {
+    if (cfg.enabled !== false && typeof daemonMod?.activateNativeCloudCodeUrl === 'function') {
+      try {
+        const act = await daemonMod.activateNativeCloudCodeUrl(port, {
+          lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
+          csrfToken: env?.ANTIGRAVITY_CSRF_TOKEN,
+          fetchImpl,
+          env,
+        })
+        if (act?.ok && act?.refreshed) {
+          nativeRefresh = { ok: true, method: 'ls-api', refreshed: true, status: act.status || 200 }
+        }
+      } catch {}
+    }
+    if (!nativeRefresh.refreshed && typeof daemonMod?.triggerNativeModelRefresh === 'function') {
       try {
         nativeRefresh = await daemonMod.triggerNativeModelRefresh({
           lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
@@ -2411,6 +2424,7 @@ async function probeAllCatalog(providers) {
 }
 
 if (isMain) {
+  const keepAliveTimer = setInterval(() => {}, 1 << 30)
   const preferredLocale = readPreferredLocale()
   const hybridController = createHybridController()
   await hybridController.boot().catch(err => {
@@ -2521,5 +2535,5 @@ if (isMain) {
   }
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
-  setInterval(() => {}, 1 << 30)
+  void keepAliveTimer
 }
