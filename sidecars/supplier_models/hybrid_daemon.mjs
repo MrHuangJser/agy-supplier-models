@@ -71,9 +71,13 @@ function normalizeLsBaseUrl(raw) {
 
 function sleep(ms) {
   return new Promise(resolveSleep => {
-    const timer = setTimeout(resolveSleep, ms)
-    timer.unref?.()
+    setTimeout(resolveSleep, ms)
   })
+}
+
+function needsElectronRunAsNode(nodePath = process.execPath) {
+  if (Boolean(process.versions?.electron) && nodePath === process.execPath) return true
+  return /(?:^|[/\\])(?:antigravity(?:\s+helper.*)?|electron(?:\s+helper.*)?)(?:\.exe)?$/i.test(String(nodePath || '').trim())
 }
 
 export function probeHybridServer(port = DEFAULT_HYBRID_PORT, { host = '127.0.0.1', timeoutMs = 1200 } = {}) {
@@ -167,6 +171,7 @@ export function generateLaunchAgentPlist({
   label = LAUNCH_AGENT_LABEL,
 } = {}) {
   const pathEnv = process.env.PATH || '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+  const electronRunAsNode = needsElectronRunAsNode(nodePath)
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -196,6 +201,10 @@ export function generateLaunchAgentPlist({
     `    <string>${xmlEscape(homedir())}</string>`,
     '    <key>PATH</key>',
     `    <string>${xmlEscape(pathEnv)}</string>`,
+    ...(electronRunAsNode ? [
+      '    <key>ELECTRON_RUN_AS_NODE</key>',
+      '    <string>1</string>',
+    ] : []),
     '  </dict>',
     '</dict>',
     '</plist>',
@@ -331,6 +340,7 @@ export function generateSystemdUnit({
   home = homedir(),
 } = {}) {
   const pathEnv = process.env.PATH || '/usr/local/bin:/usr/bin:/bin'
+  const electronRunAsNode = needsElectronRunAsNode(nodePath)
   return [
     '[Unit]',
     'Description=Antigravity Supplier Models Native Hybrid Gateway',
@@ -345,6 +355,7 @@ export function generateSystemdUnit({
     `StandardError=append:${logPath}`,
     `Environment=HOME=${home}`,
     `Environment=PATH=${pathEnv}`,
+    ...(electronRunAsNode ? ['Environment=ELECTRON_RUN_AS_NODE=1'] : []),
     '',
     '[Install]',
     'WantedBy=default.target',
@@ -487,6 +498,9 @@ export function spawnDetachedHybridDaemon({
     mkdirSync(dirname(logPath), { recursive: true })
     mkdirSync(dirname(pidFile), { recursive: true })
     logFd = openSync(logPath, 'a')
+    const childEnv = needsElectronRunAsNode(nodePath)
+      ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+      : process.env
     const child = spawnImpl(
       nodePath,
       [scriptPath, 'run', '--port', String(Number(port) || DEFAULT_HYBRID_PORT), '--host', host, '--pid-file', pidFile],
@@ -494,6 +508,7 @@ export function spawnDetachedHybridDaemon({
         detached: true,
         stdio: ['ignore', logFd, logFd],
         windowsHide: true,
+        env: childEnv,
       },
     )
     child.unref?.()

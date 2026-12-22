@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -33,6 +34,7 @@ import {
   ensureBackgroundDaemonInstalled,
   ensureShellCloudCodeUrl,
   ensureZshrcCloudCodeUrl,
+  generateLaunchAgentPlist,
   generateSystemdUnit,
   getShellCloudCodeStatus,
   readHybridAutoBootstrap,
@@ -722,5 +724,72 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.equal(skippedBoot.reason, 'auto_bootstrap_disabled')
 
     fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  it('injects ELECTRON_RUN_AS_NODE=1 for Electron Helper binaries and avoids exit status 13 on top-level await', async () => {
+    const helperBin = '/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper'
+    const helperPlist = generateLaunchAgentPlist({ port: 50110, nodePath: helperBin, scriptPath: '/app/hybrid_daemon.mjs' })
+    assert.ok(helperPlist.includes('<key>ELECTRON_RUN_AS_NODE</key>'))
+    assert.ok(helperPlist.includes('<string>1</string>'))
+
+    const nodePlist = generateLaunchAgentPlist({ port: 50110, nodePath: '/usr/local/bin/node', scriptPath: '/app/hybrid_daemon.mjs' })
+    assert.equal(nodePlist.includes('ELECTRON_RUN_AS_NODE'), false)
+
+    const helperUnit = generateSystemdUnit({ port: 50110, nodePath: '/opt/Antigravity/antigravity', scriptPath: '/opt/hybrid_daemon.mjs', logPath: '/tmp/h.log', home: '/home/dev' })
+    assert.ok(helperUnit.includes('Environment=ELECTRON_RUN_AS_NODE=1'))
+
+    // Regression: top-level await over waitForHybridAlive must not drain the event loop and exit with code 13
+    const daemonUrl = new URL('../hybrid_daemon.mjs', import.meta.url).href
+    const stdout = execFileSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `import { ensureBackgroundDaemonInstalled } from ${JSON.stringify(daemonUrl)};
+let checks = 0;
+const res = await ensureBackgroundDaemonInstalled({
+  port: 50110,
+  platform: 'darwin',
+  probeImpl: async () => (++checks >= 3 ? { alive: true, status: { running: true } } : { alive: false, status: null }),
+  installLaunchAgentImpl: async () => ({ ok: true }),
+  waitMs: 1000,
+});
+console.log(JSON.stringify({ ok: res.ok, mode: res.mode, checks }));`,
+    ], { encoding: 'utf8', timeout: 5000 })
+    const parsed = JSON.parse(stdout.trim())
+    assert.equal(parsed.ok, true)
+    assert.equal(parsed.mode, 'launchd')
+    assert.equal(parsed.checks, 3)
+
+    // Regression: refreshModels re-applies SetCloudCodeURL via activateNativeCloudCodeUrl when available
+    let activateCalls = 0
+    let fallbackRefreshCalls = 0
+    const controller = createHybridController({
+      loadDeps: async () => ({
+        serverMod: {
+          DEFAULT_HYBRID_PORT: 50110,
+          loadHybridConfig: () => ({ enabled: true, port: 50110, host: '127.0.0.1' }),
+        },
+        daemonMod: {
+          readHybridAutoBootstrap: () => true,
+          probeHybridServer: async () => ({ alive: true, status: { running: true, port: 50110 } }),
+          activateNativeCloudCodeUrl: async port => {
+            activateCalls++
+            assert.equal(port, 50110)
+            return { ok: true, refreshed: true, status: 200 }
+          },
+          triggerNativeModelRefresh: async () => {
+            fallbackRefreshCalls++
+            return { ok: true, method: 'ls-api', refreshed: true, status: 200 }
+          },
+        },
+      }),
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { ok: true } } }),
+      configWatchDir: '',
+      log: () => {},
+    })
+    const refreshed = await controller.refreshModels()
+    assert.equal(refreshed.ok, true)
+    assert.equal(refreshed.nativeRefresh.refreshed, true)
+    assert.equal(activateCalls, 1)
+    assert.equal(fallbackRefreshCalls, 0)
   })
 })
