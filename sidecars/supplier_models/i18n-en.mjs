@@ -162,6 +162,21 @@ export const EN = {
   "删除失败：": "Delete failed: ",
   "{0} 档": "{0} efforts",
   "关闭表单": "Close",
+  "智能角色语义评估": "Smart Role Classifier",
+  "已开启": "On",
+  "未开启": "Off",
+  "启用第三方模型语义评估": "Enable Third-Party Model Semantic Classifier",
+  "评估 worker 的 name + brief 以自动识别角色（模型不可用时自动回退本地启发式规则）": "Evaluate worker name + brief via third-party model to identify role (falls back to local heuristics if unavailable)",
+  "拦截并覆写已指定的模型": "Intercept & Override Explicit Model",
+  "开启后，即使调用方显式传入了 model 参数也会被拦截，并按分类得到的角色改写为对应路由模型": "When enabled, even an explicit model argument is intercepted and rewritten to the classified role's configured model",
+  "评估用模型": "Classifier Model",
+  "自动选择（最快健康第三方模型）": "Auto (fastest healthy third-party model)",
+  "未指定时自动选择当前最快的健康第三方模型进行语义分类；模型不可用时自动回退本地启发式规则": "When unset, auto-selects the fastest healthy third-party model for semantic classification; falls back to local heuristics if unavailable",
+  "最近路由记录": "Recent Routing Log",
+  "刷新": "Refresh",
+  "暂无路由记录": "No routing history yet",
+  "加载路由记录失败：": "Failed to load routing log: ",
+  "覆写": "Overridden",
 }
 
 export const EN_DIAGNOSTICS = {

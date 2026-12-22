@@ -16,7 +16,7 @@ import { defaultLocalConfigPath, localeExpression, readPreferredLocale } from '.
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|swarm_role_classifier\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 const DEFAULT_HYBRID_PORT_FALLBACK = 50110
 const DEFAULT_SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
 const VALID_PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
@@ -581,6 +581,17 @@ async function defaultLoadMetadataCatalogMod() {
   }
 }
 
+let cachedSwarmClassifierMod = null
+async function defaultLoadSwarmClassifierMod() {
+  if (cachedSwarmClassifierMod) return cachedSwarmClassifierMod
+  try {
+    cachedSwarmClassifierMod = await import('./swarm_role_classifier.mjs')
+    return cachedSwarmClassifierMod
+  } catch {
+    return null
+  }
+}
+
 export async function autofillModelMetadata({
   model = '',
   protocol = 'openai',
@@ -670,7 +681,37 @@ export function pickHybridConfigPatch(data) {
     }
     if (Object.keys(roles).length) patch.swarmRoleModels = roles
   }
+  if (data.swarmRoleClassifier && typeof data.swarmRoleClassifier === 'object' && !Array.isArray(data.swarmRoleClassifier)) {
+    const src = data.swarmRoleClassifier
+    const classifier = {}
+    if (typeof src.enabled === 'boolean') classifier.enabled = src.enabled
+    if (typeof src.model === 'string') classifier.model = src.model.trim()
+    if (typeof src.timeoutMs === 'number' || (typeof src.timeoutMs === 'string' && src.timeoutMs.trim() !== '')) {
+      const ms = Number(src.timeoutMs)
+      if (Number.isFinite(ms)) classifier.timeoutMs = Math.min(8000, Math.max(1000, Math.round(ms)))
+    }
+    if (typeof src.overrideExplicitModel === 'boolean') classifier.overrideExplicitModel = src.overrideExplicitModel
+    if (Object.keys(classifier).length) patch.swarmRoleClassifier = classifier
+  }
   return patch
+}
+
+function normalizeSwarmRoleClassifierConfig(raw = {}) {
+  const out = {
+    enabled: true,
+    model: '',
+    timeoutMs: 4500,
+    overrideExplicitModel: false,
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled
+  if (typeof raw.model === 'string') out.model = raw.model.trim()
+  if (typeof raw.timeoutMs === 'number' || (typeof raw.timeoutMs === 'string' && raw.timeoutMs.trim() !== '')) {
+    const ms = Number(raw.timeoutMs)
+    if (Number.isFinite(ms)) out.timeoutMs = Math.min(8000, Math.max(1000, Math.round(ms)))
+  }
+  if (typeof raw.overrideExplicitModel === 'boolean') out.overrideExplicitModel = raw.overrideExplicitModel
+  return out
 }
 
 function defaultHybridConfigFallback(port = DEFAULT_HYBRID_PORT_FALLBACK) {
@@ -684,6 +725,12 @@ function defaultHybridConfigFallback(port = DEFAULT_HYBRID_PORT_FALLBACK) {
     swarmSuggestedRefs: [],
     defaultSwarmWorkerModel: '',
     swarmRoleModels: { verifier: '', researcher: '', monitor: '', narrator: '' },
+    swarmRoleClassifier: {
+      enabled: true,
+      model: '',
+      timeoutMs: 4500,
+      overrideExplicitModel: false,
+    },
   }
 }
 
@@ -720,7 +767,13 @@ export function createHybridController({
         }
       } catch {}
     }
+    cfg.swarmRoleClassifier = normalizeSwarmRoleClassifierConfig(cfg.swarmRoleClassifier)
     return cfg
+  }
+
+  async function getConfig() {
+    const { serverMod, daemonMod } = await readDeps()
+    return readConfig(serverMod, daemonMod)
   }
 
   function persistAutoBootstrapFlag(daemonMod, value) {
@@ -997,6 +1050,7 @@ export function createHybridController({
     persistAutoBootstrapFlag(daemonMod, nextAutoBootstrap)
 
     const cfg = { ...readConfig(serverMod, daemonMod), ...(saved || {}), autoBootstrap: nextAutoBootstrap }
+    cfg.swarmRoleClassifier = normalizeSwarmRoleClassifierConfig(cfg.swarmRoleClassifier)
     if (portChanged && cfg.enabled !== false && daemonMod && !inProcessServer) {
       let daemonStatus = null
       try {
@@ -1199,11 +1253,110 @@ export function createHybridController({
   return {
     boot,
     getStatus,
+    getConfig,
     updateConfig,
     refreshModels,
     refreshPublicMetadata,
     manageLaunchd,
     stop,
+  }
+}
+
+function buildSwarmRoutingConfig(hybridConfig) {
+  const roles = hybridConfig?.swarmRoleModels && typeof hybridConfig.swarmRoleModels === 'object' && !Array.isArray(hybridConfig.swarmRoleModels)
+    ? hybridConfig.swarmRoleModels
+    : {}
+  return {
+    defaultWorker: typeof hybridConfig?.defaultSwarmWorkerModel === 'string'
+      ? hybridConfig.defaultSwarmWorkerModel.trim()
+      : '',
+    roles: {
+      verifier: typeof roles.verifier === 'string' ? roles.verifier.trim() : '',
+      researcher: typeof roles.researcher === 'string' ? roles.researcher.trim() : '',
+      monitor: typeof roles.monitor === 'string' ? roles.monitor.trim() : '',
+      narrator: typeof roles.narrator === 'string' ? roles.narrator.trim() : '',
+    },
+  }
+}
+
+function resolveTargetModelForRole(role, routing) {
+  const FOLLOW_MAIN_SENTINEL = '__follow_main__'
+  const r = routing?.roles || {}
+  const pickNonFollowMain = val => {
+    const s = String(val || '').trim()
+    return s && s !== FOLLOW_MAIN_SENTINEL ? s : ''
+  }
+  if (role === 'monitor') return pickNonFollowMain(r.monitor)
+  if (role === 'narrator') return pickNonFollowMain(r.narrator)
+  if (role === 'verifier') {
+    const v = String(r.verifier || '').trim()
+    if (v === FOLLOW_MAIN_SENTINEL) return ''
+    if (v) return v
+  }
+  if (role === 'researcher') {
+    const v = String(r.researcher || '').trim()
+    if (v === FOLLOW_MAIN_SENTINEL) return ''
+    if (v) return v
+  }
+  return pickNonFollowMain(routing?.defaultWorker)
+}
+
+export async function readHybridRoutingLog({
+  loadClassifierMod = defaultLoadSwarmClassifierMod,
+} = {}) {
+  const mod = await loadClassifierMod().catch(() => null)
+  if (!mod || typeof mod.readSwarmRoutingLog !== 'function') {
+    return { ok: true, entries: [] }
+  }
+  try {
+    const entries = mod.readSwarmRoutingLog()
+    return { ok: true, entries: Array.isArray(entries) ? entries : [] }
+  } catch {
+    return { ok: true, entries: [] }
+  }
+}
+
+export async function runRoleClassifyPreview(data = {}, {
+  getHybridConfig = null,
+  providers = null,
+  loadClassifierMod = defaultLoadSwarmClassifierMod,
+} = {}) {
+  const mod = await loadClassifierMod().catch(() => null)
+  if (!mod || typeof mod.classifySwarmRole !== 'function') {
+    return { ok: false, error: 'classifier_unavailable' }
+  }
+  try {
+    const hybridConfig = typeof getHybridConfig === 'function'
+      ? (await getHybridConfig()) || defaultHybridConfigFallback()
+      : defaultHybridConfigFallback()
+    const routing = buildSwarmRoutingConfig(hybridConfig)
+    const classifierConfig = normalizeSwarmRoleClassifierConfig(hybridConfig?.swarmRoleClassifier)
+    const resolvedProviders = Array.isArray(providers) ? providers : loadCatalog()
+    const name = String(data?.name || '').trim()
+    const brief = String(data?.brief || '').trim()
+    const tasks = data?.tasks
+    const result = await mod.classifySwarmRole({
+      name,
+      brief,
+      tasks,
+      routing,
+      classifierConfig,
+      providers: resolvedProviders,
+      bypassCache: true,
+    })
+    const role = String(result?.role || 'worker').trim() || 'worker'
+    const targetModel = resolveTargetModelForRole(role, routing)
+    return {
+      ok: true,
+      role,
+      method: String(result?.method || 'heuristic'),
+      reason: String(result?.reason || ''),
+      classifierModel: String(result?.classifierModel || ''),
+      latencyMs: Number(result?.latencyMs) || 0,
+      targetModel,
+    }
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) }
   }
 }
 
@@ -1308,6 +1461,16 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .note-line:empty{display:none}
 .hybrid-card{padding:10px 11px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
 .hybrid-adv{margin-top:4px;padding-top:6px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:4px}
+.classifier-box{margin-top:6px;padding-top:8px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:6px}
+.classifier-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.classifier-log{display:flex;flex-direction:column;gap:4px;margin-top:2px}
+.log-list{display:flex;flex-direction:column;gap:4px;max-height:190px;overflow-y:auto;padding:5px 6px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
+.log-item{display:flex;flex-direction:column;gap:2px;padding:4px 5px;border-radius:6px;font-size:11px;line-height:15px}
+.log-item:hover{background:var(--ag-surface)}
+.log-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.log-name{font-weight:500;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
+.log-meta{color:var(--ag-muted);font-size:10.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.log-route{color:var(--ag-muted);font-size:10.5px;line-height:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
 .tier-list{display:flex;flex-direction:column;gap:4px;padding:4px 0}
 .tier-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:26px}
 .tier-label{font-size:11.5px;color:var(--ag-muted);flex:none}
@@ -1376,6 +1539,10 @@ let openTierPicker = ''
 let openHybridAdvanced = false
 let openPortEditor = false
 let hybridPortDraft = ''
+let openRoutingLog = false
+let routingLogEntries = null
+let routingLogLoading = false
+let routingLogError = ''
 let lastHybridData = null
 let lastCatalogData = []
 let lastProvidersData = []
@@ -1448,6 +1615,38 @@ function makeHybridSwitch(key, title, note, checked) {
   })
   return btn
 }
+function makeSwarmClassifierSwitch(field, title, note, checked, currentClassifier) {
+  const btn = el('button', 'switch')
+  btn.type = 'button'
+  btn.setAttribute('role', 'switch')
+  btn.setAttribute('aria-checked', checked ? 'true' : 'false')
+  const info = el('span')
+  info.append(el('div', 'sw-title', title), el('div', 'muted', note))
+  btn.append(info, el('span', 'pill'))
+  btn.addEventListener('click', async () => {
+    btn.disabled = true
+    try {
+      const res = await postApi('/api/hybrid/config', {
+        swarmRoleClassifier: {
+          enabled: currentClassifier.enabled !== false,
+          model: String(currentClassifier.model || ''),
+          timeoutMs: Number(currentClassifier.timeoutMs) || 4500,
+          overrideExplicitModel: Boolean(currentClassifier.overrideExplicitModel),
+          [field]: !checked,
+        },
+      })
+      if (res && res.ok === false && res.error) {
+        document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
+      }
+      await tick(true)
+    } catch (e) {
+      document.getElementById('hybridNote').textContent = t("开关更新失败：") + e.message
+    } finally {
+      btn.disabled = false
+    }
+  })
+  return btn
+}
 function formatHybridUpstream(rawUrl, upstreamMode) {
   if (upstreamMode === 'agarmor') return 'agarmor:50100'
   if (upstreamMode === 'google-direct') return t("直连 Google")
@@ -1478,6 +1677,24 @@ function buildTierOptions(catalog, currentVal) {
   }
   return opts
 }
+function buildClassifierModelOptions(catalog, currentVal) {
+  const opts = [{ value: '', label: t("自动选择（最快健康第三方模型）") }]
+  const seen = new Set([''])
+  for (const p of (catalog || [])) {
+    for (const m of (p.models || [])) {
+      const cleanModel = String(m || '').trim()
+      if (!cleanModel) continue
+      const ref = p.id + '::' + cleanModel
+      if (seen.has(ref)) continue
+      seen.add(ref)
+      opts.push({ value: ref, label: p.name + ' / ' + cleanModel })
+    }
+  }
+  if (currentVal && !seen.has(currentVal)) {
+    opts.push({ value: currentVal, label: currentVal })
+  }
+  return opts
+}
 const NATIVE_SWARM_MODELS = [
   ['gemini-4-neon-low', 'Gemini Neon (Low)'],
   ['gemini-4-neon-medium', 'Gemini Neon (Medium)'],
@@ -1489,7 +1706,16 @@ const NATIVE_SWARM_MODELS = [
   ['gemini-4-hydrogen-low', 'Gemini Hydrogen (Low)'],
   ['gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)'],
   ['gemini-4-hydrogen-high', 'Gemini Hydrogen (High)'],
+  ['gemini-4-hydrogen-xhigh', 'Gemini Hydrogen (XHigh)'],
+  ['gemini-helium-low', 'Gemini Helium (Low)'],
+  ['gemini-helium-medium', 'Gemini Helium (Medium)'],
+  ['gemini-helium-high', 'Gemini Helium (High)'],
+  ['gemini-helium-xhigh', 'Gemini Helium (XHigh)'],
+  ['claude-opus-5-5-low', 'Claude Opus 5.5 (Low)'],
+  ['claude-opus-5-5-medium', 'Claude Opus 5.5 (Medium)'],
   ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)'],
+  ['claude-sonnet-5-5-low', 'Claude Sonnet 5.5 (Low)'],
+  ['claude-sonnet-5-5-medium', 'Claude Sonnet 5.5 (Medium)'],
   ['claude-sonnet-5-5-high', 'Claude Sonnet 5.5 (High)'],
 ]
 function formatEffortBadge(effort) {
@@ -1805,6 +2031,138 @@ function renderHybrid(h, catalog) {
     }
   }
   swarmWrap.appendChild(el('div', 'muted', swarmHint))
+
+  const classifierCfg = (cfg.swarmRoleClassifier && typeof cfg.swarmRoleClassifier === 'object') ? cfg.swarmRoleClassifier : {}
+  const classifierEnabled = classifierCfg.enabled !== false
+  const overrideExplicit = Boolean(classifierCfg.overrideExplicitModel)
+  const classifierModelVal = String(classifierCfg.model || '')
+  const classifierHint = t("未指定时自动选择当前最快的健康第三方模型进行语义分类；模型不可用时自动回退本地启发式规则")
+  const classifierBox = el('div', 'classifier-box')
+  classifierBox.id = 'swarmClassifierBox'
+  const classifierHead = el('div', 'classifier-head')
+  classifierHead.append(
+    el('div', 'sw-title', t("智能角色语义评估")),
+    el('span', 'tag' + (classifierEnabled ? ' local' : ''), classifierEnabled ? t("已开启") : t("未开启")),
+  )
+  classifierBox.appendChild(classifierHead)
+  classifierBox.append(
+    makeSwarmClassifierSwitch('enabled', t("启用第三方模型语义评估"), t("评估 worker 的 name + brief 以自动识别角色（模型不可用时自动回退本地启发式规则）"), classifierEnabled, classifierCfg),
+    makeSwarmClassifierSwitch('overrideExplicitModel', t("拦截并覆写已指定的模型"), t("开启后，即使调用方显式传入了 model 参数也会被拦截，并按分类得到的角色改写为对应路由模型"), overrideExplicit, classifierCfg),
+  )
+  const classifierOpts = buildClassifierModelOptions(catalog, classifierModelVal)
+  const activeClassifierOpt = classifierOpts.find(o => o.value === classifierModelVal) || classifierOpts[0]
+  const classifierModelRow = el('div', 'tier-row')
+  const classifierModelLbl = el('span', 'tier-label', t("评估用模型"))
+  classifierModelLbl.title = classifierHint
+  classifierModelRow.appendChild(classifierModelLbl)
+  const classifierPicker = el('div', 'tier-picker')
+  const classifierTrig = el('button', 'btn tier-trigger', activeClassifierOpt.label)
+  classifierTrig.type = 'button'
+  classifierTrig.dataset.picker = 'swarmRoleClassifierModel'
+  classifierTrig.title = (classifierModelVal || activeClassifierOpt.label) + ' · ' + classifierHint
+  classifierTrig.addEventListener('click', () => {
+    openTierPicker = openTierPicker === 'swarmRoleClassifierModel' ? '' : 'swarmRoleClassifierModel'
+    renderHybrid(lastHybridData, lastCatalogData)
+  })
+  classifierPicker.appendChild(classifierTrig)
+  classifierModelRow.appendChild(classifierPicker)
+  classifierBox.appendChild(classifierModelRow)
+  classifierBox.appendChild(el('div', 'muted', classifierHint))
+  if (openTierPicker === 'swarmRoleClassifierModel') {
+    const menu = el('div', 'tier-menu')
+    menu.dataset.menuFor = 'swarmRoleClassifierModel'
+    for (const opt of classifierOpts) {
+      const optBtn = el('button', 'tier-opt' + (opt.value === classifierModelVal ? ' active' : ''), opt.label)
+      optBtn.type = 'button'
+      optBtn.addEventListener('click', async () => {
+        optBtn.disabled = true
+        openTierPicker = ''
+        try {
+          const res = await postApi('/api/hybrid/config', {
+            swarmRoleClassifier: {
+              enabled: classifierCfg.enabled !== false,
+              model: opt.value,
+              timeoutMs: Number(classifierCfg.timeoutMs) || 4500,
+              overrideExplicitModel: Boolean(classifierCfg.overrideExplicitModel),
+            },
+          })
+          if (res && res.ok === false && res.error) {
+            document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
+          }
+          await tick(true)
+        } catch (e) {
+          document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
+        }
+      })
+      menu.appendChild(optBtn)
+    }
+    classifierBox.appendChild(menu)
+  }
+  const logSection = el('div', 'classifier-log')
+  const logHead = el('div', 'head')
+  const logCount = Array.isArray(routingLogEntries) ? ' (' + routingLogEntries.length + ')' : ''
+  const logToggle = el('button', 'btn btn-xs', (openRoutingLog ? '▾ ' : '▸ ') + t("最近路由记录") + logCount)
+  logToggle.type = 'button'
+  logToggle.dataset.action = 'toggleRoutingLog'
+  logToggle.addEventListener('click', () => {
+    openRoutingLog = !openRoutingLog
+    renderHybrid(lastHybridData, lastCatalogData)
+    if (openRoutingLog) void fetchRoutingLog()
+  })
+  const logRefreshBtn = el('button', 'btn btn-xs', routingLogLoading ? t("刷新中…") : t("刷新"))
+  logRefreshBtn.type = 'button'
+  logRefreshBtn.disabled = routingLogLoading
+  logRefreshBtn.dataset.action = 'refreshRoutingLog'
+  logRefreshBtn.addEventListener('click', () => {
+    if (!routingLogLoading) void fetchRoutingLog()
+  })
+  logHead.append(logToggle, logRefreshBtn)
+  logSection.appendChild(logHead)
+  if (openRoutingLog) {
+    if (routingLogError) {
+      logSection.appendChild(el('div', 'err', t("加载路由记录失败：") + routingLogError))
+    } else if (!Array.isArray(routingLogEntries)) {
+      logSection.appendChild(el('div', 'muted', t("读取状态中…")))
+    } else if (!routingLogEntries.length) {
+      logSection.appendChild(el('div', 'muted', t("暂无路由记录")))
+    } else {
+      const logList = el('div', 'log-list')
+      for (const entry of routingLogEntries.slice(0, 30)) {
+        const item = el('div', 'log-item')
+        const workerName = String(entry?.workerName || 'worker')
+        const role = String(entry?.role || 'worker')
+        const method = String(entry?.method || '')
+        const resolvedModel = String(entry?.resolvedModel || '')
+        const latencyMs = Number(entry?.latencyMs)
+        const reason = String(entry?.reason || '')
+        const classifierModel = String(entry?.classifierModel || '')
+        const explicitModel = String(entry?.explicitModel || '')
+        const overwritten = Boolean(entry?.overwritten)
+        const at = String(entry?.at || '')
+        const top = el('div', 'log-top')
+        const left = el('div', 'row-val-wrap')
+        left.appendChild(el('span', 'log-name', workerName))
+        left.appendChild(el('span', 'tag' + (overwritten ? ' override' : ' local'), role))
+        if (overwritten) left.appendChild(el('span', 'tag override', t("覆写")))
+        const metaParts = []
+        if (method) metaParts.push(method)
+        if (Number.isFinite(latencyMs) && latencyMs >= 0) metaParts.push(Math.round(latencyMs) + 'ms')
+        top.append(left, el('span', 'log-meta', metaParts.join(' · ')))
+        const routeLine = el('div', 'log-route', resolvedModel || t("跟随主会话"))
+        const titleParts = []
+        if (reason) titleParts.push(reason)
+        if (classifierModel) titleParts.push('classifier: ' + classifierModel)
+        if (explicitModel) titleParts.push('explicit: ' + explicitModel)
+        if (at) titleParts.push(at)
+        item.title = titleParts.join(' | ')
+        item.append(top, routeLine)
+        logList.appendChild(item)
+      }
+      logSection.appendChild(logList)
+    }
+  }
+  classifierBox.appendChild(logSection)
+  swarmWrap.appendChild(classifierBox)
   nodes.push(swarmWrap)
 
   const actions = el('div', 'hybrid-actions')
@@ -1965,6 +2323,23 @@ function renderHybrid(h, catalog) {
   }
 }
 
+async function fetchRoutingLog() {
+  routingLogLoading = true
+  routingLogError = ''
+  renderHybrid(lastHybridData, lastCatalogData)
+  try {
+    const res = await fetch('/api/hybrid/routing-log', { cache: 'no-store' })
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    const data = await res.json()
+    routingLogEntries = Array.isArray(data?.entries) ? data.entries : []
+  } catch (e) {
+    routingLogError = e?.message || String(e)
+    if (!Array.isArray(routingLogEntries)) routingLogEntries = []
+  } finally {
+    routingLogLoading = false
+    renderHybrid(lastHybridData, lastCatalogData)
+  }
+}
 function openProviderForm(existing = null) {
   const clonedMeta = {}
   if (existing?.modelMeta && typeof existing.modelMeta === 'object') {
@@ -2717,6 +3092,11 @@ if (isMain) {
       app.api('/api/hybrid/refresh-models', () => hybridController.refreshModels(), 'POST')
       app.api('/api/hybrid/refresh-metadata', () => hybridController.refreshPublicMetadata(), 'POST')
       app.api('/api/hybrid/launchd', data => hybridController.manageLaunchd(data), 'POST')
+      app.api('/api/hybrid/routing-log', () => readHybridRoutingLog(), 'GET')
+      app.api('/api/hybrid/test-role-classify', data => runRoleClassifyPreview(data, {
+        getHybridConfig: () => hybridController.getConfig(),
+        providers: loadCatalog(),
+      }), 'POST')
       app.api('/api/providers', () => listManagedProviders(), 'GET')
       app.api('/api/providers', async data => {
         const res = saveLocalProvider(data)

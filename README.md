@@ -97,7 +97,7 @@
 - **原生模型下拉菜单与家族图标**：第三方模型自动分配稳定 `M1500+` 槽位（带家族 SVG 图标），原生显示在模型选择器中，选用时不消耗 Google 原生额度。
 - **原生可展开思考深度档位**：支持 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 多档位分组折叠展示，**默认自动选中当前模型支持的最高思考档位**（优先级：`max > xhigh > high > medium > low > minimal > off`，也可按单模型覆盖）。
 - **原生 Subagent 与 `/swarm` 调度**：开启 **开放给子代理 (`MODEL_PROVIDER_GOOGLE`)** 后，子代理与 `/swarm` 可原生调用第三方模型，并支持按 `flashLite` / `flash` / `pro` 档位指定默认路由。
-- **默认蜂群力工模型（`PreToolUse` Hook 确定性路由）**：支持在控制台「原生混合网关」卡片中直接选择 **默认蜂群力工模型**；设置后，通过 `/swarm` 新增且未显式指定 `model` 的力工将由原生 `PreToolUse` Hook 自动路由至该第三方模型（自动跳过 `monitor` / `narrator`，并完整保留显式指定的 `model`）。
+- **智能分角色模型路由（LLM 语义评估 + 启发式兜底 + 可选显式拦截）**：通过原生 `PreToolUse` Hook 为 `/swarm` 成员按角色（`worker` / `verifier` / `researcher` / `monitor` / `narrator`）自动路由至第三方全档位或原生模型（`gemini-4-*`、`gemini-helium-*`、`claude-opus-5-5-*`、`claude-sonnet-5-5-*`）。支持在控制台开启 **智能角色语义评估**，用第三方模型解析 worker 的 `name + brief` 语义自动判定角色（未指定评估模型时自动选择最快健康第三方模型，不可用时自动回退本地启发式规则）；默认保留显式指定的 `model`，也可开启 **拦截并覆写已指定的模型** 连显式 `args.model` 一并按角色改写；支持折叠查看 **最近路由记录**（`workerName → role → resolvedModel · method · latencyMs` + `reason` 提示）。
 - **完整原生工作流兼容**：100% 保留原生 Cascade SQLite 轨迹存储、原生工具调用、MCP、Skills、Diff Review、审批流与多模态图片输入。
 
 ### 3. 1M 上下文窗口解锁与精准计量
@@ -117,7 +117,7 @@
 
 1. **原生混合网关**
    - 查看自动托管状态、网关端口（默认 `50110`）、上游链路（`agarmor:50100` 或 `直连 Google`）、`M1500+` 活跃槽位数与公共元信息库缓存条数。
-   - 直接在卡片中选择 **默认蜂群力工模型**（默认跟随主会话，可选任意已配置的第三方模型作为 `/swarm` 力工默认模型）。
+   - 直接在 **蜂群分角色模型路由** 中为 `worker` / `verifier` / `researcher` / `monitor` / `narrator` 指定默认路由模型（支持第三方全档位与原生模型），并在 **智能角色语义评估** 子面板中配置语义评估开关、**拦截并覆写已指定的模型** 开关、**评估用模型**（默认自动选择最快健康第三方模型）以及展开查看 **最近路由记录**。
    - 点击 **热刷新原生模型** 立即同步最新目录；展开 **高级与手动管理** 可配置 Subagent 分层路由（`flashLite` / `flash` / `pro`）、切换自动托管模式、管理后台守护与刷新公共元信息库。
 2. **供应商与模型管理**
    - 点击 **「+ 添加供应商」**，选择协议（`openai-responses` / `openai` / `anthropic` / `gemini`），填写名称、Base URL 与 API Key。
@@ -215,7 +215,7 @@ Remove-Item -Recurse -Force $pluginDir
 | --- | --- |
 | `~/.gemini/config/plugins/agy-supplier-models/` | 插件安装目录（Windows 为 `%USERPROFILE%\.gemini\config\plugins\agy-supplier-models\`） |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json` | 本地供应商、模型元信息与语言配置 |
-| `~/.gemini/antigravity/plugin_data/agy-supplier-models/hybrid-config.json` | 混合网关端口、上游链路、默认蜂群力工模型、子代理分层路由与自动托管配置 |
+| `~/.gemini/antigravity/plugin_data/agy-supplier-models/hybrid-config.json` | 混合网关端口、上游链路、蜂群分角色模型路由与智能角色语义评估、子代理分层路由与自动托管配置 |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/model-slots.json` | 持久化 `M1500+` 模型槽位映射 |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/hybrid-daemon.log` | 后台混合网关运行日志 |
 | `~/Library/LaunchAgents/com.agy.supplier-hybrid-proxy.plist` | macOS 自动托管 LaunchAgent 配置 |

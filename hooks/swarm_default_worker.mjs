@@ -1,13 +1,23 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { defaultHealthStore } from '../sidecars/supplier_models/health.mjs'
+import {
+  appendSwarmRoutingLog,
+  classifySwarmRole,
+  resolveRoleTarget,
+  resolveSwarmDataDir,
+} from '../sidecars/supplier_models/swarm_role_classifier.mjs'
 
 const ALLOW_ONLY = JSON.stringify({ decision: 'allow' })
-const FOLLOW_MAIN_SENTINEL = '__follow_main__'
-const MONITOR_ROLE_RE = /^monitor(?:-\d+)?$/i
-const NARRATOR_ROLE_RE = /^narrator(?:-\d+)?$/i
-const VERIFIER_ROLE_RE = /^(?:verifier|verify|reviewer|review|code-review(?:er)?|auditor|qa|checker)(?:-\d+)?$/i
-const RESEARCHER_ROLE_RE = /^(?:researcher|research|explorer|explore|investigator|analyst|planner|architect)(?:-\d+)?$/i
+const DEFAULT_CLASSIFIER_TIMEOUT_MS = 4500
+
+function pickAllowOutput(explicitModel, resolvedModel) {
+  if (resolvedModel && (!explicitModel || resolvedModel !== explicitModel)) {
+    return JSON.stringify({ decision: 'allow', overwrite: { model: resolvedModel } })
+  }
+  return ALLOW_ONLY
+}
 
 async function readStdinText() {
   const chunks = []
@@ -26,6 +36,20 @@ function resolveHybridConfigPath() {
   return join(dataDir, 'hybrid-config.json')
 }
 
+function normalizeClassifierConfig(raw) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const rawTimeout = Number(input.timeoutMs)
+  const timeoutMs = Number.isFinite(rawTimeout)
+    ? Math.min(8000, Math.max(1000, Math.round(rawTimeout)))
+    : DEFAULT_CLASSIFIER_TIMEOUT_MS
+  return {
+    enabled: input.enabled !== undefined ? Boolean(input.enabled) : true,
+    model: typeof input.model === 'string' ? input.model.trim() : '',
+    timeoutMs,
+    overrideExplicitModel: input.overrideExplicitModel !== undefined ? Boolean(input.overrideExplicitModel) : false,
+  }
+}
+
 function readSwarmRoutingConfig() {
   try {
     const raw = readFileSync(resolveHybridConfigPath(), 'utf8')
@@ -41,52 +65,46 @@ function readSwarmRoutingConfig() {
         monitor: typeof roles.monitor === 'string' ? roles.monitor.trim() : '',
         narrator: typeof roles.narrator === 'string' ? roles.narrator.trim() : '',
       },
+      classifier: normalizeClassifierConfig(cfg?.swarmRoleClassifier),
     }
   } catch {
     return {
       defaultWorker: '',
       roles: { verifier: '', researcher: '', monitor: '', narrator: '' },
+      classifier: normalizeClassifierConfig({}),
     }
   }
 }
 
-function pickModelForWorker(workerName, routing) {
-  const name = String(workerName || '').trim()
-  if (MONITOR_ROLE_RE.test(name)) {
-    const m = routing.roles.monitor
-    return m && m !== FOLLOW_MAIN_SENTINEL ? m : ''
+function resolveDataDirForLog() {
+  if (process.env.AGY_SUPPLIER_DATA_DIR) return process.env.AGY_SUPPLIER_DATA_DIR
+  if (process.env.AGY_SUPPLIER_HYBRID_CONFIG) {
+    try { return dirname(process.env.AGY_SUPPLIER_HYBRID_CONFIG) } catch {}
   }
-  if (NARRATOR_ROLE_RE.test(name)) {
-    const m = routing.roles.narrator
-    return m && m !== FOLLOW_MAIN_SENTINEL ? m : ''
-  }
-  if (VERIFIER_ROLE_RE.test(name)) {
-    const m = routing.roles.verifier
-    if (m === FOLLOW_MAIN_SENTINEL) return ''
-    if (m) return m
-  } else if (RESEARCHER_ROLE_RE.test(name)) {
-    const m = routing.roles.researcher
-    if (m === FOLLOW_MAIN_SENTINEL) return ''
-    if (m) return m
-  }
-  const fallback = routing.defaultWorker
-  return fallback && fallback !== FOLLOW_MAIN_SENTINEL ? fallback : ''
+  return resolveSwarmDataDir()
 }
 
-async function resolveConfiguredModel(rawModel) {
-  let tmpDir = ''
+async function loadProvidersForHook() {
   try {
-    const [{ loadCatalog }, { createSlotRegistry }] = await Promise.all([
-      import(new URL('../sidecars/supplier_models/provider.mjs', import.meta.url)),
-      import(new URL('../sidecars/supplier_models/slot_registry.mjs', import.meta.url)),
-    ])
+    const { loadCatalog } = await import(new URL('../sidecars/supplier_models/provider.mjs', import.meta.url))
     const catalogOpts = {}
     if (!process.env.AGY_SUPPLIER_LOCAL_STORE && process.env.PLUGIN_DATA) {
       catalogOpts.localStore = join(process.env.PLUGIN_DATA, 'config.json')
     }
     const providers = loadCatalog(catalogOpts)
-    if (!Array.isArray(providers) || providers.length === 0) return rawModel
+    return Array.isArray(providers) ? providers : []
+  } catch {
+    return []
+  }
+}
 
+async function resolveConfiguredModel(rawModel, providers) {
+  if (!rawModel) return ''
+  if (!Array.isArray(providers) || providers.length === 0) return rawModel
+
+  let tmpDir = ''
+  try {
+    const { createSlotRegistry } = await import(new URL('../sidecars/supplier_models/slot_registry.mjs', import.meta.url))
     // Keep slot resolution strictly read-only so the hook never mutates live model-slots.json.
     tmpDir = mkdtempSync(join(tmpdir(), 'agy-swarm-hook-'))
     const slotRegistry = createSlotRegistry({ storePath: join(tmpDir, 'model-slots.json') })
@@ -131,22 +149,48 @@ async function main() {
     return
   }
 
+  const routing = readSwarmRoutingConfig()
   const explicitModel = String(args.model || '').trim()
-  if (explicitModel) {
+  if (explicitModel && !routing.classifier.overrideExplicitModel) {
     process.stdout.write(`${ALLOW_ONLY}\n`)
     return
   }
 
   const workerName = String(args.name || '').trim()
-  const routing = readSwarmRoutingConfig()
-  const configured = pickModelForWorker(workerName, routing)
-  if (!configured) {
-    process.stdout.write(`${ALLOW_ONLY}\n`)
-    return
-  }
+  const providers = await loadProvidersForHook()
+  const healthStorePath = defaultHealthStore()
+  const dataDir = resolveDataDirForLog()
 
-  const resolvedModel = await resolveConfiguredModel(configured)
-  process.stdout.write(`${JSON.stringify({ decision: 'allow', overwrite: { model: resolvedModel } })}\n`)
+  const classification = await classifySwarmRole({
+    name: workerName,
+    brief: args.brief,
+    tasks: args.tasks,
+    workspace: args.workspace,
+    routing,
+    classifierConfig: routing.classifier,
+    providers,
+    healthStore: healthStorePath,
+    dataDir,
+  })
+
+  const configured = resolveRoleTarget(classification.role, routing)
+  const resolvedModel = await resolveConfiguredModel(configured, providers)
+  const overwritten = Boolean(resolvedModel && (!explicitModel || resolvedModel !== explicitModel))
+
+  appendSwarmRoutingLog({
+    at: new Date().toISOString(),
+    workerName,
+    role: classification.role,
+    method: classification.method,
+    classifierModel: classification.classifierModel || '',
+    latencyMs: classification.latencyMs,
+    explicitModel,
+    resolvedModel,
+    overwritten,
+    reason: classification.reason || '',
+  }, dataDir)
+
+  process.stdout.write(`${pickAllowOutput(explicitModel, resolvedModel)}\n`)
 }
 
 main()

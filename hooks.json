@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "node ./hooks/swarm_default_worker.mjs",
-            "timeout": 3
+            "timeout": 10
           }
         ]
       }

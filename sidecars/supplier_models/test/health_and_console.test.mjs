@@ -23,7 +23,9 @@ import {
   listManagedProviders,
   maskApiKey,
   pickHybridConfigPatch,
+  readHybridRoutingLog,
   renderSidePanel,
+  runRoleClassifyPreview,
   saveLocalProvider,
   SIDE_PANEL_HTML,
   testProviderConnection,
@@ -998,6 +1000,200 @@ console.log(JSON.stringify({ ok: res.ok, mode: res.mode, checks }));`,
     assert.equal(daemonPortChange.bootstrap.liveActivated, true)
     assert.deepEqual(daemonPortChange.bootstrap.notes, ['launchd_installed_and_started'])
 
+    await controller.stop()
+  })
+
+  it('normalizes swarmRoleClassifier patches, renders Smart Role Classifier UI in ZH/EN/VI, covers full NATIVE_SWARM_MODELS, and wires routing-log / classify endpoints', async () => {
+    // 1. pickHybridConfigPatch normalizes and clamps swarmRoleClassifier
+    assert.deepEqual(
+      pickHybridConfigPatch({
+        swarmRoleClassifier: {
+          enabled: false,
+          model: '  soul::deepseek-v4.1-flash-1214  ',
+          timeoutMs: 500,
+          overrideExplicitModel: true,
+          ignoredField: 'x',
+        },
+      }),
+      {
+        swarmRoleClassifier: {
+          enabled: false,
+          model: 'soul::deepseek-v4.1-flash-1214',
+          timeoutMs: 1000,
+          overrideExplicitModel: true,
+        },
+      },
+    )
+    assert.deepEqual(
+      pickHybridConfigPatch({ swarmRoleClassifier: { timeoutMs: 99999 } }),
+      { swarmRoleClassifier: { timeoutMs: 8000 } },
+    )
+    assert.deepEqual(
+      pickHybridConfigPatch({ swarmRoleClassifier: { timeoutMs: '3200', model: '   ' } }),
+      { swarmRoleClassifier: { timeoutMs: 3200, model: '' } },
+    )
+    assert.deepEqual(pickHybridConfigPatch({ swarmRoleClassifier: { timeoutMs: 'not-a-number', enabled: 'yes' } }), {})
+    assert.deepEqual(pickHybridConfigPatch({ swarmRoleClassifier: [] }), {})
+
+    // 2. Smart Role Classifier UI controls rendered in ZH / EN / VI with zero innerHTML / <select>
+    assert.equal(SIDE_PANEL_HTML.includes('.innerHTML'), false)
+    assert.equal(SIDE_PANEL_HTML.includes('<select'), false)
+    for (const marker of [
+      'swarmRoleClassifier',
+      'swarmClassifierBox',
+      '启用第三方模型语义评估',
+      '拦截并覆写已指定的模型',
+      '评估用模型',
+      '自动选择（最快健康第三方模型）',
+      '最近路由记录',
+      '/api/hybrid/routing-log',
+    ]) {
+      assert.ok(SIDE_PANEL_HTML.includes(marker), `Missing zh marker: ${marker}`)
+    }
+
+    const enHtml = renderSidePanel('en')
+    for (const marker of [
+      'Smart Role Classifier',
+      'Enable Third-Party Model Semantic Classifier',
+      'Intercept & Override Explicit Model',
+      'Classifier Model',
+      'Auto (fastest healthy third-party model)',
+      'Recent Routing Log',
+      'No routing history yet',
+    ]) {
+      assert.ok(enHtml.includes(marker), `Missing en marker: ${marker}`)
+    }
+
+    const viHtml = renderSidePanel('vi')
+    for (const marker of [
+      'Phân loại vai trò thông minh',
+      'Bật phân loại ngữ nghĩa bằng mô hình bên thứ ba',
+      'Chặn và ghi đè mô hình đã chỉ định',
+      'Mô hình phân loại',
+      'Tự động (mô hình bên thứ ba khỏe nhanh nhất)',
+      'Nhật ký định tuyến gần đây',
+      'Chưa có lịch sử định tuyến',
+    ]) {
+      assert.ok(viHtml.includes(marker), `Missing vi marker: ${marker}`)
+    }
+
+    // 3. Full NATIVE_SWARM_MODELS coverage
+    for (const nativeId of [
+      'gemini-4-neon-low',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-high',
+      'gemini-4-neon-xhigh',
+      'gemini-4-carbon-low',
+      'gemini-4-carbon-medium',
+      'gemini-4-carbon-high',
+      'gemini-4-hydrogen-low',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-xhigh',
+      'gemini-helium-low',
+      'gemini-helium-medium',
+      'gemini-helium-high',
+      'gemini-helium-xhigh',
+      'claude-opus-5-5-low',
+      'claude-opus-5-5-medium',
+      'claude-opus-5-5-high',
+      'claude-sonnet-5-5-low',
+      'claude-sonnet-5-5-medium',
+      'claude-sonnet-5-5-high',
+    ]) {
+      assert.ok(SIDE_PANEL_HTML.includes(nativeId), `Missing native swarm model: ${nativeId}`)
+    }
+
+    // 4. readHybridRoutingLog and runRoleClassifyPreview behave cleanly with and without classifier module
+    const emptyLog = await readHybridRoutingLog({ loadClassifierMod: async () => null })
+    assert.deepEqual(emptyLog, { ok: true, entries: [] })
+
+    const missingClassify = await runRoleClassifyPreview({ name: 'reviewer', brief: 'Check code' }, {
+      loadClassifierMod: async () => null,
+    })
+    assert.equal(missingClassify.ok, false)
+    assert.equal(missingClassify.error, 'classifier_unavailable')
+
+    let seenCall = null
+    const preview = await runRoleClassifyPreview(
+      { name: 'qa-reviewer', brief: 'Audit PR diff for regressions' },
+      {
+        providers: [{ id: 'p1', name: 'P1', models: ['glm-5.3'] }],
+        getHybridConfig: async () => ({
+          defaultSwarmWorkerModel: 'p1::glm-5.3',
+          swarmRoleModels: { verifier: 'p1::kimi-k3.1-pro', researcher: '__follow_main__' },
+          swarmRoleClassifier: { enabled: true, model: 'p1::glm-5.3', timeoutMs: 3500, overrideExplicitModel: false },
+        }),
+        loadClassifierMod: async () => ({
+          classifySwarmRole: async args => {
+            seenCall = args
+            return { role: 'verifier', method: 'llm', reason: 'code audit brief', classifierModel: 'p1::glm-5.3', latencyMs: 142 }
+          },
+        }),
+      },
+    )
+    assert.equal(preview.ok, true)
+    assert.equal(preview.role, 'verifier')
+    assert.equal(preview.method, 'llm')
+    assert.equal(preview.reason, 'code audit brief')
+    assert.equal(preview.classifierModel, 'p1::glm-5.3')
+    assert.equal(preview.latencyMs, 142)
+    assert.equal(preview.targetModel, 'p1::kimi-k3.1-pro')
+    assert.equal(seenCall.bypassCache, true)
+    assert.equal(seenCall.classifierConfig.timeoutMs, 3500)
+    assert.equal(seenCall.routing.defaultWorker, 'p1::glm-5.3')
+    assert.equal(seenCall.routing.roles.verifier, 'p1::kimi-k3.1-pro')
+
+    // 5. Controller updateConfig persists swarmRoleClassifier and normalizes defaults
+    let configState = {
+      enabled: true,
+      autoBootstrap: false,
+      port: 50110,
+      host: '127.0.0.1',
+      upstreamUrl: 'http://127.0.0.1:50100',
+    }
+    const savedPatches = []
+    const controller = createHybridController({
+      loadDeps: async () => ({
+        serverMod: {
+          DEFAULT_HYBRID_PORT: 50110,
+          loadHybridConfig: () => ({ ...configState }),
+          saveHybridConfig: patch => {
+            savedPatches.push(patch)
+            configState = {
+              ...configState,
+              ...patch,
+              ...(patch.swarmRoleClassifier
+                ? { swarmRoleClassifier: { ...(configState.swarmRoleClassifier || {}), ...patch.swarmRoleClassifier } }
+                : {}),
+            }
+            return { ...configState }
+          },
+        },
+        daemonMod: {
+          probeHybridServer: async () => ({ alive: true, status: { running: true, port: 50110, slotCount: 1 } }),
+        },
+      }),
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { ok: true } } }),
+      configWatchDir: '',
+      log: () => {},
+    })
+    const upd = await controller.updateConfig({
+      swarmRoleClassifier: { enabled: false, model: ' p1::glm-5.3 ', timeoutMs: 12000, overrideExplicitModel: true },
+    })
+    assert.equal(upd.ok, true)
+    assert.deepEqual(upd.hybridConfig.swarmRoleClassifier, {
+      enabled: false,
+      model: 'p1::glm-5.3',
+      timeoutMs: 8000,
+      overrideExplicitModel: true,
+    })
+    assert.deepEqual(savedPatches[0].swarmRoleClassifier, {
+      enabled: false,
+      model: 'p1::glm-5.3',
+      timeoutMs: 8000,
+      overrideExplicitModel: true,
+    })
     await controller.stop()
   })
 })

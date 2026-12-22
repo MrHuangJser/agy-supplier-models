@@ -62,6 +62,12 @@ export const DEFAULT_HYBRID_CONFIG = Object.freeze({
   swarmSuggestedRefs: Object.freeze([]),
   defaultSwarmWorkerModel: '',
   swarmRoleModels: Object.freeze({ verifier: '', researcher: '', monitor: '', narrator: '' }),
+  swarmRoleClassifier: Object.freeze({
+    enabled: true,
+    model: '',
+    timeoutMs: 4500,
+    overrideExplicitModel: false,
+  }),
   proxyUrl: '',
 })
 
@@ -132,6 +138,13 @@ function normalizeHybridConfig(raw = {}) {
   const rawSwarmRoles = input.swarmRoleModels && typeof input.swarmRoleModels === 'object' && !Array.isArray(input.swarmRoleModels)
     ? input.swarmRoleModels
     : {}
+  const rawSwarmClassifier = input.swarmRoleClassifier && typeof input.swarmRoleClassifier === 'object' && !Array.isArray(input.swarmRoleClassifier)
+    ? input.swarmRoleClassifier
+    : {}
+  const rawClassifierTimeout = Number(rawSwarmClassifier.timeoutMs)
+  const classifierTimeoutMs = Number.isFinite(rawClassifierTimeout)
+    ? Math.min(8000, Math.max(1000, Math.round(rawClassifierTimeout)))
+    : DEFAULT_HYBRID_CONFIG.swarmRoleClassifier.timeoutMs
   const swarmSuggestedRefs = Array.isArray(input.swarmSuggestedRefs)
     ? [...new Set(input.swarmSuggestedRefs.map(s => String(s || '').trim()).filter(Boolean))]
     : []
@@ -175,6 +188,16 @@ function normalizeHybridConfig(raw = {}) {
       monitor: typeof rawSwarmRoles.monitor === 'string' ? rawSwarmRoles.monitor.trim() : '',
       narrator: typeof rawSwarmRoles.narrator === 'string' ? rawSwarmRoles.narrator.trim() : '',
     },
+    swarmRoleClassifier: {
+      enabled: rawSwarmClassifier.enabled !== undefined
+        ? Boolean(rawSwarmClassifier.enabled)
+        : DEFAULT_HYBRID_CONFIG.swarmRoleClassifier.enabled,
+      model: typeof rawSwarmClassifier.model === 'string' ? rawSwarmClassifier.model.trim() : '',
+      timeoutMs: classifierTimeoutMs,
+      overrideExplicitModel: rawSwarmClassifier.overrideExplicitModel !== undefined
+        ? Boolean(rawSwarmClassifier.overrideExplicitModel)
+        : DEFAULT_HYBRID_CONFIG.swarmRoleClassifier.overrideExplicitModel,
+    },
     proxyUrl: typeof input.proxyUrl === 'string' ? input.proxyUrl.trim() : '',
   }
 }
@@ -201,6 +224,12 @@ export function saveHybridConfig(patch, configPath = process.env.AGY_SUPPLIER_HY
     swarmRoleModels: {
       ...current.swarmRoleModels,
       ...(incoming.swarmRoleModels && typeof incoming.swarmRoleModels === 'object' ? incoming.swarmRoleModels : {}),
+    },
+    swarmRoleClassifier: {
+      ...current.swarmRoleClassifier,
+      ...(incoming.swarmRoleClassifier && typeof incoming.swarmRoleClassifier === 'object' && !Array.isArray(incoming.swarmRoleClassifier)
+        ? incoming.swarmRoleClassifier
+        : {}),
     },
   })
   writeJsonAtomic(configPath, merged)
@@ -975,6 +1004,12 @@ export function createCcpaHybridServer(options = {}) {
         ...disk.tieredModelIds,
         ...(configOverrides.tieredModelIds || {}),
       },
+      swarmRoleClassifier: {
+        ...disk.swarmRoleClassifier,
+        ...(configOverrides.swarmRoleClassifier && typeof configOverrides.swarmRoleClassifier === 'object' && !Array.isArray(configOverrides.swarmRoleClassifier)
+          ? configOverrides.swarmRoleClassifier
+          : {}),
+      },
     })
   }
 
@@ -1193,6 +1228,7 @@ export function createCcpaHybridServer(options = {}) {
         ...cfg,
         tieredModelIds: { ...cfg.tieredModelIds },
         swarmRoleModels: { ...cfg.swarmRoleModels },
+        swarmRoleClassifier: { ...cfg.swarmRoleClassifier },
         swarmSuggestedRefs: [...cfg.swarmSuggestedRefs],
       },
       stats: { ...stats },

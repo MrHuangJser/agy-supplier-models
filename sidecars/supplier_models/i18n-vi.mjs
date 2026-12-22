@@ -162,6 +162,21 @@ export const VI = {
   "删除失败：": "Xóa thất bại: ",
   "{0} 档": "{0} mức",
   "关闭表单": "Đóng",
+  "智能角色语义评估": "Phân loại vai trò thông minh",
+  "已开启": "Đang bật",
+  "未开启": "Đang tắt",
+  "启用第三方模型语义评估": "Bật phân loại ngữ nghĩa bằng mô hình bên thứ ba",
+  "评估 worker 的 name + brief 以自动识别角色（模型不可用时自动回退本地启发式规则）": "Đánh giá name + brief của worker bằng mô hình bên thứ ba để nhận diện vai trò (tự động dự phòng quy tắc cục bộ nếu không khả dụng)",
+  "拦截并覆写已指定的模型": "Chặn và ghi đè mô hình đã chỉ định",
+  "开启后，即使调用方显式传入了 model 参数也会被拦截，并按分类得到的角色改写为对应路由模型": "Khi bật, ngay cả đối số model được chỉ định rõ cũng bị chặn và ghi đè sang mô hình đã cấu hình cho vai trò phân loại",
+  "评估用模型": "Mô hình phân loại",
+  "自动选择（最快健康第三方模型）": "Tự động (mô hình bên thứ ba khỏe nhanh nhất)",
+  "未指定时自动选择当前最快的健康第三方模型进行语义分类；模型不可用时自动回退本地启发式规则": "Khi để trống, tự động chọn mô hình bên thứ ba khỏe và nhanh nhất để phân loại ngữ nghĩa; tự động dự phòng quy tắc cục bộ nếu không khả dụng",
+  "最近路由记录": "Nhật ký định tuyến gần đây",
+  "刷新": "Làm mới",
+  "暂无路由记录": "Chưa có lịch sử định tuyến",
+  "加载路由记录失败：": "Không tải được nhật ký định tuyến: ",
+  "覆写": "Đã ghi đè",
 }
 
 export const VI_DIAGNOSTICS = {
