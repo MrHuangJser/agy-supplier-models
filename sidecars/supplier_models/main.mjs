@@ -692,6 +692,7 @@ export function createHybridController({
   let configWatcher = null
   let configReloadTimer = null
   let lastBootstrap = null
+  let lastStartError = ''
   let stopped = false
 
   async function readDeps() {
@@ -778,6 +779,7 @@ export function createHybridController({
   async function syncServer({ serverMod, daemonMod, cfg, skipInProcessStart = false } = {}) {
     const port = Number(cfg?.port) || Number(serverMod?.DEFAULT_HYBRID_PORT) || DEFAULT_HYBRID_PORT_FALLBACK
     if (!cfg?.enabled) {
+      lastStartError = ''
       await stopInProcess()
       return { running: false, mode: 'stopped', port, probe: { alive: false, status: null } }
     }
@@ -790,12 +792,14 @@ export function createHybridController({
     let mode = 'stopped'
 
     if (inProcessServer && inProcessPort === port) {
+      lastStartError = ''
       mode = 'in-process'
       if (!probe.alive) {
         const st = inProcessServer.getStatus?.() || null
         if (st) probe = { alive: true, status: st }
       }
     } else if (probe.alive) {
+      lastStartError = ''
       mode = 'daemon'
     } else if (!skipInProcessStart && typeof serverMod?.createCcpaHybridServer === 'function') {
       try {
@@ -803,20 +807,28 @@ export function createHybridController({
         await srv.start()
         inProcessServer = srv
         inProcessPort = Number(srv.port) || port
+        lastStartError = ''
         mode = 'in-process'
         probe = { alive: true, status: srv.getStatus?.() || null }
       } catch (err) {
         if (err?.code === 'EADDRINUSE') {
           probe = await probePort(daemonMod, port)
-          mode = probe.alive ? 'daemon' : 'stopped'
+          if (probe.alive) {
+            lastStartError = ''
+            mode = 'daemon'
+          } else {
+            lastStartError = `EADDRINUSE: ${err?.message || err}`
+            mode = 'stopped'
+          }
         } else {
+          lastStartError = err?.code ? `${err.code}: ${err?.message || err}` : String(err?.message || err)
           log?.('[agy-supplier] in-process hybrid gateway start failed:', err?.message || err)
         }
       }
     }
 
     const running = Boolean(probe?.alive || inProcessServer)
-    return { running, mode, port, probe }
+    return { running, mode, port, probe, startError: lastStartError }
   }
 
   async function readPublicMetadataSummary(gatewayStatus) {
@@ -883,6 +895,7 @@ export function createHybridController({
       daemon,
       zshrc,
       bootstrap: lastBootstrap,
+      startError: running ? '' : lastStartError,
       hybridConfig,
     }
   }
@@ -962,7 +975,12 @@ export function createHybridController({
       return { ok: false, error: 'hybrid_module_unavailable' }
     }
     const prevCfg = readConfig(serverMod, daemonMod)
+    const prevPort = Number(prevCfg.port) || Number(serverMod?.DEFAULT_HYBRID_PORT) || DEFAULT_HYBRID_PORT_FALLBACK
     const patch = pickHybridConfigPatch(data)
+    if (data && data.port !== undefined && !Object.hasOwn(patch, 'port')) {
+      return { ok: false, error: 'invalid_port' }
+    }
+    const portChanged = Boolean(patch.port && patch.port !== prevPort)
     const nextAutoBootstrap = typeof patch.autoBootstrap === 'boolean'
       ? patch.autoBootstrap
       : (patch.enabled === false ? false : prevCfg.autoBootstrap)
@@ -971,7 +989,46 @@ export function createHybridController({
     persistAutoBootstrapFlag(daemonMod, nextAutoBootstrap)
 
     const cfg = { ...readConfig(serverMod, daemonMod), ...(saved || {}), autoBootstrap: nextAutoBootstrap }
+    if (portChanged && cfg.enabled !== false && daemonMod && !inProcessServer) {
+      let daemonStatus = null
+      try {
+        daemonStatus = typeof daemonMod.getBackgroundDaemonStatus === 'function'
+          ? await daemonMod.getBackgroundDaemonStatus()
+          : (typeof daemonMod.getLaunchdStatus === 'function' ? await daemonMod.getLaunchdStatus() : null)
+      } catch {}
+      if (daemonStatus?.loaded || daemonStatus?.installed) {
+        if (process.platform === 'darwin' && typeof daemonMod.installLaunchAgent === 'function') {
+          try { await daemonMod.installLaunchAgent({ port: cfg.port }) } catch {}
+        } else {
+          if (typeof daemonMod.uninstallBackgroundDaemon === 'function') {
+            try { await daemonMod.uninstallBackgroundDaemon() } catch {}
+          }
+          if (typeof daemonMod.ensureBackgroundDaemonInstalled === 'function') {
+            try { await daemonMod.ensureBackgroundDaemonInstalled({ port: cfg.port }) } catch {}
+          }
+        }
+      }
+    }
     const synced = await syncServer({ serverMod, daemonMod, cfg })
+    if (portChanged && synced.running) {
+      if (cfg.autoBootstrap !== false) {
+        if (typeof daemonMod?.ensureShellCloudCodeUrl === 'function') {
+          try { await daemonMod.ensureShellCloudCodeUrl(synced.port) } catch {}
+        } else if (typeof daemonMod?.ensureZshrcCloudCodeUrl === 'function') {
+          try { await daemonMod.ensureZshrcCloudCodeUrl(synced.port) } catch {}
+        }
+      }
+      if (typeof daemonMod?.activateNativeCloudCodeUrl === 'function') {
+        try {
+          await daemonMod.activateNativeCloudCodeUrl(synced.port, {
+            lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
+            csrfToken: env?.ANTIGRAVITY_CSRF_TOKEN,
+            fetchImpl,
+            env,
+          })
+        } catch {}
+      }
+    }
     const reload = synced.running ? await notifyReload(synced.port) : { ok: false, skipped: true }
     const st = await getStatus()
     return { ...st, reload }
@@ -1194,6 +1251,10 @@ h2{font-size:11.5px;line-height:16px;font-weight:600;color:var(--ag-muted)}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:4px 0}
 .row-label{display:flex;align-items:center;gap:7px;color:var(--ag-muted);font-size:12px;flex:none}
 .row-val{font-size:12px;color:var(--ag-fg);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-variant-numeric:tabular-nums}
+.row-val-wrap{display:flex;align-items:center;gap:6px;min-width:0}
+.btn-xs{padding:2px 7px;font-size:10.5px;line-height:15px}
+.port-editor{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
+.port-input{max-width:140px}
 code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all}
 .dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:color-mix(in srgb,var(--ag-muted) 60%,transparent);flex:none}
 .dot.ok{background:var(--ag-ok)}.dot.bad{background:var(--ag-bad)}.dot.warn{background:var(--ag-warn)}
@@ -1294,6 +1355,8 @@ let lastSig = ''
 let lastProvidersSig = ''
 let openTierPicker = ''
 let openHybridAdvanced = false
+let openPortEditor = false
+let hybridPortDraft = ''
 let lastHybridData = null
 let lastCatalogData = []
 let lastProvidersData = []
@@ -1507,13 +1570,118 @@ function renderHybrid(h, catalog) {
   const metaText = metaCount > 0 ? t("{0} 条", metaCount.toLocaleString()) : t("未缓存")
   const metaDot = metaCount > 0 ? (pubMeta.stale ? 'warn' : 'ok') : ''
 
+  const portRow = el('div', 'row')
+  const portLeft = el('span', 'row-label')
+  if (running) portLeft.appendChild(el('span', 'dot ok'))
+  portLeft.appendChild(document.createTextNode(t("网关端口")))
+  const portRight = el('div', 'row-val-wrap')
+  portRight.appendChild(el('code', 'row-val', String(port) + ' · ' + modeSuffix))
+  const portEditBtn = el('button', 'btn btn-xs', openPortEditor ? t("收起") : t("修改端口"))
+  portEditBtn.type = 'button'
+  portEditBtn.dataset.action = 'togglePortEditor'
+  portEditBtn.addEventListener('click', () => {
+    if (openPortEditor) {
+      openPortEditor = false
+      hybridPortDraft = ''
+      renderHybrid(lastHybridData, lastCatalogData)
+    } else {
+      openPortEditor = true
+      hybridPortDraft = String(port)
+      renderHybrid(lastHybridData, lastCatalogData)
+      const inp = document.getElementById('hybridPortInput')
+      if (inp) {
+        inp.focus?.()
+        inp.select?.()
+      }
+    }
+  })
+  portRight.appendChild(portEditBtn)
+  portRow.append(portLeft, portRight)
+
   const nodes = [
     makeRow(t("自动托管"), autoText, autoDot, (boot?.notes || []).join(', ')),
-    makeRow(t("网关端口"), String(port) + ' · ' + modeSuffix, running ? 'ok' : ''),
+    portRow,
+  ]
+  if (openPortEditor) {
+    const portWrap = el('div', 'port-editor')
+    const portFormRow = el('div', 'field-row')
+    const portInput = el('input', 'ws-input port-input')
+    portInput.id = 'hybridPortInput'
+    portInput.type = 'number'
+    portInput.min = '1024'
+    portInput.max = '65535'
+    portInput.step = '1'
+    portInput.inputMode = 'numeric'
+    portInput.placeholder = t("输入端口 (1024-65535)")
+    portInput.value = hybridPortDraft || String(port)
+    portInput.addEventListener('input', () => {
+      hybridPortDraft = portInput.value
+    })
+    const portApplyBtn = el('button', 'btn primary', t("应用"))
+    portApplyBtn.type = 'button'
+    const portCancelBtn = el('button', 'btn', t("取消"))
+    portCancelBtn.type = 'button'
+    const submitPort = async () => {
+      const note = document.getElementById('hybridNote')
+      const nextPort = Number(String(portInput.value || '').trim())
+      if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+        note.textContent = t("端口号需在 1024–65535 之间")
+        return
+      }
+      portApplyBtn.disabled = true
+      portCancelBtn.disabled = true
+      portInput.disabled = true
+      note.textContent = t("切换中…")
+      try {
+        const res = await postApi('/api/hybrid/config', { port: nextPort })
+        if (res && res.ok === false) {
+          note.textContent = t("更新失败：") + (res.error || 'unknown')
+        } else if (res?.running || res?.hybridConfig?.enabled === false) {
+          openPortEditor = false
+          hybridPortDraft = ''
+          note.textContent = t("已切换端口至 {0}", nextPort)
+        } else {
+          hybridPortDraft = String(nextPort)
+          note.textContent = t("端口 {0} 启动失败：{1}", nextPort, res?.startError || 'unknown')
+        }
+        await tick(true)
+      } catch (e) {
+        note.textContent = t("更新失败：") + e.message
+      } finally {
+        portApplyBtn.disabled = false
+        portCancelBtn.disabled = false
+        portInput.disabled = false
+      }
+    }
+    portInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        void submitPort()
+      } else if (e.key === 'Escape') {
+        e.preventDefault()
+        openPortEditor = false
+        hybridPortDraft = ''
+        renderHybrid(lastHybridData, lastCatalogData)
+      }
+    })
+    portApplyBtn.addEventListener('click', () => { void submitPort() })
+    portCancelBtn.addEventListener('click', () => {
+      openPortEditor = false
+      hybridPortDraft = ''
+      renderHybrid(lastHybridData, lastCatalogData)
+    })
+    portFormRow.append(portInput, portApplyBtn, portCancelBtn)
+    portWrap.append(portFormRow, el('div', 'muted', t("端口范围 1024–65535，保存后自动切换并热联动")))
+    nodes.push(portWrap)
+  }
+  if (!running && h.startError) {
+    nodes.push(el('div', 'err', t("网关启动失败：{0}", h.startError)))
+  }
+  nodes.push(
     makeRow(t("上游链路"), formatHybridUpstream(upstreamRaw, upstreamMode), running ? 'ok' : '', upstreamRaw || 'Google'),
     makeRow(t("活跃槽位"), t("{0} 个 (M1500+)", slotCount), slotCount > 0 ? 'ok' : ''),
     makeRow(t("公共元信息库"), metaText, metaDot, pubMeta.updatedAt || ''),
-  ]
+  )
   if (h.available === false) {
     nodes.push(el('div', 'muted', t("网关模块尚未就绪")))
   }
@@ -2353,8 +2521,8 @@ async function tick(force = false) {
       renderProviders(providers)
     }
 
-    const sig = JSON.stringify([d.version, d.catalog, d.health, hybridData, openTierPicker, openHybridAdvanced, nowMin])
-    if (!force && sig === lastSig) return
+    const sig = JSON.stringify([d.version, d.catalog, d.health, hybridData, openTierPicker, openHybridAdvanced, openPortEditor, nowMin])
+    if (!force && (sig === lastSig || openPortEditor)) return
     lastSig = sig
 
     renderHybrid(hybridData, d.catalog)

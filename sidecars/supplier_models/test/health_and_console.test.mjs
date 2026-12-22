@@ -168,6 +168,8 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.ok(SIDE_PANEL_HTML.includes('PreToolUse'))
     assert.ok(SIDE_PANEL_HTML.includes('flashLite'))
     assert.ok(SIDE_PANEL_HTML.includes('热刷新原生模型'))
+    assert.ok(SIDE_PANEL_HTML.includes('hybridPortInput'))
+    assert.ok(SIDE_PANEL_HTML.includes('修改端口'))
     assert.ok(SIDE_PANEL_HTML.includes('高级与手动管理'))
     assert.ok(SIDE_PANEL_HTML.includes('安装后台守护 (LaunchAgent)'))
 
@@ -216,6 +218,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.ok(enHtml.includes('Default Swarm Worker Model'))
     assert.ok(enHtml.includes('Follow Main Session (Default)'))
     assert.ok(enHtml.includes('Hot-Refresh Native Models'))
+    assert.ok(enHtml.includes('Edit Port'))
     assert.ok(enHtml.includes('Public Metadata Cache'))
     assert.ok(enHtml.includes('Refresh Metadata Cache'))
     assert.ok(enHtml.includes('Providers & Models'))
@@ -227,6 +230,7 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.ok(viHtml.includes('Mô hình mặc định cho Worker Swarm'))
     assert.ok(viHtml.includes('Theo phiên chính (Mặc định)'))
     assert.ok(viHtml.includes('Làm mới nóng mô hình gốc'))
+    assert.ok(viHtml.includes('Đổi cổng'))
     assert.ok(viHtml.includes('Kho thông số công khai'))
     assert.ok(viHtml.includes('Quản lý nhà cung cấp & Mô hình'))
     assert.ok(viHtml.includes('+ Thêm nhà cung cấp'))
@@ -384,6 +388,19 @@ describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 nati
     assert.deepEqual(pickHybridConfigPatch({ defaultSwarmWorkerModel: '   ' }), { defaultSwarmWorkerModel: '' })
     assert.deepEqual(pickHybridConfigPatch({ defaultSwarmWorkerModel: 123 }), {})
     assert.deepEqual(pickHybridConfigPatch({ port: 50112 }), { port: 50112 })
+
+    // 8. Port update validates range and restarts in-process server onto new port
+    const badPortRes = await controller.updateConfig({ port: 80 })
+    assert.equal(badPortRes.ok, false)
+    assert.equal(badPortRes.error, 'invalid_port')
+    daemonAlive = false
+    const portChangedRes = await controller.updateConfig({ port: 38110 })
+    assert.equal(portChangedRes.ok, true)
+    assert.equal(portChangedRes.port, 38110)
+    assert.equal(portChangedRes.running, true)
+    assert.equal(portChangedRes.mode, 'in-process')
+    assert.equal(configState.port, 38110)
+    assert.equal(inProcessStarts, 2)
 
     await controller.stop()
   })
