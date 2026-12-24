@@ -1009,6 +1009,29 @@ describe('hooks.json + hooks/swarm_default_worker.mjs', () => {
     assert.equal(snapComplexityToEffort('low', neon, { minEffort: 'high', maxEffort: 'low' }), 'high')
   })
 
+  it('resolves --providerId suffixes to the named provider when two providers share a model name', () => {
+    const provider = (id, reasoningEfforts) => ({
+      id,
+      name: id,
+      protocol: 'openai-responses',
+      baseUrl: `https://${id.toLowerCase()}.example.com/responses`,
+      apiKey: 'sk',
+      models: ['gpt-6-terra'],
+      modelMeta: { 'gpt-6-terra': { reasoningEfforts } },
+    })
+    const providers = [provider('provA', ['low', 'medium']), provider('provB', ['high', 'max'])]
+    const efforts = (modelId, list = providers) => getSupportedEffortsForModel(modelId, { providers: list })
+
+    for (const list of [providers, [...providers].reverse()]) {
+      assert.deepEqual(efforts('gpt-6-terra--provb-max', list), ['high', 'max'])
+      assert.deepEqual(efforts('gpt-6-terra--prova-low', list), ['low', 'medium'])
+      assert.deepEqual(efforts('gpt-6-terra--provb', list), ['high', 'max'])
+    }
+    // An id that is a prefix of another one, or that no provider has, must not match
+    assert.deepEqual(efforts('gpt-6-terra--prov-b-max', [provider('prov', ['low']), provider('prov-b', ['high', 'max'])]), ['high', 'max'])
+    assert.deepEqual(efforts('gpt-6-terra--provc-max'), [])
+  })
+
   it('classifies EN/ZH complexity heuristically and applies effort snapping to native and third-party models', () => {
     assert.equal(heuristicClassifyRole({ name: 'monitor-1', brief: 'watch' }).complexity, 'low')
     assert.equal(heuristicClassifyRole({ name: 'narrator', brief: 'report' }).complexity, 'low')

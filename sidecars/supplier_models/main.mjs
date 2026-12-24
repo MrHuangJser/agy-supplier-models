@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import {
@@ -31,6 +31,8 @@ import {
 
 import {
   generateSwarmAutoAssignment,
+  inferModelTierRank,
+  pickAutoAssignEvaluator,
 } from './swarm_auto_assign.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -44,40 +46,46 @@ function resolvePluginVersion() {
   }
   return '0.0.0'
 }
-function resolveGitShortSha() {
+const GIT_SHA_RE = /^[0-9a-f]{7,64}$/i
+
+export function resolveGitShortSha(repoRoot = join(here, '..', '..')) {
   try {
-    let gitDir = join(here, '..', '..', '.git')
+    let gitDir = join(repoRoot, '.git')
     if (!existsSync(gitDir)) return ''
-    try {
-      const statHead = readFileSync(gitDir, 'utf8').trim()
-      const m = /^gitdir:\s*(.+)$/i.exec(statHead)
-      if (m) gitDir = join(here, '..', '..', m[1].trim())
-    } catch {}
-    const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim()
-    if (/^[0-9a-f]{7,40}$/i.test(head)) return head.slice(0, 7)
-    const refMatch = /^ref:\s*(.+)$/i.exec(head)
-    if (!refMatch) return ''
-    const refName = refMatch[1].trim()
-    const loosePath = join(gitDir, refName)
-    if (existsSync(loosePath)) {
-      const sha = readFileSync(loosePath, 'utf8').trim()
-      if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha.slice(0, 7)
+    if (statSync(gitDir).isFile()) {
+      // Linked worktree or submodule: gitdir may be absolute or relative to the checkout
+      const m = /^gitdir:\s*(.+)$/im.exec(readFileSync(gitDir, 'utf8'))
+      if (!m) return ''
+      gitDir = resolve(repoRoot, m[1].trim())
     }
-    const packedPath = join(gitDir, 'packed-refs')
-    if (existsSync(packedPath)) {
+    const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim()
+    if (GIT_SHA_RE.test(head)) return head.slice(0, 7)
+
+    const refName = (/^ref:\s*(.+)$/i.exec(head)?.[1] || '').trim()
+    if (!/^refs\/[A-Za-z0-9._\/-]+$/.test(refName) || refName.includes('..')) return ''
+
+    // Branch refs of a linked worktree live in the main repository, named by commondir
+    const refDirs = [gitDir]
+    const commonDirFile = join(gitDir, 'commondir')
+    if (existsSync(commonDirFile)) refDirs.push(resolve(gitDir, readFileSync(commonDirFile, 'utf8').trim()))
+
+    for (const dir of refDirs) {
+      const loosePath = join(dir, refName)
+      if (!existsSync(loosePath)) continue
+      const sha = readFileSync(loosePath, 'utf8').trim()
+      if (GIT_SHA_RE.test(sha)) return sha.slice(0, 7)
+    }
+    for (const dir of refDirs) {
+      const packedPath = join(dir, 'packed-refs')
+      if (!existsSync(packedPath)) continue
       for (const line of readFileSync(packedPath, 'utf8').split(/\r?\n/)) {
-        if (!line || line.startsWith('#') || line.startsWith('^')) continue
-        const parts = line.trim().split(/\s+/)
-        if (parts.length >= 2 && parts[1] === refName && /^[0-9a-f]{7,40}$/i.test(parts[0])) {
-          return parts[0].slice(0, 7)
-        }
+        const [sha, name] = line.trim().split(/\s+/)
+        if (name === refName && GIT_SHA_RE.test(sha)) return sha.slice(0, 7)
       }
     }
   } catch {}
   return ''
 }
-const VERSION = resolvePluginVersion()
-const GIT_COMMIT = resolveGitShortSha()
 const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|swarm_role_classifier\.mjs|swarm_auto_assign\.mjs|supplier_quota\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 const DEFAULT_HYBRID_PORT_FALLBACK = 50110
 const DEFAULT_SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
@@ -2034,6 +2042,7 @@ export async function runSwarmAutoAssign(data = {}, {
   streamCompletionImpl = undefined,
   timeoutMs = undefined,
   locale = undefined,
+  signal = undefined,
 } = {}) {
   try {
     const hybridConfig = typeof getHybridConfig === 'function'
@@ -2067,9 +2076,50 @@ export async function runSwarmAutoAssign(data = {}, {
       ...(fetchImpl ? { fetchImpl } : {}),
       ...(streamCompletionImpl ? { streamCompletionImpl } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      signal,
     })
   } catch (err) {
     return { ok: false, error: String(err?.message || err) }
+  }
+}
+
+// The sidecar SDK hands API handlers only the parsed body, not the request, so a browser disconnect is
+// invisible here. The console names each evaluation with a requestId and cancels it through its own route.
+export function createAutoAssignRequests({ run = runSwarmAutoAssign } = {}) {
+  const inFlight = new Map()
+  const cancelledEarly = new Set()
+  const readId = data => {
+    const id = String(data?.requestId || '')
+    return /^[A-Za-z0-9_-]{8,64}$/.test(id) ? id : ''
+  }
+  return {
+    async start(data, options = {}) {
+      const id = readId(data)
+      const controller = new AbortController()
+      if (id) {
+        // The two requests use separate connections, so the cancel can arrive first
+        if (cancelledEarly.delete(id)) controller.abort()
+        inFlight.get(id)?.abort()
+        inFlight.set(id, controller)
+      }
+      try {
+        return await run(data, { ...options, signal: controller.signal })
+      } finally {
+        if (id && inFlight.get(id) === controller) inFlight.delete(id)
+      }
+    },
+    cancel(data) {
+      const id = readId(data)
+      if (!id) return { ok: false, error: 'invalid_request_id' }
+      const controller = inFlight.get(id)
+      if (controller) {
+        controller.abort()
+      } else {
+        cancelledEarly.add(id)
+        if (cancelledEarly.size > 50) cancelledEarly.delete(cancelledEarly.values().next().value)
+      }
+      return { ok: true, cancelled: Boolean(controller) }
+    },
   }
 }
 
@@ -2655,13 +2705,6 @@ const DEFAULT_ROLE_EFFORT_UI = {
   researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
   monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
   narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
-}
-const DEFAULT_ROLE_ESCALATION_UI = {
-  worker: { lowModel: '', highModel: '', maxModel: '' },
-  verifier: { lowModel: '', highModel: '', maxModel: '' },
-  researcher: { lowModel: '', highModel: '', maxModel: '' },
-  monitor: { lowModel: '', highModel: '', maxModel: '' },
-  narrator: { lowModel: '', highModel: '', maxModel: '' },
 }
 const NATIVE_SWARM_MODELS = [
   ['gemini-4-neon-low', 'Gemini Neon (Low)'],
@@ -4565,35 +4608,14 @@ function syncAutoAssignTriggerBtn() {
     btn.textContent = t("✨ 智能自动分配")
   }
 }
-function inferFrontendTierRank(modelName) {
-  const s = String(modelName || '').toLowerCase()
-  if (/(?:^|[^a-z])luna(?:[^a-z]|$)/.test(s)) return /gpt-?6/.test(s) ? 68 : 66
-  if (/haiku/.test(s)) return /5[._-]5/.test(s) ? 68 : 64
-  if (/flash/.test(s)) return /deepseek.*flash/.test(s) ? 72 : 65
-  if (/hydrogen/.test(s)) return 70
-  if (/(?:^|[^a-z])(?:mini|nano|lite|fast|small)(?:[^a-z]|$)/.test(s)) return /(?:codex|(?:^|[^a-z0-9])o[34])/.test(s) ? 68 : 64
-  if (/(?:^|[^a-z])terra(?:[^a-z]|$)/.test(s)) return /gpt-?6/.test(s) ? 78 : 75
-  if (/(?:^|[^a-z])sol(?:[^a-z]|$)/.test(s)) return /gpt-?6/.test(s) ? 88 : 85
-  if (/sonnet/.test(s)) return /5[._-]6/.test(s) ? 89 : (/5[._-]5/.test(s) ? 87 : (/sonnet[-_.]?5/.test(s) ? 85 : 83))
-  if (/helium/.test(s)) return 86
-  if (/(?:^|[^a-z])fable(?:[^a-z]|$)/.test(s)) return 100
-  if (/opus/.test(s)) return /5[._-]6/.test(s) ? 99 : (/5[._-]5/.test(s) ? 97 : (/opus[-_.]?5/.test(s) ? 95 : 93))
-  if (/(?:^|[^a-z])astra(?:[^a-z]|$)/.test(s)) return /6[._-][3-9]/.test(s) ? 99 : (/6[._-]2/.test(s) ? 97 : 96)
-  if (/(?:(?:^|[^a-z])cyber(?:[^a-z]|$)|gpt-?6|gpt-?5|codex|(?:^|[^a-z0-9])o[13](?:[^a-z0-9]|$))/.test(s)) {
-    return /gpt-?6/.test(s) ? 97 : (/(?:5[._-][3-9]|codex|(?:^|[^a-z])pro(?:[^a-z]|$)|(?:^|[^a-z0-9])o3)/.test(s) ? 95 : 93)
-  }
-  if (/(?:gemini-4-carbon|(?:^|[^a-z])carbon(?:[^a-z]|$))/.test(s)) return 99
-  if (/(?:gemini-4-neon|(?:^|[^a-z])neon(?:[^a-z]|$))/.test(s)) return 97
-  if (/(?:deepseek-r|deepseek-v|qwen.*max|qwen.*coder|(?:^|[^a-z])pro(?:[^a-z]|$)|glm-5|kimi.*pro)/.test(s)) return 86
-  return 74
-}
+${inferModelTierRank.toString()}
+${pickAutoAssignEvaluator.toString()}
 function getThirdPartyHealthMap() {
   if (!lastHealthData || typeof lastHealthData !== 'object') return {}
   return lastHealthData.models && typeof lastHealthData.models === 'object' ? lastHealthData.models : lastHealthData
 }
 function pickPreviewAutoEvaluator() {
   const healthMap = getThirdPartyHealthMap()
-  const now = Date.now()
   const list = []
   for (const p of (lastCatalogData || [])) {
     for (const m of (p.models || [])) {
@@ -4601,25 +4623,18 @@ function pickPreviewAutoEvaluator() {
       if (!clean) continue
       const ref = p.id + '::' + clean
       const h = healthMap[ref] || null
-      const cooling = Number(h?.cooldownUntil || 0) > now
-      if (cooling) continue
       const ewma = Number(h?.ewmaMs || h?.latencyMs || 0)
       list.push({
         ref,
         label: p.name + ' / ' + clean,
-        isErr: h?.status === 'error' ? 1 : 0,
-        rank: inferFrontendTierRank(clean),
+        ...inferModelTierRank(clean),
+        status: String(h?.status || 'unknown'),
+        cooldownUntil: Number(h?.cooldownUntil) || 0,
         ewmaMs: ewma > 0 ? Math.round(ewma) : null,
       })
     }
   }
-  if (!list.length) return null
-  list.sort((a, b) => {
-    if (a.isErr !== b.isErr) return a.isErr - b.isErr
-    if (b.rank !== a.rank) return b.rank - a.rank
-    return (a.ewmaMs ?? 10000) - (b.ewmaMs ?? 10000)
-  })
-  return list[0]
+  return pickAutoAssignEvaluator(list)
 }
 function resolveEvaluatorEfforts(val) {
   if (val === 'heuristic') return []
@@ -4645,7 +4660,7 @@ function resolveActiveEvaluatorDisplay(val, reasoning) {
   let base = ''
   if (!val || val === 'auto') {
     const autoPick = pickPreviewAutoEvaluator()
-    base = autoPick ? autoPick.label : t("自动选择（当前最强健康模型）")
+    base = autoPick ? autoPick.label : t("本地规则")
   } else {
     for (const p of (lastCatalogData || [])) {
       for (const m of (p.models || [])) {
@@ -4663,11 +4678,59 @@ function resolveActiveEvaluatorDisplay(val, reasoning) {
   }
   return base
 }
-function closeAutoAssignDrawer() {
-  if (autoAssignState) {
-    stopAutoAssignTimer(autoAssignState)
-    try { autoAssignState.abortCtrl?.abort?.() } catch {}
+// Aborting the fetch only drops the browser side; the cancel route stops the evaluator request itself.
+function abortAutoAssignRequest(st) {
+  stopAutoAssignTimer(st)
+  try { st.abortCtrl?.abort?.() } catch {}
+  st.abortCtrl = null
+  if (st.requestId) {
+    postApi('/api/hybrid/auto-assign-swarm/cancel', { requestId: st.requestId }).catch(() => {})
+    st.requestId = ''
   }
+}
+function formatAutoAssignFallbackReason(r) {
+  const arg = (r.fallbackReasonArgs || [])[0] ?? ''
+  switch (r.fallbackReasonKey) {
+    case 'no_evaluator': return t("没有健康可用的第三方评估模型")
+    case 'evaluator_not_found': return t("指定的评估模型不存在：{0}", arg)
+    case 'evaluator_cooling_down': return t("指定的评估模型正在冷却：{0}", arg)
+    case 'timeout': return t("评估超时（{0} 秒）", arg)
+    case 'invalid_output': return t("评估模型未返回有效方案")
+    case 'request_failed': return t("评估请求失败：{0}", diagnostic(arg))
+    default: return String(r.fallbackReason || '')
+  }
+}
+// Only the fields this drawer shows. Everything else keeps its saved value through the server-side merge.
+function buildAutoAssignPatch(plan) {
+  const roles = plan.swarmRoleModels || {}
+  const esc = plan.swarmRoleEscalation?.worker || {}
+  const chain = plan.swarmQuotaFallback?.fallbackChain || []
+  const effort = {}
+  for (const role of ['worker', 'verifier', 'researcher', 'monitor', 'narrator']) {
+    const src = plan.swarmRoleEffort?.[role]
+    if (!src) continue
+    effort[role] = { mode: src.mode === 'fixed' ? 'fixed' : 'auto' }
+    if (src.minEffort) effort[role].minEffort = src.minEffort
+    if (src.maxEffort) effort[role].maxEffort = src.maxEffort
+  }
+  return {
+    defaultSwarmWorkerModel: String(plan.defaultSwarmWorkerModel || ''),
+    swarmRoleModels: {
+      verifier: String(roles.verifier || ''),
+      researcher: String(roles.researcher || ''),
+      monitor: String(roles.monitor || ''),
+      narrator: String(roles.narrator || ''),
+    },
+    swarmRoleEffort: effort,
+    swarmRoleEscalation: {
+      worker: { lowModel: String(esc.lowModel || ''), highModel: String(esc.highModel || ''), maxModel: String(esc.maxModel || '') },
+    },
+    swarmQuotaFallback: { fallbackModel: chain[0] || '', fallbackChain: [...chain] },
+    swarmRoleClassifier: { model: String(plan.swarmRoleClassifier?.model || '') },
+  }
+}
+function closeAutoAssignDrawer() {
+  if (autoAssignState) abortAutoAssignRequest(autoAssignState)
   autoAssignState = null
   syncAutoAssignTriggerBtn()
   const wrap = document.getElementById('autoAssignWrap')
@@ -4683,20 +4746,15 @@ function formatAutoAssignModel(val, fallbackEmpty) {
 }
 function cancelAutoAssignEvaluation() {
   if (!autoAssignState || !autoAssignState.loading) return
-  stopAutoAssignTimer(autoAssignState)
-  try { autoAssignState.abortCtrl?.abort?.() } catch {}
-  autoAssignState.abortCtrl = null
+  abortAutoAssignRequest(autoAssignState)
   autoAssignState.loading = false
   syncAutoAssignTriggerBtn()
   renderAutoAssignDrawer()
 }
 async function runAutoAssignEvaluation() {
   if (!autoAssignState) return
-  if (autoAssignState.loading) {
-    try { autoAssignState.abortCtrl?.abort?.() } catch {}
-    stopAutoAssignTimer(autoAssignState)
-  }
   const st = autoAssignState
+  if (st.loading) abortAutoAssignRequest(st)
   const reqId = (st.reqId || 0) + 1
   st.reqId = reqId
   st.loading = true
@@ -4705,6 +4763,7 @@ async function runAutoAssignEvaluation() {
   st.activeEvalDisplay = resolveActiveEvaluatorDisplay(st.evaluatorModel, st.evaluatorReasoning)
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null
   st.abortCtrl = ctrl
+  st.requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12).padEnd(8, '0')
   syncAutoAssignTriggerBtn()
   renderAutoAssignDrawer()
 
@@ -4725,11 +4784,13 @@ async function runAutoAssignEvaluation() {
     const res = await postApi('/api/hybrid/auto-assign-swarm', {
       evaluatorModel: st.evaluatorModel || 'auto',
       evaluatorReasoning: st.evaluatorReasoning || 'auto',
+      requestId: st.requestId,
       locale,
     }, ctrl ? { signal: ctrl.signal } : undefined)
-    if (!autoAssignState || autoAssignState.reqId !== reqId) return
+    if (autoAssignState !== st || st.reqId !== reqId || !st.loading) return
     stopAutoAssignTimer(st)
     st.abortCtrl = null
+    st.requestId = ''
     st.loading = false
     if (!res || res.ok === false) {
       st.error = t("评估失败：") + (res?.error || 'unknown')
@@ -4739,9 +4800,10 @@ async function runAutoAssignEvaluation() {
       st.openPlanPicker = ''
     }
   } catch (e) {
-    if (!autoAssignState || autoAssignState.reqId !== reqId) return
+    if (autoAssignState !== st || st.reqId !== reqId || !st.loading) return
     stopAutoAssignTimer(st)
     st.abortCtrl = null
+    st.requestId = ''
     st.loading = false
     if (e?.name !== 'AbortError') {
       st.error = t("评估失败：") + (e?.message || e)
@@ -4766,14 +4828,15 @@ function openAutoAssignDrawer() {
     startedAt: 0,
     timerId: null,
     abortCtrl: null,
+    requestId: '',
     reqId: 0,
     activeEvalDisplay: '',
     error: '',
     result: null,
     draftPlan: null,
   }
+  // Evaluating with a model sends the inventory and routing to that provider, so wait for an explicit start.
   renderAutoAssignDrawer()
-  void runAutoAssignEvaluation()
 }
 function renderAutoAssignDrawer() {
   const wrap = document.getElementById('autoAssignWrap')
@@ -4801,7 +4864,7 @@ function renderAutoAssignDrawer() {
       value: 'auto',
       label: autoPick
         ? t("自动选择 · 默认：{0}", autoPick.label)
-        : t("自动选择（当前最强健康模型）"),
+        : t("自动选择 · 无健康模型时使用本地规则"),
     },
     { value: 'heuristic', label: t("仅本地智能规则（毫秒级）") },
   ]
@@ -4826,22 +4889,38 @@ function renderAutoAssignDrawer() {
   const evalPicker = el('div', 'tier-picker')
   const evalTrig = el('button', 'btn tier-trigger', activeEval.label)
   evalTrig.type = 'button'
-  evalTrig.disabled = st.applying
+  evalTrig.disabled = st.loading || st.applying
   evalTrig.addEventListener('click', () => {
     st.openPicker = !st.openPicker
     renderAutoAssignDrawer()
   })
   evalPicker.appendChild(evalTrig)
-  const rerunBtn = el('button', 'btn btn-xs', st.loading ? t("评估中…") : t("重新评估"))
-  rerunBtn.type = 'button'
-  rerunBtn.disabled = st.loading || st.applying
-  rerunBtn.addEventListener('click', () => {
+  const startBtn = el('button', 'btn btn-xs primary', st.loading ? t("评估中…") : (st.result ? t("重新评估") : t("开始评估")))
+  startBtn.type = 'button'
+  startBtn.dataset.action = 'autoAssignStart'
+  startBtn.disabled = st.loading || st.applying
+  startBtn.addEventListener('click', () => {
     st.openPicker = false
     void runAutoAssignEvaluation()
   })
-  evalRight.append(evalPicker, rerunBtn)
+  evalRight.append(evalPicker, startBtn)
+  if (!st.loading && st.evaluatorModel !== 'heuristic') {
+    const localBtn = el('button', 'btn btn-xs', t("本地规则秒出"))
+    localBtn.type = 'button'
+    localBtn.dataset.action = 'autoAssignLocal'
+    localBtn.disabled = st.applying
+    localBtn.addEventListener('click', () => {
+      st.evaluatorModel = 'heuristic'
+      st.openPicker = false
+      void runAutoAssignEvaluation()
+    })
+    evalRight.appendChild(localBtn)
+  }
   evalRow.appendChild(evalRight)
   box.appendChild(evalRow)
+  if (!st.loading && !st.result && st.evaluatorModel !== 'heuristic') {
+    box.appendChild(el('div', 'muted', t("开始评估会把模型清单、延迟与当前路由配置发送给所选评估模型；本地规则不会发送任何数据")))
+  }
 
   if (st.openPicker) {
     const menu = el('div', 'tier-menu')
@@ -4856,7 +4935,7 @@ function renderAutoAssignDrawer() {
           st.evaluatorReasoning = 'auto'
         }
         st.openPicker = false
-        void runAutoAssignEvaluation()
+        renderAutoAssignDrawer()
       })
       menu.appendChild(b)
     }
@@ -4873,11 +4952,11 @@ function renderAutoAssignDrawer() {
       const active = (st.evaluatorReasoning || 'auto') === ec.value
       const eb = el('button', 'btn btn-xs' + (active ? ' primary' : ''), ec.label)
       eb.type = 'button'
-      eb.disabled = st.applying
+      eb.disabled = st.loading || st.applying
       eb.addEventListener('click', () => {
         st.evaluatorReasoning = ec.value
         st.openPicker = false
-        void runAutoAssignEvaluation()
+        renderAutoAssignDrawer()
       })
       effBtns.appendChild(eb)
     }
@@ -4929,6 +5008,7 @@ function renderAutoAssignDrawer() {
     }
     const abortBtn = el('button', 'btn btn-xs', t("取消评估"))
     abortBtn.type = 'button'
+    abortBtn.dataset.action = 'autoAssignCancel'
     abortBtn.addEventListener('click', cancelAutoAssignEvaluation)
     loadActs.appendChild(abortBtn)
     loadCard.appendChild(loadActs)
@@ -4966,8 +5046,9 @@ function renderAutoAssignDrawer() {
     if (isEdited) badges.appendChild(el('span', 'tag accent', t("已手动修改")))
     box.appendChild(badges)
 
-    if (r.fallbackReason && r.method !== 'llm') {
-      box.appendChild(el('div', 'muted', t("模型评估不可用，已自动回退本地规则：{0}", r.fallbackReason)))
+    const fallbackReason = r.method !== 'llm' ? formatAutoAssignFallbackReason(r) : ''
+    if (fallbackReason) {
+      box.appendChild(el('div', 'muted', t("模型评估不可用，已自动回退本地规则：{0}", fallbackReason)))
     }
     if (Array.isArray(r.adjustments) && r.adjustments.length > 0) {
       box.appendChild(el('div', 'muted', t("已自动修正 {0} 处无效或倒挂模型", r.adjustments.length)))
@@ -4983,12 +5064,12 @@ function renderAutoAssignDrawer() {
     const curClf = String(cfg.swarmRoleClassifier?.model || '')
 
     if (!plan.swarmRoleModels) plan.swarmRoleModels = { verifier: '', researcher: '', monitor: '', narrator: '' }
-    if (!plan.swarmRoleEffort) plan.swarmRoleEffort = JSON.parse(JSON.stringify(DEFAULT_ROLE_EFFORT_UI))
-    if (!plan.swarmRoleEscalation) plan.swarmRoleEscalation = JSON.parse(JSON.stringify(DEFAULT_ROLE_ESCALATION_UI))
+    if (!plan.swarmRoleEffort) plan.swarmRoleEffort = {}
+    if (!plan.swarmRoleEscalation) plan.swarmRoleEscalation = {}
     if (!plan.swarmRoleEscalation.worker) plan.swarmRoleEscalation.worker = { lowModel: '', highModel: '', maxModel: '' }
-    if (!plan.swarmQuotaFallback) plan.swarmQuotaFallback = { enabled: true, fallbackModel: '', fallbackChain: [] }
+    if (!plan.swarmQuotaFallback) plan.swarmQuotaFallback = { fallbackModel: '', fallbackChain: [] }
     if (!Array.isArray(plan.swarmQuotaFallback.fallbackChain)) plan.swarmQuotaFallback.fallbackChain = []
-    if (!plan.swarmRoleClassifier) plan.swarmRoleClassifier = { enabled: true, model: '', timeoutMs: 4500, overrideExplicitModel: false }
+    if (!plan.swarmRoleClassifier) plan.swarmRoleClassifier = { model: '' }
 
     const renderInlinePickerMenu = (pickerId, opts, currentVal, onSelect) => {
       if (st.openPlanPicker !== pickerId) return null
@@ -5012,10 +5093,12 @@ function renderAutoAssignDrawer() {
     const addEditableRoleCard = ({ key, title, roleKind, curModelVal, liveModelVal, origModelVal, onModelChange, reason }) => {
       const opts = buildSwarmWorkerOptions(lastCatalogData, gw, curModelVal, roleKind)
       const activeOpt = opts.find(o => o.value === curModelVal) || { value: curModelVal, label: formatAutoAssignModel(curModelVal) }
-      if (!plan.swarmRoleEffort[key]) plan.swarmRoleEffort[key] = { mode: (key === 'monitor' || key === 'narrator') ? 'fixed' : 'auto', minEffort: '', maxEffort: '' }
-      const effMode = plan.swarmRoleEffort[key].mode === 'fixed' ? 'fixed' : 'auto'
+      if (!plan.swarmRoleEffort[key]) plan.swarmRoleEffort[key] = { mode: (key === 'monitor' || key === 'narrator') ? 'fixed' : 'auto' }
+      const planEffort = plan.swarmRoleEffort[key]
+      const effMode = planEffort.mode === 'fixed' ? 'fixed' : 'auto'
+      const liveEffMode = cfg.swarmRoleEffort?.[key]?.mode || effMode
       const origEffMode = origPlan.swarmRoleEffort?.[key]?.mode || effMode
-      const changedLive = String(liveModelVal || '') !== String(curModelVal || '')
+      const changedLive = String(liveModelVal || '') !== String(curModelVal || '') || liveEffMode !== effMode
       const editedLocal = String(origModelVal || '') !== String(curModelVal || '') || origEffMode !== effMode
 
       const card = el('div', 'auto-plan-item')
@@ -5036,13 +5119,21 @@ function renderAutoAssignDrawer() {
       modeBtn.type = 'button'
       modeBtn.disabled = st.applying
       modeBtn.addEventListener('click', () => {
-        plan.swarmRoleEffort[key].mode = effMode === 'fixed' ? 'auto' : 'fixed'
+        planEffort.mode = effMode === 'fixed' ? 'auto' : 'fixed'
         renderAutoAssignDrawer()
       })
       ctrls.append(trig, modeBtn)
+      if (planEffort.minEffort || planEffort.maxEffort) {
+        ctrls.appendChild(el('span', 'tag', (formatEffortBadge(planEffort.minEffort) || '…') + ' – ' + (formatEffortBadge(planEffort.maxEffort) || '…')))
+      }
       top.append(roleSpan, ctrls)
       card.appendChild(top)
-      const menu = renderInlinePickerMenu(key, opts, curModelVal, onModelChange)
+      const menu = renderInlinePickerMenu(key, opts, curModelVal, val => {
+        // The evaluator's effort bounds were validated for its own model choice only
+        delete planEffort.minEffort
+        delete planEffort.maxEffort
+        onModelChange(val)
+      })
       if (menu) card.appendChild(menu)
       if (reason) card.appendChild(el('div', 'auto-plan-reason', reason))
       list.appendChild(card)
@@ -5242,6 +5333,7 @@ function renderAutoAssignDrawer() {
     const foot = el('div', 'btns')
     const applyBtn = el('button', 'btn primary', st.applying ? t("应用中…") : t("一键应用此方案"))
     applyBtn.type = 'button'
+    applyBtn.dataset.action = 'autoAssignApply'
     applyBtn.disabled = st.applying || st.loading
     applyBtn.addEventListener('click', async () => {
       st.applying = true
@@ -5249,7 +5341,7 @@ function renderAutoAssignDrawer() {
       syncAutoAssignTriggerBtn()
       renderAutoAssignDrawer()
       try {
-        const saveRes = await postApi('/api/hybrid/config', plan)
+        const saveRes = await postApi('/api/hybrid/config', buildAutoAssignPatch(plan))
         if (saveRes && saveRes.ok === false) {
           st.applying = false
           st.error = t("保存失败：") + (saveRes.error || 'unknown')
@@ -7315,7 +7407,9 @@ if (isMain) {
         getHybridConfig: () => hybridController.getConfig(),
         providers: loadCatalog(),
       }), 'POST')
-      app.api('/api/hybrid/auto-assign-swarm', data => runSwarmAutoAssign(data, {
+      const autoAssignRequests = createAutoAssignRequests()
+      app.api('/api/hybrid/auto-assign-swarm/cancel', data => autoAssignRequests.cancel(data), 'POST')
+      app.api('/api/hybrid/auto-assign-swarm', data => autoAssignRequests.start(data, {
         getHybridConfig: () => hybridController.getConfig(),
         getHybridStatus: () => hybridController.getStatus(),
         getSupplierQuotas: () => supplierQuotaService.snapshot(),

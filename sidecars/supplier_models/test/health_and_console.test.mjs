@@ -28,6 +28,7 @@ import {
   readHybridRoutingLog,
   registerConsoleStateRoutes,
   renderSidePanel,
+  resolveGitShortSha,
   runRoleClassifyPreview,
   saveLocalProvider,
   SIDE_PANEL_HTML,
@@ -53,6 +54,7 @@ import {
 import { loadHybridConfig, saveHybridConfig } from '../ccpa_hybrid_server.mjs'
 import { probeModel } from '../provider.mjs'
 import { parseMagpieQuotasPayload, readSupplierQuotaCache } from '../supplier_quota.mjs'
+import { generateSwarmAutoAssignment, pickAutoAssignEvaluatorModel } from '../swarm_auto_assign.mjs'
 
 describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 native console UI', () => {
   let server
@@ -2177,6 +2179,188 @@ describe('console polling stability & third-party supplier quotas', () => {
       await controller.stop()
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  const AUTO_CATALOG = [{ id: 'p', name: 'P', models: ['gpt-6.3-astra', 'gpt-6.2-astra'], modelEfforts: {} }]
+  const loadAutoAssign = async respond => {
+    const posts = []
+    const page = await loadConsole(async (url, opts) => {
+      if (opts?.method !== 'POST') return jsonResponse({})
+      const post = { url, body: JSON.parse(opts.body), signal: opts.signal }
+      posts.push(post)
+      return jsonResponse(await respond(post))
+    }, { setInterval, clearInterval, AbortController })
+    page.ctx.catalog = AUTO_CATALOG
+    page.run('lastCatalogData = catalog; tick = async () => {}')
+    const wrap = page.byId('autoAssignWrap')
+    const action = name => page.find(wrap, n => n.dataset?.action === name)
+    return { ...page, posts, wrap, action }
+  }
+
+  it('applies an auto-assign plan without touching settings the preview does not show', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-auto-apply-'))
+    const cfgPath = path.join(dir, 'hybrid-config.json')
+    try {
+      saveHybridConfig({
+        autoBootstrap: false,
+        swarmRoleEffort: { worker: { mode: 'auto', minEffort: 'low', maxEffort: 'high' }, verifier: { mode: 'auto', minEffort: 'medium', maxEffort: '' } },
+        swarmRoleEscalation: { verifier: { lowModel: 'v-low', highModel: '', maxModel: 'v-max' }, researcher: { lowModel: '', highModel: 'r-high', maxModel: '' } },
+        swarmCustomRoles: [{ id: 'architect', label: 'Old label' }],
+        swarmQuotaFallback: { enabled: false, softThreshold: 0.6, softAction: 'use_low_model', threshold: 0.1, respectRoleEffort: false, fallbackChain: ['old'], roleFallbacks: { worker: { model: 'old-fallback' } } },
+        swarmRoleClassifier: { enabled: false, model: 'old::clf', timeoutMs: 7000, overrideExplicitModel: true },
+      }, cfgPath)
+      const controller = createHybridController({
+        loadDeps: async () => ({
+          serverMod: { loadHybridConfig: () => loadHybridConfig(cfgPath), saveHybridConfig: patch => saveHybridConfig(patch, cfgPath) },
+          daemonMod: { probeHybridServer: async () => ({ alive: true, status: { running: true } }) },
+        }),
+        fetchImpl: async () => jsonResponse({ ok: true }),
+        configWatchDir: '',
+        log: () => {},
+      })
+      const { posts, run, action } = await loadAutoAssign(async ({ url, body }) => {
+        if (url === '/api/hybrid/auto-assign-swarm') {
+          return generateSwarmAutoAssignment({ ...body, providers: [], healthStore: {}, currentConfig: loadHybridConfig(cfgPath) })
+        }
+        return controller.updateConfig(body)
+      })
+      run('openAutoAssignDrawer(); autoAssignState.evaluatorModel = "heuristic"')
+      await run('runAutoAssignEvaluation()')
+
+      // Saved elsewhere while the preview is open: applying must not replay the older snapshot
+      await controller.updateConfig({
+        swarmCustomRoles: [{ id: 'architect', label: 'New label' }],
+        swarmQuotaFallback: { roleFallbacks: { worker: { model: 'new-fallback' } } },
+      })
+      const before = loadHybridConfig(cfgPath)
+      await action('autoAssignApply').listeners.click()
+      const after = loadHybridConfig(cfgPath)
+
+      const patch = posts.find(p => p.url === '/api/hybrid/config').body
+      assert.deepEqual(Object.keys(patch.swarmRoleEscalation), ['worker'])
+      assert.deepEqual(Object.keys(patch.swarmQuotaFallback).sort(), ['fallbackChain', 'fallbackModel'])
+      assert.deepEqual(Object.keys(patch.swarmRoleClassifier), ['model'])
+      assert.equal('swarmCustomRoles' in patch, false)
+
+      assert.equal(after.defaultSwarmWorkerModel, 'gemini-helium-high')
+      assert.equal(after.swarmRoleEscalation.worker.maxModel, 'gemini-4-carbon-high')
+      assert.notDeepEqual(after.swarmQuotaFallback.fallbackChain, ['old'])
+      const { fallbackModel: m1, fallbackChain: c1, ...quotaBefore } = before.swarmQuotaFallback
+      const { fallbackModel: m2, fallbackChain: c2, ...quotaAfter } = after.swarmQuotaFallback
+      assert.deepEqual(quotaAfter, quotaBefore)
+      assert.equal(quotaAfter.enabled, false)
+      assert.equal(quotaAfter.roleFallbacks.worker.model, 'new-fallback')
+      assert.deepEqual(after.swarmRoleClassifier, { ...before.swarmRoleClassifier, model: '' })
+      assert.deepEqual([after.swarmRoleClassifier.enabled, after.swarmRoleClassifier.timeoutMs, after.swarmRoleClassifier.overrideExplicitModel], [false, 7000, true])
+      assert.deepEqual(after.swarmCustomRoles, before.swarmCustomRoles)
+      assert.equal(after.swarmCustomRoles[0].label, 'New label')
+      for (const role of ['verifier', 'researcher', 'monitor', 'narrator']) {
+        assert.deepEqual(after.swarmRoleEscalation[role], before.swarmRoleEscalation[role])
+      }
+      for (const role of ['worker', 'verifier']) assert.deepEqual(after.swarmRoleEffort[role], before.swarmRoleEffort[role])
+      await controller.stop()
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('waits for an explicit start, and cancelling also cancels on the server', async () => {
+    const { posts, run, action } = await loadAutoAssign(({ url }) => (url.endsWith('/cancel') ? { ok: true } : new Promise(() => {})))
+    const urls = () => posts.map(p => p.url.replace('/api/hybrid/auto-assign-swarm', 'eval'))
+    run('openAutoAssignDrawer()')
+    assert.deepEqual(urls(), [], 'opening the drawer must not contact an evaluator')
+
+    action('autoAssignStart').listeners.click()
+    assert.deepEqual(urls(), ['eval'])
+    action('autoAssignCancel').listeners.click()
+    assert.deepEqual(urls(), ['eval', 'eval/cancel'])
+    assert.ok(posts[0].body.requestId.length >= 8)
+    assert.equal(posts[1].body.requestId, posts[0].body.requestId)
+    assert.equal(posts[0].signal.aborted, true)
+
+    action('autoAssignStart').listeners.click()
+    assert.notEqual(posts[2].body.requestId, posts[0].body.requestId)
+    run('closeAutoAssignDrawer()')
+    assert.deepEqual(urls().slice(2), ['eval', 'eval/cancel'])
+
+    run('openAutoAssignDrawer()')
+    action('autoAssignLocal').listeners.click()
+    assert.equal(posts.at(-1).body.evaluatorModel, 'heuristic')
+    run('closeAutoAssignDrawer()')
+  })
+
+  it('names the same auto evaluator as the backend and localizes fallback reasons', async () => {
+    const { ctx, run } = await loadAutoAssign(() => ({}))
+    const until = Date.now() + 60_000
+    for (const health of [
+      {},
+      { 'p::gpt-6.3-astra': { status: 'ok', ewmaMs: 20_000 }, 'p::gpt-6.2-astra': { status: 'ok', ewmaMs: 200 } },
+      { 'p::gpt-6.3-astra': { status: 'cooldown', cooldownUntil: until }, 'p::gpt-6.2-astra': { status: 'cooldown', cooldownUntil: until } },
+    ]) {
+      ctx.health = health
+      const shown = run('lastHealthData = health; pickPreviewAutoEvaluator()')?.ref
+      assert.equal(shown, pickAutoAssignEvaluatorModel(AUTO_CATALOG, { healthStore: health })?.ref)
+    }
+
+    const { createContext, runInContext } = await import('node:vm')
+    const expected = { 'zh-CN': '评估超时（35 秒）', en: 'evaluation timed out (35s)', vi: 'đánh giá hết thời gian chờ (35 giây)' }
+    for (const [lang, want] of Object.entries(expected)) {
+      const node = () => ({ style: {}, dataset: {}, children: [], append() {}, appendChild() {}, addEventListener() {}, setAttribute() {} })
+      const page = createContext({
+        document: { documentElement: {}, createElement: node, querySelector: node, getElementById: node },
+        window: {}, navigator: { language: lang }, localStorage: { getItem: () => null }, location: { search: '' }, URLSearchParams,
+      })
+      runInContext(/<script>\n([\s\S]*?)\n<\/script>/.exec(renderSidePanel(lang))[1].split(/\ntick\(/)[0], page)
+      assert.equal(runInContext(`formatAutoAssignFallbackReason({ fallbackReasonKey: 'timeout', fallbackReasonArgs: [35], fallbackReason: 'raw' })`, page), want)
+    }
+  })
+
+  it('defines every locale message key once', () => {
+    for (const lang of ['en', 'vi']) {
+      const src = fs.readFileSync(new URL(`../i18n-${lang}.mjs`, import.meta.url), 'utf8')
+      for (const block of src.split(/^export const /m).slice(1)) {
+        const keys = [...block.matchAll(/^ {2}("(?:\\.|[^"\\])*"):/gm)].map(m => m[1])
+        assert.deepEqual(keys.filter((k, i) => keys.indexOf(k) !== i), [], lang)
+      }
+    }
+  })
+
+  it('resolves the short SHA in linked worktrees and refuses refs outside refs/', () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-git-sha-')))
+    try {
+      const repo = path.join(root, 'repo')
+      const linked = path.join(root, 'linked')
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')))
+      const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      fs.mkdirSync(repo)
+      git('init', '-q')
+      git('commit', '-q', '--allow-empty', '-m', 'one')
+      git('worktree', 'add', '-q', '-b', 'feat/linked-1.0', linked)
+      git('-C', linked, 'commit', '-q', '--allow-empty', '-m', 'two')
+      const mainSha = git('rev-parse', 'HEAD').slice(0, 7)
+      const linkedSha = git('rev-parse', 'feat/linked-1.0').slice(0, 7)
+      assert.notEqual(mainSha, linkedSha)
+
+      const dotGit = path.join(linked, '.git')
+      const absolute = path.join(repo, '.git', 'worktrees', 'linked')
+      for (const gitdir of [absolute, path.relative(linked, absolute)]) {
+        fs.writeFileSync(dotGit, `gitdir: ${gitdir}\n`)
+        assert.equal(resolveGitShortSha(linked), linkedSha, gitdir)
+      }
+      assert.equal(resolveGitShortSha(repo), mainSha)
+      git('pack-refs', '--all')
+      assert.equal(resolveGitShortSha(linked), linkedSha, 'packed refs in the common dir')
+      assert.equal(resolveGitShortSha(repo), mainSha)
+
+      fs.writeFileSync(path.join(root, 'secret'), 'a'.repeat(40))
+      for (const ref of ['refs/../../../secret', 'refs/heads/../../../../secret', '../../secret', path.join(root, 'secret')]) {
+        fs.writeFileSync(path.join(repo, '.git', 'HEAD'), `ref: ${ref}\n`)
+        assert.equal(resolveGitShortSha(repo), '', ref)
+      }
+      assert.equal(resolveGitShortSha(root), '')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
     }
   })
 

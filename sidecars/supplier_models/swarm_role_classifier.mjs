@@ -691,10 +691,11 @@ function resolvePreferredModel(providers, preferredModel) {
       }
       if (lower.startsWith(`${modelLower}-`) || lower.startsWith(`${modelLower}--`)) {
         const suffix = lower.slice(modelLower.length)
+        const provLower = String(provider.id).toLowerCase()
         if (
           /^(?:-(?:off|minimal|low|medium|high|xhigh|max)){1,2}$/.test(suffix)
-          || suffix === `--${String(provider.id).toLowerCase()}`
-          || /^--[a-z0-9_-]+-(?:off|minimal|low|medium|high|xhigh|max)$/.test(suffix)
+          || suffix === `--${provLower}`
+          || (suffix.startsWith(`--${provLower}-`) && /^-(?:off|minimal|low|medium|high|xhigh|max)$/.test(suffix.slice(provLower.length + 2)))
         ) {
           try {
             return { ref, target: findModel(ref, providers) }

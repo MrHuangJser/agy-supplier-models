@@ -1,9 +1,7 @@
 import { loadHealthStore } from './health.mjs'
 import { findModel, loadCatalog, modelReasoningEfforts, streamCompletion } from './provider.mjs'
-import {
-  DEFAULT_CLASSIFIER_TIMEOUT_MS,
-  FOLLOW_MAIN_SENTINEL,
-} from './swarm_role_classifier.mjs'
+import { pickDefaultEffort } from './slot_registry.mjs'
+import { FOLLOW_MAIN_SENTINEL } from './swarm_role_classifier.mjs'
 
 export const DEFAULT_AUTO_ASSIGN_TIMEOUT_MS = 35_000
 export const MAX_AUTO_ASSIGN_TIMEOUT_MS = 90_000
@@ -57,7 +55,8 @@ function inferModelFamilyGroup(modelName) {
   return 'other'
 }
 
-export function inferModelCapabilityProfile(modelName, efforts = []) {
+// Serialized into the side panel: keep this function self-contained.
+export function inferModelTierRank(modelName) {
   const s = String(modelName || '').toLowerCase()
   let tier = 'balanced'
   let baseRank = 74
@@ -116,7 +115,11 @@ export function inferModelCapabilityProfile(modelName, efforts = []) {
     tier = 'strong'
     baseRank = 86
   }
+  return { tier, baseRank }
+}
 
+export function inferModelCapabilityProfile(modelName, efforts = []) {
+  const { tier, baseRank } = inferModelTierRank(modelName)
   const normalizedEfforts = Array.isArray(efforts)
     ? efforts.map(e => String(e || '').trim().toLowerCase()).filter(e => EFFORT_ORDER.includes(e))
     : []
@@ -151,6 +154,47 @@ function resolveHealthMap(healthStore) {
   }
 }
 
+const NATIVE_MODEL_IDS_LOWER = new Set(NATIVE_SWARM_CATALOG.map(item => item.id.toLowerCase()))
+
+function catalogModelEfforts(provider, model) {
+  if (provider?.modelMeta?.[model]?.supportsThinking === false) return []
+  return modelReasoningEfforts(provider, model)
+}
+
+// Gateway model IDs for when live entries are missing. Same rules as syncCatalog() in slot_registry.mjs:
+// colliding names get `--providerId`, and only models with 2+ efforts get an effort suffix.
+function buildCanonicalVariants(providers) {
+  const specs = new Map()
+  const modelCounts = new Map()
+  for (const provider of providers) {
+    if (!provider || !provider.id || !Array.isArray(provider.models)) continue
+    for (const rawModel of provider.models) {
+      const model = String(rawModel || '').trim()
+      const ref = `${provider.id}::${model}`
+      if (!model || specs.has(ref)) continue
+      const key = model.toLowerCase()
+      modelCounts.set(key, (modelCounts.get(key) || 0) + 1)
+      specs.set(ref, { provider, model, key, efforts: catalogModelEfforts(provider, model) })
+    }
+  }
+
+  const variantsByRef = new Map()
+  for (const [ref, { provider, model, key, efforts }] of specs) {
+    const collides = modelCounts.get(key) > 1
+      || NATIVE_MODEL_IDS_LOWER.has(key)
+      || (efforts.length >= 2 && efforts.some(eff => NATIVE_MODEL_IDS_LOWER.has(`${key}-${eff}`)))
+    const baseId = collides ? `${model}--${provider.id}` : model
+    if (efforts.length < 2) {
+      variantsByRef.set(ref, [{ id: baseId, effort: efforts[0] || '', defaultEffort: efforts[0] || '' }])
+      continue
+    }
+    const defaultEffort = pickDefaultEffort(efforts, provider.modelMeta?.[model]?.defaultEffort)
+    variantsByRef.set(ref, [defaultEffort, ...efforts.filter(eff => eff !== defaultEffort)]
+      .map(effort => ({ id: `${baseId}-${effort}`, effort, defaultEffort })))
+  }
+  return variantsByRef
+}
+
 export function collectAvailableModelInventory({
   providers,
   gatewayEntries = [],
@@ -172,6 +216,7 @@ export function collectAvailableModelInventory({
     })
   }
 
+  const canonicalVariants = buildCanonicalVariants(resolvedProviders)
   const thirdPartyModels = []
   const validModelIds = new Set()
   const validThirdPartyRefs = new Set()
@@ -183,6 +228,7 @@ export function collectAvailableModelInventory({
       const model = String(rawModel || '').trim()
       if (!model) continue
       const ref = `${prov.id}::${model}`
+      if (validThirdPartyRefs.has(ref)) continue
       validThirdPartyRefs.add(ref)
 
       const health = healthMap[ref] || null
@@ -195,21 +241,9 @@ export function collectAvailableModelInventory({
             ? Math.round(Number(health.latencyMs))
             : null)
 
-      const efforts = modelReasoningEfforts(prov, model)
+      const efforts = catalogModelEfforts(prov, model)
       const profile = inferModelCapabilityProfile(model, efforts)
-
-      let variants = gwByRef.get(ref) || []
-      if (variants.length === 0) {
-        if (efforts.length > 0) {
-          variants = efforts.map(eff => ({
-            id: `${model}-${eff}`,
-            effort: eff,
-            defaultEffort: efforts[efforts.length - 1],
-          }))
-        } else {
-          variants = [{ id: model, effort: '', defaultEffort: '' }]
-        }
-      }
+      const variants = gwByRef.get(ref) || canonicalVariants.get(ref) || []
 
       const uniqueVariants = []
       const seenVar = new Set()
@@ -226,6 +260,7 @@ export function collectAvailableModelInventory({
           providerName: prov.name || prov.id,
           model,
           effort: v.effort,
+          supportedEfforts: efforts,
           tier: profile.tier,
           baseRank: profile.baseRank,
           familyGroup: profile.familyGroup,
@@ -272,7 +307,11 @@ export function collectAvailableModelInventory({
       available: true,
     }
     nativeModels.push(entry)
-    modelIdMeta.set(item.id, { ...entry, source: 'native' })
+    modelIdMeta.set(item.id, {
+      ...entry,
+      source: 'native',
+      supportedEfforts: NATIVE_SWARM_CATALOG.filter(x => x.family === item.family).map(x => x.effort),
+    })
 
     const famKey = item.family
     if (!nativeFamilies.has(famKey)) {
@@ -305,80 +344,62 @@ export function collectAvailableModelInventory({
   }
 }
 
+// Shared by the backend and the side panel so both name the same evaluator.
+// Serialized into the side panel: keep this function self-contained.
+export function pickAutoAssignEvaluator(candidates, now = Date.now()) {
+  const tierOrder = { flagship: 4, strong: 3, balanced: 2, fast: 1 }
+  const usable = (Array.isArray(candidates) ? candidates : []).filter(c => c && c.ref
+    && !c.coolingDown && !(Number(c.cooldownUntil) > now) && c.status !== 'error')
+  usable.sort((a, b) => {
+    const tierDiff = (tierOrder[b.tier] || 0) - (tierOrder[a.tier] || 0)
+    if (tierDiff !== 0) return tierDiff
+    const latencyDiff = (a.ewmaMs ?? 10_000) - (b.ewmaMs ?? 10_000)
+    const rankDiff = (b.baseRank || 0) - (a.baseRank || 0)
+    // Any flagship is strong enough, so take the fastest; below that tier capability matters more.
+    return a.tier === 'flagship' ? (latencyDiff || rankDiff) : (rankDiff || latencyDiff)
+  })
+  return usable[0] || null
+}
+
+function toEvaluator(model, providers) {
+  let target = null
+  try {
+    target = findModel(model.ref, providers)
+  } catch {
+    const prov = providers.find(p => p?.id === model.providerId)
+    if (!prov) return null
+    target = { ...prov, model: model.model }
+  }
+  return { ref: model.ref, label: model.label, tier: model.tier, ewmaMs: model.ewmaMs, target }
+}
+
+// An explicit choice is used as-is or reported as unusable, never swapped for another provider.
+function resolveAutoAssignEvaluator(inventory, providers, preferredModel = 'auto') {
+  const models = inventory.thirdPartyModels
+  const pref = String(preferredModel || '').trim()
+  if (pref && pref.toLowerCase() !== 'auto') {
+    const stripped = stripEffortSuffix(pref)
+    let chosen = models.find(m => m.ref === pref)
+    if (!chosen) {
+      const matches = models.filter(m => m.model === pref || m.model === stripped || m.variants.some(v => v.id === pref))
+      if (matches.length === 1) chosen = matches[0]
+    }
+    if (!chosen) return { picked: null, reasonKey: 'evaluator_not_found', reasonArgs: [pref] }
+    if (chosen.coolingDown) return { picked: null, reasonKey: 'evaluator_cooling_down', reasonArgs: [chosen.label] }
+    return { picked: toEvaluator(chosen, providers), reasonKey: 'no_evaluator', reasonArgs: [] }
+  }
+  const best = pickAutoAssignEvaluator(models)
+  return { picked: best ? toEvaluator(best, providers) : null, reasonKey: 'no_evaluator', reasonArgs: [] }
+}
+
 export function pickAutoAssignEvaluatorModel(providers, {
   preferredModel = '',
   healthStore,
   now = Date.now(),
 } = {}) {
   const resolvedProviders = Array.isArray(providers) ? providers : loadCatalog()
-  if (!Array.isArray(resolvedProviders) || resolvedProviders.length === 0) return null
-  const inv = collectAvailableModelInventory({
-    providers: resolvedProviders,
-    healthStore,
-    now,
-  })
-
-  const pref = String(preferredModel || '').trim()
-  if (pref && pref !== 'auto') {
-    const exact = inv.thirdPartyModels.find(m => m.ref === pref || m.model === pref || stripEffortSuffix(pref) === m.model)
-    if (exact) {
-      try {
-        return {
-          ref: exact.ref,
-          label: exact.label,
-          tier: exact.tier,
-          ewmaMs: exact.ewmaMs,
-          target: findModel(exact.ref, resolvedProviders),
-        }
-      } catch {
-        const prov = resolvedProviders.find(p => p.id === exact.providerId)
-        if (prov) {
-          return {
-            ref: exact.ref,
-            label: exact.label,
-            tier: exact.tier,
-            ewmaMs: exact.ewmaMs,
-            target: { ...prov, model: exact.model },
-          }
-        }
-      }
-    }
-  }
-
-  // Prefer the strongest healthy third-party model for one-off global architecture evaluation
-  const candidates = inv.thirdPartyModels
-    .filter(m => !m.coolingDown)
-    .sort((a, b) => {
-      const aErr = a.status === 'error' ? 1 : 0
-      const bErr = b.status === 'error' ? 1 : 0
-      if (aErr !== bErr) return aErr - bErr
-      if (b.baseRank !== a.baseRank) return b.baseRank - a.baseRank
-      const aLat = a.ewmaMs ?? 10_000
-      const bLat = b.ewmaMs ?? 10_000
-      return aLat - bLat
-    })
-
-  const best = candidates[0] || inv.thirdPartyModels[0]
-  if (!best) return null
-  try {
-    return {
-      ref: best.ref,
-      label: best.label,
-      tier: best.tier,
-      ewmaMs: best.ewmaMs,
-      target: findModel(best.ref, resolvedProviders),
-    }
-  } catch {
-    const prov = resolvedProviders.find(p => p.id === best.providerId)
-    if (!prov) return null
-    return {
-      ref: best.ref,
-      label: best.label,
-      tier: best.tier,
-      ewmaMs: best.ewmaMs,
-      target: { ...prov, model: best.model },
-    }
-  }
+  const inventory = collectAvailableModelInventory({ providers: resolvedProviders, healthStore, now })
+  return resolveAutoAssignEvaluator(inventory, resolvedProviders, preferredModel).picked
 }
 
 function getTierRank(tier) {
@@ -403,10 +424,13 @@ function pickBestThirdPartyVariant(inventory, {
   effortOrder = ['high', 'xhigh', 'max', 'medium', 'low', ''],
   excludeFamilyGroups = [],
   preferFastLatency = false,
+  healthyOnly = false,
+  accept = () => true,
 } = {}) {
   const excluded = new Set(excludeFamilyGroups)
-  const pool = inventory.thirdPartyModels.filter(m => m.available)
-  const effectivePool = pool.length ? pool : inventory.thirdPartyModels.filter(m => !m.coolingDown)
+  const eligible = inventory.thirdPartyModels.filter(accept)
+  const pool = eligible.filter(m => m.available)
+  const effectivePool = pool.length || healthyOnly ? pool : eligible.filter(m => !m.coolingDown)
   if (effectivePool.length === 0) return null
 
   const tierPriority = tier => {
@@ -439,9 +463,57 @@ function pickBestThirdPartyVariant(inventory, {
   }
 }
 
+const LIGHT_EFFORT_ORDER = ['low', 'medium', 'minimal', 'off', 'high', 'xhigh', 'max', '']
+const LIGHT_TIERS = new Set(['fast', 'balanced'])
+
+// Model for monitor/narrator: a flagship is only acceptable when nothing else exists in either pool.
+function pickLightSupportVariant(inventory) {
+  const nativeVariants = inventory.nativeFamilies
+    .filter(f => f.available)
+    .flatMap(f => f.variants)
+    .sort((a, b) => a.baseRank - b.baseRank)
+  const thirdPartyLight = accept => pickBestThirdPartyVariant(inventory, {
+    preferTiers: ['fast', 'balanced', 'strong', 'flagship'],
+    effortOrder: LIGHT_EFFORT_ORDER,
+    preferFastLatency: true,
+    healthyOnly: true,
+    accept,
+  })
+  return thirdPartyLight(m => LIGHT_TIERS.has(m.tier))
+    || nativeVariants.find(v => v.tier !== 'flagship')
+    || thirdPartyLight(m => m.tier !== 'flagship')
+    || thirdPartyLight(() => true)
+    || nativeVariants[0]
+    || null
+}
+
+function isLighterThan(candidate, primary) {
+  return Boolean(candidate && primary)
+    && candidate.baseRank < primary.baseRank
+    && getTierRank(candidate.tier) <= getTierRank(primary.tier)
+}
+
+// Low-complexity model for this specific worker, or '' when nothing is strictly lighter.
+function pickLighterWorkerModel(inventory, workerMeta) {
+  if (!workerMeta) return ''
+  const thirdParty = pickBestThirdPartyVariant(inventory, {
+    preferTiers: ['fast', 'balanced'],
+    effortOrder: LIGHT_EFFORT_ORDER,
+    preferFastLatency: true,
+    healthyOnly: true,
+    accept: m => LIGHT_TIERS.has(m.tier) && isLighterThan(m, workerMeta),
+  })
+  if (thirdParty) return thirdParty.id
+  for (const family of ['gemini-hydrogen', 'gemini-helium']) {
+    if (family === workerMeta.family) continue
+    const variant = pickBestNativeVariant(inventory, [family], ['low', 'medium'])
+    if (isLighterThan(variant, workerMeta)) return variant.id
+  }
+  return ''
+}
+
 export function buildHeuristicSwarmAssignment({
   inventory,
-  currentConfig = {},
   locale = 'zh-CN',
 } = {}) {
   const isEn = String(locale || '').toLowerCase().startsWith('en')
@@ -465,23 +537,7 @@ export function buildHeuristicSwarmAssignment({
   const workerRank = workerChoice?.baseRank || workerChoice?.modelObj?.baseRank || 80
 
   // 2. Worker escalation: lowModel (must be strictly cheaper/lighter than primary) & maxModel (strongest flagship)
-  const fastThirdPartyLow = pickBestThirdPartyVariant(inventory, {
-    preferTiers: ['fast', 'balanced'],
-    effortOrder: ['low', 'medium', 'off', ''],
-    preferFastLatency: true,
-  })
-  const nativeLow = pickBestNativeVariant(
-    inventory,
-    ['gemini-hydrogen', 'gemini-helium'],
-    ['low', 'medium'],
-  )
-  let workerLowModel = ''
-  if (fastThirdPartyLow && fastThirdPartyLow.modelObj.baseRank < workerRank && fastThirdPartyLow.id !== workerModel) {
-    workerLowModel = fastThirdPartyLow.id
-  } else if (nativeLow && nativeLow.baseRank < workerRank && nativeLow.id !== workerModel && nativeLow.family !== nativeWorker?.family) {
-    workerLowModel = nativeLow.id
-  }
-
+  const workerLowModel = pickLighterWorkerModel(inventory, inventory.modelIdMeta.get(workerModel))
   const nativeMax = pickBestNativeVariant(
     inventory,
     ['gemini-carbon', 'gemini-neon', 'claude-opus-native'],
@@ -524,7 +580,7 @@ export function buildHeuristicSwarmAssignment({
   const researcherModel = thirdPartyResearcher?.id || nativeResearcher?.id || ''
 
   // 5. Monitor & Narrator: always lightweight/low-cost so they never burn flagship main-session quota
-  const lightSupport = fastThirdPartyLow || nativeLow
+  const lightSupport = pickLightSupportVariant(inventory)
   const monitorModel = lightSupport?.id || ''
   const narratorModel = lightSupport?.id || ''
 
@@ -577,12 +633,8 @@ export function buildHeuristicSwarmAssignment({
     })
   const classifierModel = classifierCandidates[0]?.ref || ''
 
-  const currentEffort = currentConfig?.swarmRoleEffort || {}
-  const currentEsc = currentConfig?.swarmRoleEscalation || {}
-  const currentCustomRoles = Array.isArray(currentConfig?.swarmCustomRoles) ? currentConfig.swarmCustomRoles : []
-  const currentQuota = currentConfig?.swarmQuotaFallback || {}
-  const currentClassifier = currentConfig?.swarmRoleClassifier || {}
-
+  // Only what the preview drawer shows. Anything omitted here (effort bounds, thresholds, switches,
+  // other roles' escalation, custom roles, role fallbacks) keeps its saved value when the plan is applied.
   const plan = {
     defaultSwarmWorkerModel: workerModel,
     swarmRoleModels: {
@@ -592,47 +644,18 @@ export function buildHeuristicSwarmAssignment({
       narrator: narratorModel,
     },
     swarmRoleEffort: {
-      worker: { mode: 'auto', minEffort: '', maxEffort: '' },
-      verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
-      researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
-      monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
-      narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+      worker: { mode: 'auto' },
+      verifier: { mode: 'auto' },
+      researcher: { mode: 'auto' },
+      monitor: { mode: 'fixed' },
+      narrator: { mode: 'fixed' },
     },
     swarmRoleEscalation: {
-      worker: {
-        lowModel: workerLowModel,
-        highModel: '',
-        maxModel: workerMaxModel,
-      },
-      verifier: { lowModel: '', highModel: '', maxModel: '' },
-      researcher: { lowModel: '', highModel: '', maxModel: '' },
-      monitor: { lowModel: '', highModel: '', maxModel: '' },
-      narrator: { lowModel: '', highModel: '', maxModel: '' },
+      worker: { lowModel: workerLowModel, highModel: '', maxModel: workerMaxModel },
     },
-    swarmQuotaFallback: {
-      enabled: true,
-      softThreshold: Number.isFinite(Number(currentQuota.softThreshold)) ? Number(currentQuota.softThreshold) : 0.35,
-      softAction: currentQuota.softAction || 'downshift_effort',
-      threshold: Number.isFinite(Number(currentQuota.threshold)) ? Number(currentQuota.threshold) : 0.2,
-      fallbackModel: fallbackChain[0] || '',
-      fallbackChain,
-      respectRoleEffort: currentQuota.respectRoleEffort !== false,
-      roleFallbacks: currentQuota.roleFallbacks && typeof currentQuota.roleFallbacks === 'object'
-        ? { ...currentQuota.roleFallbacks }
-        : {},
-    },
-    swarmRoleClassifier: {
-      enabled: true,
-      model: classifierModel,
-      timeoutMs: Number(currentClassifier.timeoutMs) || DEFAULT_CLASSIFIER_TIMEOUT_MS,
-      overrideExplicitModel: Boolean(currentClassifier.overrideExplicitModel),
-    },
-    ...(currentCustomRoles.length ? { swarmCustomRoles: currentCustomRoles } : {}),
+    swarmQuotaFallback: { fallbackModel: fallbackChain[0] || '', fallbackChain },
+    swarmRoleClassifier: { model: classifierModel },
   }
-
-  // Keep user's explicit non-empty custom role models untouched in heuristic mode
-  void currentEffort
-  void currentEsc
 
   const reasons = {
     worker: nativeWorker
@@ -731,11 +754,11 @@ function buildAutoAssignPrompts({ inventory, currentConfig, locale = 'zh-CN' }) 
   const system = [
     'You are a concise Swarm routing architect. Given the user\'s real available third-party and native models (capability tier, latency ewmaMs, health, context window), output ONLY one compact JSON object (no markdown fences, no extra text). Do NOT assume or speculate about billing/quota.',
     'Rules:',
-    '1. Every model ID MUST be copied verbatim from `availableThirdParty[].variants` or `availableNative[].variants` (or `""` / `"__follow_main__"`). Never invent IDs.',
+    '1. Every model ID MUST be copied verbatim from `availableThirdParty[].variants` or `availableNative[].variants`. `""` is allowed only for workerLow/workerHigh/workerMax, `"__follow_main__"` only for verifier/researcher. Never invent IDs.',
     '2. `classifierModel` MUST be a third-party `ref` (`providerId::model`) from `availableThirdParty` with lowest healthy latency (PreToolUse hook timeout is 4.5s).',
     '3. Never invert cost/tier: `workerLow` MUST be lighter/faster than `worker` (or `""`). `workerMax` MUST be flagship (or `""`).',
     '4. `verifier` should prefer a strong/flagship model from a different family than `worker`.',
-    '5. `monitor` and `narrator` must use cheap/fast models (fixed effort).',
+    '5. `monitor` and `narrator` must use cheap/fast models (fixed effort), never a flagship.',
     '6. `fallbackChain`: 1-6 healthy model IDs ordered by capability & reliability.',
     `7. Write \`summary\` (<= 45 chars) and each \`reasons\` value (<= 28 chars, focus on capability/role fit/latency) concisely in ${langLabel}.`,
     'JSON format:',
@@ -776,187 +799,200 @@ function parseJsonObjectFromLlm(rawText) {
   return null
 }
 
+const asObject = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : {})
+
+function nearestEffort(effort, supportedEfforts) {
+  if (supportedEfforts.includes(effort)) return effort
+  const idx = EFFORT_ORDER.indexOf(effort)
+  let closest = ''
+  let bestDist = Infinity
+  for (const candidate of supportedEfforts) {
+    const dist = Math.abs(EFFORT_ORDER.indexOf(candidate) - idx)
+    if (dist < bestDist) {
+      bestDist = dist
+      closest = candidate
+    }
+  }
+  return closest
+}
+
+// Bounds the evaluator set explicitly, snapped to what the model supports. Unset bounds are omitted so the saved ones survive.
+function resolveEffortBounds(src, supportedEfforts, currentEntry) {
+  const snap = value => {
+    const effort = String(value || '').trim().toLowerCase()
+    return EFFORT_ORDER.includes(effort) && supportedEfforts.length >= 2 ? nearestEffort(effort, supportedEfforts) : ''
+  }
+  const inverted = (min, max) => Boolean(min && max) && EFFORT_ORDER.indexOf(min) > EFFORT_ORDER.indexOf(max)
+  const minEffort = snap(src.minEffort)
+  let maxEffort = snap(src.maxEffort)
+  if (inverted(minEffort, maxEffort)) maxEffort = minEffort
+  if (inverted(minEffort || currentEntry.minEffort, maxEffort || currentEntry.maxEffort)) return {}
+  return { ...(minEffort ? { minEffort } : {}), ...(maxEffort ? { maxEffort } : {}) }
+}
+
+// Returns null when the output assigns no real model to any role; the caller then uses the heuristic baseline.
 function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig }) {
-  const rawPlan = parsed?.plan && typeof parsed.plan === 'object' ? parsed.plan : parsed
-  if (!rawPlan || typeof rawPlan !== 'object') return null
-
-  const adjustments = []
-  const validateModel = (val, fallback, { allowFollowMain = false, allowEmpty = true } = {}) => {
-    const s = String(val ?? '').trim()
-    if (!s) return allowEmpty ? '' : fallback
-    if (allowFollowMain && s === FOLLOW_MAIN_SENTINEL) return FOLLOW_MAIN_SENTINEL
-    if (inventory.validModelIds.has(s)) return s
-    // Try stripping effort suffix or resolving by ref
-    const byRef = inventory.thirdPartyModels.find(m => m.ref === s || m.model === s)
-    if (byRef?.variants?.[0]?.id) return byRef.variants[0].id
-    adjustments.push(`dropped invalid model id: ${s}`)
-    return fallback
-  }
-
-  const validateClassifierRef = (val, fallback) => {
-    const s = String(val ?? '').trim()
-    if (!s) return ''
-    if (inventory.validThirdPartyRefs.has(s)) return s
-    const stripped = stripEffortSuffix(s)
-    const hit = inventory.thirdPartyModels.find(m => m.model === s || m.model === stripped || m.variants.some(v => v.id === s))
-    if (hit) return hit.ref
-    adjustments.push(`dropped invalid classifier ref: ${s}`)
-    return fallback
-  }
-
+  const rawPlan = Object.keys(asObject(parsed?.plan)).length ? parsed.plan : asObject(parsed)
   const basePlan = baseline.plan
-  const rawWorkerVal = rawPlan.defaultSwarmWorkerModel !== undefined ? rawPlan.defaultSwarmWorkerModel : rawPlan.worker
-  const workerModel = validateModel(rawWorkerVal, basePlan.defaultSwarmWorkerModel, { allowEmpty: true })
-  const rawRoles = rawPlan.swarmRoleModels && typeof rawPlan.swarmRoleModels === 'object' ? rawPlan.swarmRoleModels : {}
-  const swarmRoleModels = {
-    verifier: validateModel(rawRoles.verifier !== undefined ? rawRoles.verifier : rawPlan.verifier, basePlan.swarmRoleModels.verifier, { allowFollowMain: true }),
-    researcher: validateModel(rawRoles.researcher !== undefined ? rawRoles.researcher : rawPlan.researcher, basePlan.swarmRoleModels.researcher, { allowFollowMain: true }),
-    monitor: validateModel(rawRoles.monitor !== undefined ? rawRoles.monitor : rawPlan.monitor, basePlan.swarmRoleModels.monitor, { allowFollowMain: false }),
-    narrator: validateModel(rawRoles.narrator !== undefined ? rawRoles.narrator : rawPlan.narrator, basePlan.swarmRoleModels.narrator, { allowFollowMain: false }),
+  const adjustments = []
+  const metaOf = id => inventory.modelIdMeta.get(id)
+
+  const resolveModelId = val => {
+    const s = String(val ?? '').trim()
+    if (!s || inventory.validModelIds.has(s)) return s
+    // A bare model name shared by several providers does not identify one of them
+    const byRef = inventory.thirdPartyModels.find(m => m.ref === s)
+    const byName = byRef ? [byRef] : inventory.thirdPartyModels.filter(m => m.model === s)
+    if (byName.length === 1 && byName[0].variants[0]?.id) return byName[0].variants[0].id
+    adjustments.push(`dropped invalid model id: ${s}`)
+    return null
   }
 
-  // Guard monitor/narrator from burning flagship models when a lighter baseline exists
-  for (const lightRole of ['monitor', 'narrator']) {
-    const chosenId = swarmRoleModels[lightRole]
-    const baseId = basePlan.swarmRoleModels[lightRole]
-    if (!chosenId || !baseId || chosenId === baseId) continue
-    const chosenMeta = inventory.modelIdMeta.get(chosenId)
-    const baseMeta = inventory.modelIdMeta.get(baseId)
-    if (chosenMeta?.tier === 'flagship' && baseMeta && baseMeta.tier !== 'flagship') {
-      adjustments.push(`prevented flagship waste on ${lightRole} (${chosenId} -> ${baseId})`)
-      swarmRoleModels[lightRole] = baseId
+  let validRoleCount = 0
+  const replaced = new Set() // plan items whose final value is not the evaluator's own choice
+  const resolveRoleModel = (role, val, fallback, { allowFollowMain = false } = {}) => {
+    if (allowFollowMain && String(val ?? '').trim() === FOLLOW_MAIN_SENTINEL) return FOLLOW_MAIN_SENTINEL
+    const id = resolveModelId(val)
+    if (!id) {
+      replaced.add(role)
+      return fallback
+    }
+    validRoleCount++
+    return id
+  }
+
+  const rawRoles = asObject(rawPlan.swarmRoleModels)
+  const workerModel = resolveRoleModel('worker', rawPlan.defaultSwarmWorkerModel ?? rawPlan.worker, basePlan.defaultSwarmWorkerModel)
+  const swarmRoleModels = {}
+  for (const role of ['verifier', 'researcher', 'monitor', 'narrator']) {
+    swarmRoleModels[role] = resolveRoleModel(role, rawRoles[role] ?? rawPlan[role], basePlan.swarmRoleModels[role], {
+      allowFollowMain: role === 'verifier' || role === 'researcher',
+    })
+  }
+  if (validRoleCount === 0) return null
+
+  // Guard monitor/narrator from burning flagship models; the baseline is only a flagship when nothing else exists
+  for (const role of ['monitor', 'narrator']) {
+    const chosenId = swarmRoleModels[role]
+    const baseId = basePlan.swarmRoleModels[role]
+    if (chosenId !== baseId && metaOf(chosenId)?.tier === 'flagship' && metaOf(baseId) && metaOf(baseId).tier !== 'flagship') {
+      adjustments.push(`prevented flagship waste on ${role} (${chosenId} -> ${baseId})`)
+      swarmRoleModels[role] = baseId
+      replaced.add(role)
     }
   }
 
-  const rawEfforts = rawPlan.swarmRoleEffort && typeof rawPlan.swarmRoleEffort === 'object' ? rawPlan.swarmRoleEffort : {}
+  const rawEfforts = asObject(rawPlan.swarmRoleEffort)
   const swarmRoleEffort = {}
   for (const role of SWARM_BUILTIN_ROLES) {
-    const src = rawEfforts[role] && typeof rawEfforts[role] === 'object' ? rawEfforts[role] : {}
-    const fb = basePlan.swarmRoleEffort[role]
-    const mode = src.mode === 'auto' || src.mode === 'fixed' ? src.mode : fb.mode
-    const minEffort = EFFORT_ORDER.includes(String(src.minEffort || '').toLowerCase()) ? String(src.minEffort).toLowerCase() : ''
-    let maxEffort = EFFORT_ORDER.includes(String(src.maxEffort || '').toLowerCase()) ? String(src.maxEffort).toLowerCase() : ''
-    if (minEffort && maxEffort && EFFORT_ORDER.indexOf(minEffort) > EFFORT_ORDER.indexOf(maxEffort)) {
-      maxEffort = minEffort
-    }
-    swarmRoleEffort[role] = { mode, minEffort, maxEffort }
-  }
-
-  const rawEsc = rawPlan.swarmRoleEscalation && typeof rawPlan.swarmRoleEscalation === 'object' ? rawPlan.swarmRoleEscalation : {}
-  const swarmRoleEscalation = {}
-  for (const role of SWARM_BUILTIN_ROLES) {
-    const src = rawEsc[role] && typeof rawEsc[role] === 'object' ? rawEsc[role] : {}
-    const fb = basePlan.swarmRoleEscalation[role]
-    const rawLow = src.lowModel !== undefined ? src.lowModel : (role === 'worker' ? rawPlan.workerLow : '')
-    const rawHigh = src.highModel !== undefined ? src.highModel : (role === 'worker' ? rawPlan.workerHigh : '')
-    const rawMax = src.maxModel !== undefined ? src.maxModel : (role === 'worker' ? rawPlan.workerMax : '')
-    let lowModel = validateModel(rawLow, fb.lowModel)
-    const highModel = validateModel(rawHigh, fb.highModel)
-    let maxModel = validateModel(rawMax, fb.maxModel)
-
-    // Guard against obvious cost/tier inversion on worker escalation
-    if (role === 'worker' && lowModel && workerModel) {
-      const primaryMeta = inventory.modelIdMeta.get(workerModel)
-      const lowMeta = inventory.modelIdMeta.get(lowModel)
-      if (primaryMeta && lowMeta && (getTierRank(lowMeta.tier) > getTierRank(primaryMeta.tier) || lowMeta.baseRank >= primaryMeta.baseRank)) {
-        adjustments.push(`prevented lowModel inversion (${lowModel} > ${workerModel})`)
-        lowModel = fb.lowModel
-      }
-      if (lowModel === workerModel) lowModel = ''
-    }
-    if (role === 'worker' && maxModel && maxModel === workerModel) {
-      maxModel = ''
-    }
-    swarmRoleEscalation[role] = { lowModel, highModel, maxModel }
-  }
-
-  const rawFb = rawPlan.swarmQuotaFallback && typeof rawPlan.swarmQuotaFallback === 'object' ? rawPlan.swarmQuotaFallback : {}
-  const rawChain = Array.isArray(rawFb.fallbackChain)
-    ? rawFb.fallbackChain
-    : (Array.isArray(rawPlan.fallbackChain) ? rawPlan.fallbackChain : [])
-  const cleanedChain = []
-  const seenFb = new Set()
-  for (const item of rawChain) {
-    const valid = validateModel(item, '', { allowEmpty: true })
-    if (valid && !seenFb.has(valid) && cleanedChain.length < 6) {
-      seenFb.add(valid)
-      cleanedChain.push(valid)
+    const src = asObject(rawEfforts[role])
+    const roleModel = role === 'worker' ? workerModel : (swarmRoleModels[role] || workerModel)
+    swarmRoleEffort[role] = {
+      mode: src.mode === 'auto' || src.mode === 'fixed' ? src.mode : basePlan.swarmRoleEffort[role].mode,
+      ...resolveEffortBounds(src, metaOf(roleModel)?.supportedEfforts || [], asObject(currentConfig?.swarmRoleEffort?.[role])),
     }
   }
-  const finalChain = cleanedChain.length ? cleanedChain : basePlan.swarmQuotaFallback.fallbackChain
-  const validSoftActions = new Set(['none', 'downshift_effort', 'use_low_model'])
-  const softAction = validSoftActions.has(String(rawFb.softAction || '').toLowerCase())
-    ? String(rawFb.softAction).toLowerCase()
-    : basePlan.swarmQuotaFallback.softAction
-  const thresholdNum = Number(rawFb.threshold)
-  const threshold = Number.isFinite(thresholdNum) ? Math.round(Math.min(0.5, Math.max(0.05, thresholdNum)) * 1000) / 1000 : basePlan.swarmQuotaFallback.threshold
-  const softNum = Number(rawFb.softThreshold)
-  const softThreshold = Number.isFinite(softNum)
-    ? Math.round(Math.min(0.8, Math.max(threshold, softNum)) * 1000) / 1000
-    : basePlan.swarmQuotaFallback.softThreshold
 
-  const swarmQuotaFallback = {
-    enabled: rawFb.enabled !== false,
-    softThreshold,
-    softAction,
-    threshold,
-    fallbackModel: finalChain[0] || '',
-    fallbackChain: finalChain,
-    respectRoleEffort: rawFb.respectRoleEffort !== false,
-    roleFallbacks: basePlan.swarmQuotaFallback.roleFallbacks,
+  // Worker escalation: every rank check runs against the worker actually chosen above, not the baseline's worker
+  const workerMeta = metaOf(workerModel)
+  const rawEsc = asObject(asObject(rawPlan.swarmRoleEscalation).worker)
+  const baseEsc = basePlan.swarmRoleEscalation.worker
+  const isLowOk = id => id !== workerModel && isLighterThan(metaOf(id), workerMeta)
+  const isUpperOk = id => id !== workerModel && Boolean(metaOf(id) && workerMeta) && metaOf(id).baseRank >= workerMeta.baseRank
+  // An explicit "" means no switch; a missing or invalid value uses the fallback
+  const resolveEscalation = (val, fallback) => (val === undefined || val === null ? fallback : (resolveModelId(val) ?? fallback))
+
+  const safeLow = pickLighterWorkerModel(inventory, workerMeta)
+  let lowModel = resolveEscalation(rawEsc.lowModel ?? rawPlan.workerLow, safeLow)
+  if (lowModel && !isLowOk(lowModel)) {
+    if (lowModel !== workerModel) adjustments.push(`prevented lowModel inversion (${lowModel} >= ${workerModel})`)
+    lowModel = lowModel === workerModel ? '' : safeLow
+  }
+  let highModel = resolveEscalation(rawEsc.highModel ?? rawPlan.workerHigh, '')
+  if (highModel && !isUpperOk(highModel)) {
+    if (highModel !== workerModel) adjustments.push(`dropped highModel weaker than worker (${highModel} < ${workerModel})`)
+    highModel = ''
+  }
+  const safeMax = isUpperOk(baseEsc.maxModel) ? baseEsc.maxModel : ''
+  let maxModel = resolveEscalation(rawEsc.maxModel ?? rawPlan.workerMax, safeMax)
+  if (maxModel && !isUpperOk(maxModel)) {
+    if (maxModel !== workerModel) adjustments.push(`dropped maxModel weaker than worker (${maxModel} < ${workerModel})`)
+    maxModel = maxModel === workerModel ? '' : safeMax
   }
 
-  const rawClf = rawPlan.swarmRoleClassifier && typeof rawPlan.swarmRoleClassifier === 'object' ? rawPlan.swarmRoleClassifier : {}
-  const rawClfModel = rawClf.model !== undefined ? rawClf.model : rawPlan.classifierModel
-  const clfTimeout = Number(rawClf.timeoutMs)
-  const swarmRoleClassifier = {
-    enabled: rawClf.enabled !== false,
-    model: validateClassifierRef(rawClfModel, basePlan.swarmRoleClassifier.model),
-    timeoutMs: Number.isFinite(clfTimeout) ? Math.min(8000, Math.max(1000, Math.round(clfTimeout))) : basePlan.swarmRoleClassifier.timeoutMs,
-    overrideExplicitModel: typeof rawClf.overrideExplicitModel === 'boolean'
-      ? rawClf.overrideExplicitModel
-      : Boolean(currentConfig?.swarmRoleClassifier?.overrideExplicitModel),
+  const rawEscValues = [rawEsc.lowModel ?? rawPlan.workerLow, rawEsc.highModel ?? rawPlan.workerHigh, rawEsc.maxModel ?? rawPlan.workerMax]
+  if ([lowModel, highModel, maxModel].some((id, i) => id !== String(rawEscValues[i] ?? '').trim())) replaced.add('workerEscalation')
+
+  const rawFb = asObject(rawPlan.swarmQuotaFallback)
+  const rawChain = [rawFb.fallbackChain, rawPlan.fallbackChain].find(Array.isArray) || []
+  const cleanedChain = [...new Set(rawChain.map(resolveModelId).filter(Boolean))].slice(0, 6)
+  const fallbackChain = cleanedChain.length ? cleanedChain : basePlan.swarmQuotaFallback.fallbackChain
+  if (!cleanedChain.length) replaced.add('quotaFallback')
+
+  const resolveClassifierRef = val => {
+    const s = String(val ?? '').trim()
+    if (inventory.validThirdPartyRefs.has(s)) return s
+    const stripped = stripEffortSuffix(s)
+    const hits = s
+      ? inventory.thirdPartyModels.filter(m => m.model === s || m.model === stripped || m.variants.some(v => v.id === s))
+      : []
+    if (hits.length === 1) return hits[0].ref
+    if (s) adjustments.push(`dropped invalid classifier ref: ${s}`)
+    replaced.add('classifier')
+    return basePlan.swarmRoleClassifier.model
   }
 
-  const rawReasons = parsed?.reasons && typeof parsed.reasons === 'object' ? parsed.reasons : {}
-  const reasons = {
-    worker: String(rawReasons.worker || baseline.reasons.worker).trim(),
-    workerEscalation: String(rawReasons.workerEscalation || baseline.reasons.workerEscalation).trim(),
-    verifier: String(rawReasons.verifier || baseline.reasons.verifier).trim(),
-    researcher: String(rawReasons.researcher || baseline.reasons.researcher).trim(),
-    monitor: String(rawReasons.monitor || baseline.reasons.monitor).trim(),
-    narrator: String(rawReasons.narrator || baseline.reasons.narrator).trim(),
-    quotaFallback: String(rawReasons.quotaFallback || baseline.reasons.quotaFallback).trim(),
-    classifier: String(rawReasons.classifier || baseline.reasons.classifier).trim(),
-  }
-
-  const summary = String(parsed?.summary || baseline.summary).trim()
   const plan = {
     defaultSwarmWorkerModel: workerModel,
     swarmRoleModels,
     swarmRoleEffort,
-    swarmRoleEscalation,
-    swarmQuotaFallback,
-    swarmRoleClassifier,
-    ...(basePlan.swarmCustomRoles ? { swarmCustomRoles: basePlan.swarmCustomRoles } : {}),
+    swarmRoleEscalation: { worker: { lowModel, highModel, maxModel } },
+    swarmQuotaFallback: { fallbackModel: fallbackChain[0] || '', fallbackChain },
+    swarmRoleClassifier: { model: resolveClassifierRef(asObject(rawPlan.swarmRoleClassifier).model ?? rawPlan.classifierModel) },
   }
 
-  return { plan, reasons, summary, adjustments }
+  // A reason has to describe the final value: the evaluator's text for its own choices, the baseline's for baseline values
+  const rawReasons = asObject(parsed?.reasons)
+  const reasonFor = (key, pick) => {
+    if (rawReasons[key] && !replaced.has(key)) return String(rawReasons[key]).trim()
+    return JSON.stringify(pick(plan)) === JSON.stringify(pick(basePlan)) ? baseline.reasons[key] : ''
+  }
+  const reasons = {
+    worker: reasonFor('worker', p => p.defaultSwarmWorkerModel),
+    workerEscalation: reasonFor('workerEscalation', p => p.swarmRoleEscalation.worker),
+    verifier: reasonFor('verifier', p => p.swarmRoleModels.verifier),
+    researcher: reasonFor('researcher', p => p.swarmRoleModels.researcher),
+    monitor: reasonFor('monitor', p => p.swarmRoleModels.monitor),
+    narrator: reasonFor('narrator', p => p.swarmRoleModels.narrator),
+    quotaFallback: reasonFor('quotaFallback', p => p.swarmQuotaFallback.fallbackChain),
+    classifier: reasonFor('classifier', p => p.swarmRoleClassifier.model),
+  }
+
+  return { plan, reasons, summary: String(parsed?.summary || baseline.summary).trim(), adjustments }
 }
 
-async function runWithTimeout(taskFn, timeoutMs) {
+async function runWithTimeout(taskFn, timeoutMs, externalSignal) {
   const controller = new AbortController()
   let timer = null
-  const timeoutPromise = new Promise((_, reject) => {
+  let onAbort = null
+  const interrupted = new Promise((_, reject) => {
     timer = setTimeout(() => {
       controller.abort()
-      reject(new Error(`auto-assign timeout after ${timeoutMs}ms`))
+      reject(Object.assign(new Error(`auto-assign timeout after ${timeoutMs}ms`), { code: 'AUTO_ASSIGN_TIMEOUT' }))
     }, timeoutMs)
+    onAbort = () => {
+      controller.abort()
+      reject(Object.assign(new Error('auto-assign aborted'), { name: 'AbortError' }))
+    }
+    if (externalSignal?.aborted) onAbort()
+    else externalSignal?.addEventListener('abort', onAbort, { once: true })
   })
   try {
-    return await Promise.race([taskFn(controller.signal), timeoutPromise])
+    if (controller.signal.aborted) return await interrupted
+    return await Promise.race([taskFn(controller.signal), interrupted])
   } finally {
-    if (timer) clearTimeout(timer)
+    clearTimeout(timer)
+    externalSignal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -966,23 +1002,29 @@ export function resolveEvaluatorReasoning(requested, supportedEfforts = []) {
     : []
   const req = String(requested || '').trim().toLowerCase()
   if (req && req !== 'auto' && EFFORT_ORDER.includes(req)) {
-    if (allowed.length === 0 || allowed.includes(req)) return req
-    const reqIdx = EFFORT_ORDER.indexOf(req)
-    let closest = allowed[0]
-    let bestDist = Infinity
-    for (const candidate of allowed) {
-      const dist = Math.abs(EFFORT_ORDER.indexOf(candidate) - reqIdx)
-      if (dist < bestDist) {
-        bestDist = dist
-        closest = candidate
-      }
-    }
-    return closest
+    return allowed.length === 0 ? req : nearestEffort(req, allowed)
   }
   if (allowed.includes('low')) return 'low'
   if (allowed.includes('off')) return 'off'
   return allowed[0] || ''
 }
+
+// The console localizes fallbackReasonKey itself; this text is for logs and other API callers.
+function describeFallbackReason(key, args, locale) {
+  const isZh = String(locale || 'zh').toLowerCase().startsWith('zh')
+  const arg = args[0] ?? ''
+  switch (key) {
+    case 'no_evaluator': return isZh ? '没有健康可用的第三方评估模型' : 'no healthy third-party evaluator model'
+    case 'evaluator_not_found': return isZh ? `指定的评估模型不存在：${arg}` : `evaluator model not found: ${arg}`
+    case 'evaluator_cooling_down': return isZh ? `指定的评估模型正在冷却：${arg}` : `evaluator model is cooling down: ${arg}`
+    case 'timeout': return isZh ? `评估超时（${arg} 秒）` : `evaluation timed out (${arg}s)`
+    case 'invalid_output': return isZh ? '评估模型未返回有效方案' : 'evaluator returned no valid plan'
+    case 'request_failed': return isZh ? `评估请求失败：${arg}` : `evaluator request failed: ${arg}`
+    default: return ''
+  }
+}
+
+const abortedResult = () => ({ ok: false, aborted: true, error: 'aborted' })
 
 export async function generateSwarmAutoAssignment({
   evaluatorModel = 'auto',
@@ -998,8 +1040,10 @@ export async function generateSwarmAutoAssignment({
   fetchImpl,
   streamCompletionImpl = streamCompletion,
   timeoutMs = undefined,
+  signal = undefined,
   now = Date.now(),
 } = {}) {
+  if (signal?.aborted) return abortedResult()
   const startedAt = Date.now()
   const elapsed = () => Math.max(0, Date.now() - startedAt)
 
@@ -1010,19 +1054,20 @@ export async function generateSwarmAutoAssignment({
     healthStore,
     now,
   })
-  const baseline = buildHeuristicSwarmAssignment({ inventory, currentConfig, locale })
+  const baseline = buildHeuristicSwarmAssignment({ inventory, locale })
 
   const wantHeuristicOnly = String(evaluatorModel || '').trim().toLowerCase() === 'heuristic'
-  const picked = wantHeuristicOnly
-    ? null
-    : pickAutoAssignEvaluatorModel(resolvedProviders, {
-        preferredModel: evaluatorModel,
-        healthStore,
-        now,
-      })
+  const { picked, reasonKey, reasonArgs } = wantHeuristicOnly
+    ? { picked: null, reasonKey: '', reasonArgs: [] }
+    : resolveAutoAssignEvaluator(inventory, resolvedProviders, evaluatorModel)
 
   let method = 'heuristic'
-  let fallbackReason = ''
+  let fallbackReasonKey = ''
+  let fallbackReasonArgs = []
+  const fallBack = (key, ...args) => {
+    fallbackReasonKey = key
+    fallbackReasonArgs = args
+  }
   let finalResult = { ...baseline, adjustments: [] }
   const usedEvaluatorRef = picked?.ref || ''
   const usedEvaluatorLabel = picked?.label || ''
@@ -1030,8 +1075,9 @@ export async function generateSwarmAutoAssignment({
 
   if (!wantHeuristicOnly) {
     if (!picked?.target) {
-      fallbackReason = 'no available third-party evaluator model'
+      fallBack(reasonKey, ...reasonArgs)
     } else {
+      let timeoutSeconds = 0
       try {
         const evalEfforts = modelReasoningEfforts(picked.target, picked.target.model)
         const evalReasoning = resolveEvaluatorReasoning(evaluatorReasoning, evalEfforts)
@@ -1044,22 +1090,23 @@ export async function generateSwarmAutoAssignment({
           MAX_AUTO_ASSIGN_TIMEOUT_MS,
           Math.max(3000, Math.round(Number(timeoutMs) || defaultTimeoutForEffort)),
         )
+        timeoutSeconds = Math.round(effectiveTimeout / 1000)
         const maxOutTokens = (evalReasoning === 'high' || evalReasoning === 'xhigh' || evalReasoning === 'max')
           ? 2400
           : (evalReasoning === 'medium' ? 1400 : 700)
         const { system, user } = buildAutoAssignPrompts({ inventory, currentConfig, locale })
         const effectiveFetch = typeof fetchImpl === 'function' ? fetchImpl : fetch
 
-        const rawOutput = await runWithTimeout(signal => streamCompletionImpl({
+        const rawOutput = await runWithTimeout(upstreamSignal => streamCompletionImpl({
           ref: picked.target,
           system,
           messages: [{ role: 'user', content: user }],
           reasoning: evalReasoning,
           maxOutputTokens: maxOutTokens,
           fetchImpl: effectiveFetch,
-          signal,
+          signal: upstreamSignal,
           providers: resolvedProviders,
-        }), effectiveTimeout)
+        }), effectiveTimeout, signal)
 
         const parsed = parseJsonObjectFromLlm(rawOutput)
         const sanitized = parsed
@@ -1069,10 +1116,12 @@ export async function generateSwarmAutoAssignment({
           method = 'llm'
           finalResult = sanitized
         } else {
-          fallbackReason = 'invalid evaluator JSON output'
+          fallBack('invalid_output')
         }
       } catch (err) {
-        fallbackReason = String(err?.message || err || 'evaluator request failed').slice(0, 180)
+        if (signal?.aborted) return abortedResult()
+        if (err?.code === 'AUTO_ASSIGN_TIMEOUT') fallBack('timeout', timeoutSeconds)
+        else fallBack('request_failed', String(err?.message || err || 'unknown').slice(0, 180))
       }
     }
   }
@@ -1084,7 +1133,9 @@ export async function generateSwarmAutoAssignment({
     evaluatorLabel: usedEvaluatorLabel,
     evaluatorReasoning: usedEvaluatorReasoning,
     latencyMs: elapsed(),
-    fallbackReason,
+    fallbackReason: describeFallbackReason(fallbackReasonKey, fallbackReasonArgs, locale),
+    fallbackReasonKey,
+    fallbackReasonArgs,
     adjustments: finalResult.adjustments || [],
     inventory: {
       ...inventory.summary,

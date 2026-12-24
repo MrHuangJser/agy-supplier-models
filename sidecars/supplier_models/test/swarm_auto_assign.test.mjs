@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
   buildHeuristicSwarmAssignment,
@@ -7,10 +10,12 @@ import {
   generateSwarmAutoAssignment,
   inferModelCapabilityProfile,
   NATIVE_SWARM_CATALOG,
+  pickAutoAssignEvaluator,
   pickAutoAssignEvaluatorModel,
   resolveEvaluatorReasoning,
 } from '../swarm_auto_assign.mjs'
-import { renderSidePanel, runSwarmAutoAssign } from '../main.mjs'
+import { createSlotRegistry } from '../slot_registry.mjs'
+import { createAutoAssignRequests, renderSidePanel, runSwarmAutoAssign } from '../main.mjs'
 
 const SAMPLE_PROVIDERS = [
   {
@@ -353,6 +358,255 @@ describe('swarm_auto_assign.mjs', () => {
     assert.ok(opus46.baseRank > sonnet56.baseRank)
     assert.ok(sonnet56.baseRank > sonnet55.baseRank)
     assert.ok(sonnet55.baseRank > haiku55.baseRank)
+  })
+
+  const provider = (id, models, extra = {}) => ({
+    id, name: id.toUpperCase(), protocol: 'openai', baseUrl: `https://${id}.example/v1`, apiKey: 'sk-test',
+    models: Object.keys(models),
+    modelMeta: Object.fromEntries(Object.entries(models).map(([m, reasoningEfforts]) => [m, { reasoningEfforts }])),
+    ...extra,
+  })
+  const LMH = ['low', 'medium', 'high']
+  const evaluate = (output, options = {}) => generateSwarmAutoAssignment({
+    providers: SAMPLE_PROVIDERS,
+    healthStore: SAMPLE_HEALTH,
+    streamCompletionImpl: async () => (typeof output === 'string' ? output : JSON.stringify(output)),
+    ...options,
+  })
+
+  it('limits the plan to previewed fields for both heuristic and LLM results', async () => {
+    const currentConfig = {
+      swarmCustomRoles: [{ id: 'architect', label: 'Architect' }],
+      swarmQuotaFallback: { enabled: false, roleFallbacks: { worker: { model: 'm1' } } },
+      swarmRoleClassifier: { enabled: false },
+    }
+    const llm = await evaluate({
+      worker: 'gemini-helium-high',
+      swarmRoleEscalation: { verifier: { lowModel: 'gemini-4-hydrogen-low' } },
+      swarmQuotaFallback: { enabled: true, threshold: 0.5, softThreshold: 0.8, softAction: 'none', respectRoleEffort: false, roleFallbacks: {}, fallbackChain: ['codex/gpt-6.3-astra-high'] },
+      swarmRoleClassifier: { enabled: true, timeoutMs: 8000, overrideExplicitModel: true, model: 'prov_magpie::codex/gpt-6.3-astra' },
+      swarmCustomRoles: [],
+    }, { currentConfig })
+    const heuristic = await evaluate('', { currentConfig, evaluatorModel: 'heuristic' })
+    assert.equal(llm.method, 'llm')
+    assert.equal(heuristic.method, 'heuristic')
+    for (const { plan } of [llm, heuristic]) {
+      assert.deepEqual(Object.keys(plan).sort(), ['defaultSwarmWorkerModel', 'swarmQuotaFallback', 'swarmRoleClassifier', 'swarmRoleEffort', 'swarmRoleEscalation', 'swarmRoleModels'])
+      assert.deepEqual(Object.keys(plan.swarmRoleEscalation), ['worker'])
+      assert.deepEqual(Object.keys(plan.swarmQuotaFallback).sort(), ['fallbackChain', 'fallbackModel'])
+      assert.deepEqual(Object.keys(plan.swarmRoleClassifier), ['model'])
+      for (const entry of Object.values(plan.swarmRoleEffort)) assert.deepEqual(Object.keys(entry), ['mode'])
+    }
+  })
+
+  it('treats empty or model-free LLM output as invalid and falls back to the heuristic plan', async () => {
+    const baseline = await evaluate('', { evaluatorModel: 'heuristic' })
+    for (const output of [{}, { plan: {} }, [], 'not json', { summary: 'ok', reasons: { worker: 'x' } }, { worker: '', verifier: '' }, { worker: 'made/up', monitor: 'nope' }]) {
+      const res = await evaluate(output)
+      assert.equal(res.method, 'heuristic', JSON.stringify(output))
+      assert.equal(res.fallbackReasonKey, 'invalid_output')
+      assert.deepEqual(res.plan, baseline.plan)
+    }
+  })
+
+  it('fills roles missing from a partial LLM answer from the baseline, with matching reasons', async () => {
+    const baseline = await evaluate('', { evaluatorModel: 'heuristic' })
+    const res = await evaluate({
+      verifier: 'claude-opus-5-5-high', researcher: '', narrator: 'gemini-4-carbon-high',
+      reasons: { verifier: 'cross-family', narrator: 'Carbon narrates' },
+    })
+    assert.equal(res.method, 'llm')
+    assert.equal(res.plan.swarmRoleModels.verifier, 'claude-opus-5-5-high')
+    assert.equal(res.plan.defaultSwarmWorkerModel, baseline.plan.defaultSwarmWorkerModel)
+    for (const role of ['researcher', 'monitor', 'narrator']) {
+      assert.ok(res.plan.swarmRoleModels[role])
+      assert.equal(res.plan.swarmRoleModels[role], baseline.plan.swarmRoleModels[role])
+    }
+    assert.deepEqual(res.plan.swarmRoleClassifier, baseline.plan.swarmRoleClassifier)
+    assert.equal(res.reasons.verifier, 'cross-family')
+    assert.equal(res.reasons.narrator, baseline.reasons.narrator, 'a replaced choice must not keep the reason for the dropped model')
+  })
+
+  it('never puts a flagship on monitor/narrator while a lighter model exists in either pool', async () => {
+    for (const model of ['claude-opus-5-6', 'gpt-6.3-astra']) {
+      const providers = [provider('solo', { [model]: LMH })]
+      const heuristic = await evaluate('', { providers, healthStore: {}, evaluatorModel: 'heuristic' })
+      const llm = await evaluate({ worker: 'gemini-helium-high', monitor: `${model}-low`, narrator: 'gemini-4-carbon-low' }, { providers, healthStore: {} })
+      assert.equal(llm.method, 'llm')
+      for (const { plan } of [heuristic, llm]) {
+        assert.equal(plan.swarmRoleModels.monitor, 'gemini-4-hydrogen-low')
+        assert.equal(plan.swarmRoleModels.narrator, 'gemini-4-hydrogen-low')
+      }
+    }
+
+    // Nothing but flagships anywhere: the only case where one is acceptable
+    const inv = collectAvailableModelInventory({ providers: [provider('solo', { 'gpt-6.3-astra': LMH })], healthStore: {} })
+    inv.nativeFamilies = inv.nativeFamilies.filter(f => f.tier === 'flagship')
+    const { plan } = buildHeuristicSwarmAssignment({ inventory: inv })
+    assert.equal(plan.swarmRoleModels.monitor, 'gpt-6.3-astra-low')
+  })
+
+  it('checks worker escalation ranks against the worker actually chosen', async () => {
+    const flash = [provider('ds', { 'deepseek-v4.1-flash': LMH })]
+    const run = (output, providers = flash) => evaluate(output, { providers, healthStore: {} })
+
+    // Hydrogen-low (66): neither the inverted pick nor the Flash (72) replacement is lighter
+    const cleared = await run({ worker: 'gemini-4-hydrogen-low', workerLow: 'gemini-4-carbon-high' })
+    assert.equal(cleared.method, 'llm')
+    assert.equal(cleared.plan.swarmRoleEscalation.worker.lowModel, '')
+    const terra = await run({ worker: 'gemini-4-hydrogen-low', workerLow: 'gemini-4-carbon-high' }, [provider('oa', { 'gpt-6.1-terra': LMH })])
+    assert.equal(terra.plan.swarmRoleEscalation.worker.lowModel, '')
+    const lighter = await run({ worker: 'gemini-4-hydrogen-low', workerLow: 'gemini-4-carbon-high' }, [provider('cl', { 'claude-haiku-4-5': LMH })])
+    assert.equal(lighter.plan.swarmRoleEscalation.worker.lowModel, 'claude-haiku-4-5-low')
+
+    const inv = collectAvailableModelInventory({ providers: flash, healthStore: {} })
+    const rank = id => inv.modelIdMeta.get(id).baseRank
+    const ids = [...inv.validModelIds]
+    for (const worker of ids) {
+      for (const other of [undefined, ...ids]) {
+        const { plan } = await run({ worker, workerLow: other, workerHigh: other, workerMax: other })
+        const { lowModel, highModel, maxModel } = plan.swarmRoleEscalation.worker
+        const label = `worker=${worker} other=${other}`
+        if (lowModel) assert.ok(rank(lowModel) < rank(worker), `low ${lowModel} ${label}`)
+        if (highModel) assert.ok(rank(highModel) >= rank(worker), `high ${highModel} ${label}`)
+        if (maxModel) assert.ok(rank(maxModel) >= rank(worker), `max ${maxModel} ${label}`)
+      }
+    }
+  })
+
+  it('builds the same model IDs as the gateway slot registry when live entries are missing', async () => {
+    const providers = [
+      provider('prov-a', { 'gpt-6-terra': LMH, 'one-effort': ['high'], 'plain-model': [], 'claude-opus-5-5': LMH }),
+      provider('prov-b', { 'GPT-6-Terra': LMH, 'plain-model': [], 'only-b': ['off', 'low', 'max'] }),
+    ]
+    providers[1].modelMeta['only-b'].supportsThinking = false
+    const dir = mkdtempSync(join(tmpdir(), 'agy-auto-assign-'))
+    try {
+      const entries = createSlotRegistry({ storePath: join(dir, 'slots.json') })
+        .syncCatalog(providers, new Set(), new Set(NATIVE_SWARM_CATALOG.map(x => x.id)))
+      const inv = collectAvailableModelInventory({ providers, healthStore: {} })
+      const ours = inv.thirdPartyModels.flatMap(m => m.variants.map(v => `${m.ref} ${v.id} ${v.effort}`))
+      assert.deepEqual(ours, entries.map(e => `${e.ref} ${e.modelId} ${e.effort}`))
+      for (const id of ['gpt-6-terra--prov-a-low', 'GPT-6-Terra--prov-b-low', 'one-effort', 'plain-model--prov-b', 'only-b', 'claude-opus-5-5--prov-a-high']) {
+        assert.ok(inv.validModelIds.has(id), id)
+      }
+      assert.equal(inv.modelIdMeta.get('claude-opus-5-5-high').source, 'native')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // A cooling provider must not be reached through the healthy provider's identical model name
+    const healthStore = { 'prov-a::gpt-6-terra': { status: 'cooldown', cooldownUntil: Date.now() + 60_000 } }
+    const { plan } = await evaluate('', { providers, healthStore, evaluatorModel: 'heuristic' })
+    assert.equal(plan.swarmRoleModels.monitor, 'GPT-6-Terra--prov-b-low')
+  })
+
+  it('snaps evaluator effort bounds to the target model and leaves saved bounds alone otherwise', async () => {
+    const run = async (worker, swarmRoleEffort, currentConfig = {}) => {
+      const res = await evaluate({ plan: { defaultSwarmWorkerModel: worker, swarmRoleEffort } }, { currentConfig })
+      assert.equal(res.method, 'llm')
+      return res.plan.swarmRoleEffort
+    }
+    const bounds = async (worker, minEffort, maxEffort, current) => (await run(worker, { worker: { mode: 'auto', minEffort, maxEffort } }, { swarmRoleEffort: { worker: current } })).worker
+    assert.deepEqual(await bounds('gemini-4-hydrogen-high', 'low', 'max'), { mode: 'auto', minEffort: 'low', maxEffort: 'xhigh' })
+    assert.deepEqual(await bounds('gemini-4-carbon-high', 'max', 'low'), { mode: 'auto', minEffort: 'high', maxEffort: 'high' })
+    assert.deepEqual(await bounds('gemini-4-carbon-high', 'turbo', ''), { mode: 'auto' })
+    // A lone bound that contradicts the saved one is dropped instead of dragging the saved one along
+    assert.deepEqual(await bounds('gemini-4-carbon-high', 'high', '', { mode: 'auto', minEffort: '', maxEffort: 'low' }), { mode: 'auto' })
+    // Follow-main has no known model to validate against
+    const followMain = await evaluate({ worker: 'gemini-helium-high', verifier: '__follow_main__', swarmRoleEffort: { verifier: { mode: 'auto', maxEffort: 'max' } } })
+    assert.deepEqual(followMain.plan.swarmRoleEffort.verifier, { mode: 'auto' })
+  })
+
+  it('auto mode never calls a cooling or failing evaluator and falls back locally', async () => {
+    let calls = 0
+    const until = Date.now() + 60_000
+    const healthStore = Object.fromEntries(Object.keys(SAMPLE_HEALTH).map((ref, i) => [ref, i ? { status: 'cooldown', cooldownUntil: until } : { status: 'error', cooldownUntil: 0 }]))
+    assert.equal(pickAutoAssignEvaluatorModel(SAMPLE_PROVIDERS, { preferredModel: 'auto', healthStore }), null)
+    const res = await evaluate({}, { healthStore, streamCompletionImpl: async () => { calls++; return '{}' } })
+    assert.equal(calls, 0)
+    assert.equal(res.ok, true)
+    assert.equal(res.method, 'heuristic')
+    assert.equal(res.fallbackReasonKey, 'no_evaluator')
+    assert.ok(res.plan.defaultSwarmWorkerModel)
+  })
+
+  it('reports an unusable explicit evaluator instead of calling another provider', async () => {
+    let calls = 0
+    const streamCompletionImpl = async () => { calls++; return '{}' }
+    const unknown = await evaluate({}, { evaluatorModel: 'prov_gone::gpt-6.3-astra', locale: 'en', streamCompletionImpl })
+    assert.deepEqual([unknown.method, unknown.evaluatorModel, unknown.fallbackReasonKey, unknown.fallbackReasonArgs], ['heuristic', '', 'evaluator_not_found', ['prov_gone::gpt-6.3-astra']])
+    assert.equal(unknown.fallbackReason, 'evaluator model not found: prov_gone::gpt-6.3-astra')
+
+    const ref = 'prov_magpie::codex/gpt-6.3-astra'
+    const healthStore = { ...SAMPLE_HEALTH, [ref]: { status: 'cooldown', cooldownUntil: Date.now() + 60_000 } }
+    const cooling = await evaluate({}, { evaluatorModel: ref, healthStore, streamCompletionImpl })
+    assert.equal(cooling.fallbackReasonKey, 'evaluator_cooling_down')
+    assert.match(cooling.fallbackReason, /正在冷却/)
+
+    // A bare name served by two providers does not say which one the user meant
+    const twins = [provider('a', { 'gpt-6.3-astra': LMH }), provider('b', { 'gpt-6.3-astra': LMH })]
+    const ambiguous = await evaluate({}, { evaluatorModel: 'gpt-6.3-astra', providers: twins, healthStore: {}, streamCompletionImpl })
+    assert.equal(ambiguous.fallbackReasonKey, 'evaluator_not_found')
+    assert.equal(calls, 0)
+  })
+
+  it('takes the fastest healthy flagship, but ranks capability first below that tier', () => {
+    const c = (ref, tier, baseRank, ewmaMs, extra = {}) => ({ ref, tier, baseRank, ewmaMs, status: 'ok', ...extra })
+    const pick = list => pickAutoAssignEvaluator(list)?.ref
+    assert.equal(pick([c('astra63', 'flagship', 99, 20_000), c('astra62', 'flagship', 97, 200), c('flash', 'fast', 72, 50)]), 'astra62')
+    assert.equal(pick([c('sonnet', 'strong', 89, 9000), c('sol', 'strong', 85, 100)]), 'sonnet')
+    assert.equal(pick([c('cooling', 'flagship', 99, 1, { cooldownUntil: Date.now() + 60_000 }), c('flash', 'fast', 72, 50)]), 'flash')
+    assert.equal(pick([]), undefined)
+
+    const providers = [provider('oa', { 'gpt-6.3-astra': LMH, 'gpt-6.2-astra': LMH })]
+    const healthStore = { 'oa::gpt-6.3-astra': { status: 'ok', ewmaMs: 20_000 }, 'oa::gpt-6.2-astra': { status: 'ok', ewmaMs: 200 } }
+    assert.equal(pickAutoAssignEvaluatorModel(providers, { healthStore }).ref, 'oa::gpt-6.2-astra')
+  })
+
+  it('cancelling a request closes the upstream connection', async () => {
+    let onRequest
+    let onClosed
+    const requested = new Promise(resolve => { onRequest = resolve })
+    const closed = new Promise(resolve => { onClosed = resolve })
+    let upstreamCalls = 0
+    const server = http.createServer((req, res) => {
+      upstreamCalls++
+      res.on('close', onClosed)
+      req.resume()
+      onRequest()
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const providers = [provider('slow', { 'gpt-6.3-astra': LMH }, { baseUrl: `http://127.0.0.1:${server.address().port}/v1` })]
+      const requests = createAutoAssignRequests()
+      const options = { providers, healthStore: {} }
+      const pending = requests.start({ requestId: 'request-0001' }, options)
+      await requested
+      assert.deepEqual(requests.cancel({ requestId: 'request-0001' }), { ok: true, cancelled: true })
+      assert.deepEqual(await pending, { ok: false, aborted: true, error: 'aborted' })
+      await closed
+
+      // A cancel that overtakes its own start request still wins
+      assert.deepEqual(requests.cancel({ requestId: 'request-0002' }), { ok: true, cancelled: false })
+      assert.equal((await requests.start({ requestId: 'request-0002' }, options)).aborted, true)
+      assert.equal(upstreamCalls, 1)
+      assert.equal(requests.cancel({ requestId: '../x' }).ok, false)
+    } finally {
+      server.closeAllConnections()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('reports a timeout with its own reason key and aborts the evaluator', async () => {
+    let upstreamSignal
+    const res = await evaluate({}, {
+      timeoutMs: 3000,
+      streamCompletionImpl: ({ signal }) => { upstreamSignal = signal; return new Promise(() => {}) },
+    })
+    assert.equal(res.method, 'heuristic')
+    assert.deepEqual([res.fallbackReasonKey, res.fallbackReasonArgs], ['timeout', [3]])
+    assert.equal(upstreamSignal.aborted, true)
   })
 
   it('keeps plugin.json and sidecar package.json versions synchronized', () => {
