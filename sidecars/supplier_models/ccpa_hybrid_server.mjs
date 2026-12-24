@@ -27,6 +27,18 @@ import {
 } from './model_metadata_catalog.mjs'
 import { findModel, loadCatalog, resolveModelRef } from './provider.mjs'
 import { createSlotRegistry, parseModelEnumValue, SLOT_MAX, SLOT_MIN } from './slot_registry.mjs'
+import {
+  DEFAULT_SWARM_QUOTA_FALLBACK,
+  DEFAULT_SWARM_ROLE_ESCALATION,
+  inferQuotaPoolForBucket,
+  inferQuotaPoolForModel,
+  mergeSwarmQuotaFallback,
+  normalizeSwarmCustomRoles,
+  normalizeSwarmQuotaFallback,
+  normalizeSwarmRoleEscalation,
+  reconcileQuotaWithBuckets,
+  stripEffortSuffix,
+} from './swarm_role_classifier.mjs'
 
 export const DEFAULT_HYBRID_PORT = 50110
 export const DEFAULT_HYBRID_CONFIG_PATH = join(
@@ -37,6 +49,32 @@ export const DEFAULT_HYBRID_CONFIG_PATH = join(
   'agy-supplier-models',
   'hybrid-config.json',
 )
+
+const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const VALID_EFFORTS = new Set(EFFORT_ORDER)
+const SWARM_ROLES = ['worker', 'verifier', 'researcher', 'monitor', 'narrator']
+const NATIVE_QUOTA_STALE_MS = 60 * 60 * 1000
+const NATIVE_QUOTA_WRITE_INTERVAL_MS = 15 * 1000
+
+const DEFAULT_SWARM_ROLE_EFFORT = Object.freeze({
+  worker: Object.freeze({ mode: 'auto', minEffort: '', maxEffort: '' }),
+  verifier: Object.freeze({ mode: 'auto', minEffort: '', maxEffort: '' }),
+  researcher: Object.freeze({ mode: 'auto', minEffort: '', maxEffort: '' }),
+  monitor: Object.freeze({ mode: 'fixed', minEffort: '', maxEffort: '' }),
+  narrator: Object.freeze({ mode: 'fixed', minEffort: '', maxEffort: '' }),
+})
+
+export function resolveNativeQuotaCachePath(dataDir) {
+  const explicit = typeof dataDir === 'string' ? dataDir.trim() : ''
+  if (explicit) return join(explicit, 'native-quota-cache.json')
+  const envDataDir = String(process.env.AGY_SUPPLIER_DATA_DIR || '').trim()
+  if (envDataDir) return join(envDataDir, 'native-quota-cache.json')
+  const envCfg = String(process.env.AGY_SUPPLIER_HYBRID_CONFIG || '').trim()
+  if (envCfg) {
+    try { return join(dirname(envCfg), 'native-quota-cache.json') } catch {}
+  }
+  return join(dirname(DEFAULT_HYBRID_CONFIG_PATH), 'native-quota-cache.json')
+}
 
 const DEFAULT_SHARED_STORE = join(
   homedir(),
@@ -62,6 +100,10 @@ export const DEFAULT_HYBRID_CONFIG = Object.freeze({
   swarmSuggestedRefs: Object.freeze([]),
   defaultSwarmWorkerModel: '',
   swarmRoleModels: Object.freeze({ verifier: '', researcher: '', monitor: '', narrator: '' }),
+  swarmCustomRoles: Object.freeze([]),
+  swarmRoleEffort: DEFAULT_SWARM_ROLE_EFFORT,
+  swarmRoleEscalation: DEFAULT_SWARM_ROLE_ESCALATION,
+  swarmQuotaFallback: DEFAULT_SWARM_QUOTA_FALLBACK,
   swarmRoleClassifier: Object.freeze({
     enabled: true,
     model: '',
@@ -126,6 +168,64 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+function normalizeEffortBound(value) {
+  const s = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return VALID_EFFORTS.has(s) ? s : ''
+}
+
+function normalizeRoleEffortEntry(raw, fallback) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const rawMode = typeof input.mode === 'string' ? input.mode.trim().toLowerCase() : ''
+  const mode = rawMode === 'auto' || rawMode === 'fixed' ? rawMode : fallback.mode
+  let minEffort = normalizeEffortBound(input.minEffort)
+  let maxEffort = normalizeEffortBound(input.maxEffort)
+  if (minEffort && maxEffort && EFFORT_ORDER.indexOf(minEffort) > EFFORT_ORDER.indexOf(maxEffort)) {
+    maxEffort = minEffort
+  }
+  return { mode, minEffort, maxEffort }
+}
+
+function normalizeSwarmRoleEffort(raw) {
+  const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = {}
+  for (const role of SWARM_ROLES) {
+    out[role] = normalizeRoleEffortEntry(input[role], DEFAULT_SWARM_ROLE_EFFORT[role])
+  }
+  return out
+}
+
+function mergeSwarmRoleEffort(base, patch) {
+  const safeBase = base && typeof base === 'object' && !Array.isArray(base) ? base : {}
+  const safePatch = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  const out = {}
+  for (const role of SWARM_ROLES) {
+    const b = safeBase[role] && typeof safeBase[role] === 'object' && !Array.isArray(safeBase[role])
+      ? safeBase[role]
+      : DEFAULT_SWARM_ROLE_EFFORT[role]
+    const p = safePatch[role] && typeof safePatch[role] === 'object' && !Array.isArray(safePatch[role])
+      ? safePatch[role]
+      : {}
+    out[role] = { ...b, ...p }
+  }
+  return out
+}
+
+function mergeSwarmRoleEscalation(base, patch) {
+  const safeBase = base && typeof base === 'object' && !Array.isArray(base) ? base : {}
+  const safePatch = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  const out = {}
+  for (const role of SWARM_ROLES) {
+    const b = safeBase[role] && typeof safeBase[role] === 'object' && !Array.isArray(safeBase[role])
+      ? safeBase[role]
+      : DEFAULT_SWARM_ROLE_ESCALATION[role]
+    const p = safePatch[role] && typeof safePatch[role] === 'object' && !Array.isArray(safePatch[role])
+      ? safePatch[role]
+      : {}
+    out[role] = { ...b, ...p }
+  }
+  return out
+}
+
 function normalizeHybridConfig(raw = {}) {
   const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const rawPort = Number(input.port)
@@ -188,6 +288,10 @@ function normalizeHybridConfig(raw = {}) {
       monitor: typeof rawSwarmRoles.monitor === 'string' ? rawSwarmRoles.monitor.trim() : '',
       narrator: typeof rawSwarmRoles.narrator === 'string' ? rawSwarmRoles.narrator.trim() : '',
     },
+    swarmCustomRoles: normalizeSwarmCustomRoles(input.swarmCustomRoles),
+    swarmRoleEffort: normalizeSwarmRoleEffort(input.swarmRoleEffort),
+    swarmRoleEscalation: normalizeSwarmRoleEscalation(input.swarmRoleEscalation),
+    swarmQuotaFallback: normalizeSwarmQuotaFallback(input.swarmQuotaFallback),
     swarmRoleClassifier: {
       enabled: rawSwarmClassifier.enabled !== undefined
         ? Boolean(rawSwarmClassifier.enabled)
@@ -225,6 +329,10 @@ export function saveHybridConfig(patch, configPath = process.env.AGY_SUPPLIER_HY
       ...current.swarmRoleModels,
       ...(incoming.swarmRoleModels && typeof incoming.swarmRoleModels === 'object' ? incoming.swarmRoleModels : {}),
     },
+    swarmCustomRoles: incoming.swarmCustomRoles !== undefined ? incoming.swarmCustomRoles : current.swarmCustomRoles,
+    swarmRoleEffort: mergeSwarmRoleEffort(current.swarmRoleEffort, incoming.swarmRoleEffort),
+    swarmRoleEscalation: mergeSwarmRoleEscalation(current.swarmRoleEscalation, incoming.swarmRoleEscalation),
+    swarmQuotaFallback: mergeSwarmQuotaFallback(current.swarmQuotaFallback, incoming.swarmQuotaFallback),
     swarmRoleClassifier: {
       ...current.swarmRoleClassifier,
       ...(incoming.swarmRoleClassifier && typeof incoming.swarmRoleClassifier === 'object' && !Array.isArray(incoming.swarmRoleClassifier)
@@ -959,6 +1067,7 @@ export function createCcpaHybridServer(options = {}) {
   const localStore = options.localStore || defaultLocalConfigPath()
   const sharedStore = options.sharedStore || process.env.AGY_SUPPLIER_SHARED_STORE || DEFAULT_SHARED_STORE
   const healthStorePath = options.healthStorePath || defaultHealthStore()
+  const nativeQuotaCachePath = options.nativeQuotaCachePath || join(dirname(configPath), 'native-quota-cache.json')
   const probeTtlMs = Number.isFinite(options.probeTtlMs) ? options.probeTtlMs : 5_000
   const fetchImpl = options.fetchImpl
   const injectedCodec = options.codec || null
@@ -1004,6 +1113,10 @@ export function createCcpaHybridServer(options = {}) {
         ...disk.tieredModelIds,
         ...(configOverrides.tieredModelIds || {}),
       },
+      swarmCustomRoles: configOverrides.swarmCustomRoles !== undefined ? configOverrides.swarmCustomRoles : disk.swarmCustomRoles,
+      swarmRoleEffort: mergeSwarmRoleEffort(disk.swarmRoleEffort, configOverrides.swarmRoleEffort),
+      swarmRoleEscalation: mergeSwarmRoleEscalation(disk.swarmRoleEscalation, configOverrides.swarmRoleEscalation),
+      swarmQuotaFallback: mergeSwarmQuotaFallback(disk.swarmQuotaFallback, configOverrides.swarmQuotaFallback),
       swarmRoleClassifier: {
         ...disk.swarmRoleClassifier,
         ...(configOverrides.swarmRoleClassifier && typeof configOverrides.swarmRoleClassifier === 'object' && !Array.isArray(configOverrides.swarmRoleClassifier)
@@ -1029,6 +1142,559 @@ export function createCcpaHybridServer(options = {}) {
   let watchers = []
   let watchTimer = null
   let metadataRefreshPromise = null
+
+  function isInternalNativeModelId(id) {
+    const s = String(id || '').trim().toLowerCase()
+    if (!s) return false
+    return /^tab_/.test(s)
+      || /-sonar$/.test(s)
+      || /-tiered$/.test(s)
+      || /-worker-agy$/.test(s)
+      || /-image$/.test(s)
+  }
+
+  function loadInitialNativeQuotaCache() {
+    try {
+      const parsed = JSON.parse(readFileSync(nativeQuotaCachePath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return {
+          version: 1,
+          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+          models: parsed.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)
+            ? { ...parsed.models }
+            : {},
+          groupedModels: parsed.groupedModels && typeof parsed.groupedModels === 'object' && !Array.isArray(parsed.groupedModels)
+            ? { ...parsed.groupedModels }
+            : {},
+          buckets: Array.isArray(parsed.buckets) ? parsed.buckets.filter(b => b && typeof b === 'object') : [],
+          recommendedModelIds: Array.isArray(parsed.recommendedModelIds)
+            ? [...new Set(parsed.recommendedModelIds.map(id => String(id || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b))
+            : [],
+        }
+      }
+    } catch {}
+    return { version: 1, updatedAt: '', models: {}, groupedModels: {}, buckets: [], recommendedModelIds: [] }
+  }
+
+  let nativeQuotaCache = loadInitialNativeQuotaCache()
+  let lastNativeQuotaFingerprint = ''
+  let lastNativeQuotaWriteAt = 0
+
+  function persistNativeQuotaCache(force = false) {
+    try {
+      const fingerprint = JSON.stringify({
+        models: nativeQuotaCache.models,
+        groupedModels: nativeQuotaCache.groupedModels,
+        buckets: nativeQuotaCache.buckets,
+        recommendedModelIds: nativeQuotaCache.recommendedModelIds,
+      })
+      const now = Date.now()
+      const changed = fingerprint !== lastNativeQuotaFingerprint
+      if (!force && !changed && now - lastNativeQuotaWriteAt < NATIVE_QUOTA_WRITE_INTERVAL_MS) {
+        return
+      }
+      nativeQuotaCache.updatedAt = new Date(now).toISOString()
+      writeJsonAtomic(nativeQuotaCachePath, nativeQuotaCache)
+      lastNativeQuotaFingerprint = fingerprint
+      lastNativeQuotaWriteAt = now
+    } catch {}
+  }
+
+  function recordNativeModelsFromFetch(parsed, isInjectedKey, knownSupplierIds) {
+    try {
+      const shouldSkip = key => !key || typeof key !== 'string' || isInjectedKey(key) || knownSupplierIds.has(key)
+      let touched = false
+
+      if (parsed?.models && typeof parsed.models === 'object' && !Array.isArray(parsed.models)) {
+        for (const [modelId, details] of Object.entries(parsed.models)) {
+          if (shouldSkip(modelId) || !details || typeof details !== 'object') continue
+          const prev = nativeQuotaCache.models[modelId] && typeof nativeQuotaCache.models[modelId] === 'object'
+            ? nativeQuotaCache.models[modelId]
+            : {}
+          const quotaInfo = details.quotaInfo && typeof details.quotaInfo === 'object' ? details.quotaInfo : null
+          const next = { ...prev }
+          if (quotaInfo && typeof quotaInfo.remainingFraction === 'number' && Number.isFinite(quotaInfo.remainingFraction)) {
+            next.remainingFraction = quotaInfo.remainingFraction
+          } else if (typeof next.remainingFraction !== 'number') {
+            next.remainingFraction = null
+          }
+          if (quotaInfo && typeof quotaInfo.resetTime === 'string') {
+            next.resetTime = quotaInfo.resetTime
+          } else if (typeof next.resetTime !== 'string') {
+            next.resetTime = ''
+          }
+          next.displayName = typeof details.displayName === 'string' && details.displayName.trim()
+            ? details.displayName.trim()
+            : (typeof prev.displayName === 'string' ? prev.displayName : '')
+          next.modelProvider = typeof details.modelProvider === 'string' && details.modelProvider.trim()
+            ? details.modelProvider.trim()
+            : (typeof prev.modelProvider === 'string' ? prev.modelProvider : '')
+          next.isInternal = Boolean(details.isInternal)
+          next.disabled = Boolean(details.disabled)
+          nativeQuotaCache.models[modelId] = next
+          touched = true
+        }
+      }
+
+      if (parsed?.groupedModels && typeof parsed.groupedModels === 'object' && !Array.isArray(parsed.groupedModels)) {
+        for (const [baseModelId, group] of Object.entries(parsed.groupedModels)) {
+          if (shouldSkip(baseModelId) || !group || typeof group !== 'object') continue
+          const prevGroup = nativeQuotaCache.groupedModels[baseModelId] && typeof nativeQuotaCache.groupedModels[baseModelId] === 'object'
+            ? nativeQuotaCache.groupedModels[baseModelId]
+            : {}
+          const rawLevels = Array.isArray(group.supportedThinkingLevels) ? group.supportedThinkingLevels : []
+          const suffixSet = new Set()
+          for (const lv of rawLevels) {
+            const rawSuffix = typeof lv === 'string' ? lv : lv?.thinkingSuffix
+            const norm = normalizeEffortBound(rawSuffix)
+            if (norm) suffixSet.add(norm)
+          }
+          const supportedThinkingLevels = EFFORT_ORDER.filter(e => suffixSet.has(e))
+          const defaultThinkingSuffix = normalizeEffortBound(group.defaultThinkingSuffix)
+          nativeQuotaCache.groupedModels[baseModelId] = {
+            displayName: typeof group.displayName === 'string' && group.displayName.trim()
+              ? group.displayName.trim()
+              : (typeof prevGroup.displayName === 'string' ? prevGroup.displayName : ''),
+            supportedThinkingLevels,
+            defaultThinkingSuffix,
+          }
+          touched = true
+        }
+      }
+
+      if (Array.isArray(parsed?.agentModelSorts)) {
+        const recSort = parsed.agentModelSorts.find(
+          s => s && typeof s === 'object' && /^recommended$/i.test(String(s.displayName || '').trim()),
+        )
+        const rawRecIds = Array.isArray(recSort?.groups?.[0]?.modelIds) ? recSort.groups[0].modelIds : null
+        if (rawRecIds) {
+          const nextRecIds = [...new Set(
+            rawRecIds
+              .map(id => (typeof id === 'string' ? id.trim() : ''))
+              .filter(id => id && !shouldSkip(id)),
+          )].sort((a, b) => a.localeCompare(b))
+          if (JSON.stringify(nextRecIds) !== JSON.stringify(nativeQuotaCache.recommendedModelIds || [])) {
+            nativeQuotaCache.recommendedModelIds = nextRecIds
+            touched = true
+          }
+        }
+      }
+
+      if (touched) {
+        persistNativeQuotaCache(false)
+      }
+    } catch {}
+  }
+
+  function normalizeQuotaBucket(bucket, groupName = '') {
+    if (!bucket || typeof bucket !== 'object') return null
+    const bucketId = String(bucket.bucketId || bucket.id || bucket.modelId || bucket.model || '').trim()
+    const displayName = String(bucket.displayName || bucket.name || bucket.modelId || bucket.model || bucketId).trim()
+    const windowVal = String(bucket.window || bucket.quotaWindow || bucket.period || '').trim()
+    const remainingFraction = typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)
+      ? bucket.remainingFraction
+      : null
+    const remainingAmount = typeof bucket.remainingAmount === 'number' && Number.isFinite(bucket.remainingAmount)
+      ? bucket.remainingAmount
+      : (typeof bucket.remainingAmount === 'string' && bucket.remainingAmount.trim() !== '' && Number.isFinite(Number(bucket.remainingAmount))
+        ? Number(bucket.remainingAmount)
+        : null)
+    const resetTime = typeof bucket.resetTime === 'string' ? bucket.resetTime.trim() : ''
+    const disabled = Boolean(bucket.disabled)
+    return {
+      groupName: String(groupName || bucket.groupName || '').trim(),
+      bucketId,
+      displayName,
+      window: windowVal,
+      remainingFraction,
+      remainingAmount,
+      resetTime,
+      disabled,
+    }
+  }
+
+  function recordNativeQuotaSummary(parsed, knownSupplierIds) {
+    try {
+      const isInjectedKey = key => !key || typeof key !== 'string' || key.startsWith('supplier::')
+        || lastInjectedModelIds.has(key) || lastInjectedBaseIds.has(key) || knownSupplierIds.has(key)
+      let touched = false
+
+      if (parsed?.modelAvailabilities && typeof parsed.modelAvailabilities === 'object' && !Array.isArray(parsed.modelAvailabilities)) {
+        for (const [modelId, info] of Object.entries(parsed.modelAvailabilities)) {
+          if (isInjectedKey(modelId) || !info || typeof info !== 'object') continue
+          const prev = nativeQuotaCache.models[modelId] && typeof nativeQuotaCache.models[modelId] === 'object'
+            ? nativeQuotaCache.models[modelId]
+            : {}
+          const state = typeof info.state === 'string' ? info.state.trim() : ''
+          const explanation = typeof info.explanation === 'string'
+            ? info.explanation.trim()
+            : (typeof prev.explanation === 'string' ? prev.explanation : '')
+          const next = {
+            ...prev,
+            available: state ? state === 'MODEL_AVAILABILITY_STATE_OPERATIONAL' : (prev.available !== false),
+            state,
+            explanation,
+          }
+          if (typeof next.remainingFraction !== 'number') next.remainingFraction = null
+          if (typeof next.resetTime !== 'string') next.resetTime = ''
+          if (typeof next.disabled !== 'boolean') next.disabled = false
+          nativeQuotaCache.models[modelId] = next
+          touched = true
+        }
+      }
+
+      const rawBucketsToApplyToModels = []
+      const normalizedBuckets = []
+      const seenBucketKeys = new Set()
+      let hasBucketPayload = false
+
+      const pushNormalizedBucket = (bucket, groupName) => {
+        const norm = normalizeQuotaBucket(bucket, groupName)
+        if (!norm) return
+        const modelKey = String(bucket.modelId || bucket.model || '').trim()
+        if (modelKey && isInjectedKey(modelKey)) return
+        const dedupKey = `${norm.groupName}|${norm.bucketId}|${norm.displayName}|${norm.window}`
+        if (seenBucketKeys.has(dedupKey)) return
+        seenBucketKeys.add(dedupKey)
+        normalizedBuckets.push(norm)
+      }
+
+      if (Array.isArray(parsed?.groups)) {
+        hasBucketPayload = true
+        for (const group of parsed.groups) {
+          if (!group || typeof group !== 'object') continue
+          const groupName = typeof group.displayName === 'string' ? group.displayName.trim() : ''
+          if (Array.isArray(group.buckets)) {
+            for (const bucket of group.buckets) {
+              if (!bucket || typeof bucket !== 'object') continue
+              pushNormalizedBucket(bucket, groupName)
+              rawBucketsToApplyToModels.push(bucket)
+            }
+          }
+        }
+      }
+
+      for (const buckets of [parsed?.buckets, parsed?.quotaBuckets]) {
+        if (!Array.isArray(buckets)) continue
+        hasBucketPayload = true
+        for (const bucket of buckets) {
+          if (!bucket || typeof bucket !== 'object') continue
+          pushNormalizedBucket(bucket, '')
+          rawBucketsToApplyToModels.push(bucket)
+        }
+      }
+
+      for (const bucket of rawBucketsToApplyToModels) {
+        const modelId = String(bucket.modelId || bucket.model || '').trim()
+        if (isInjectedKey(modelId)) continue
+        const prev = nativeQuotaCache.models[modelId] && typeof nativeQuotaCache.models[modelId] === 'object'
+          ? nativeQuotaCache.models[modelId]
+          : {}
+        const next = { ...prev }
+        let bucketTouched = false
+        if (typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)) {
+          next.remainingFraction = bucket.remainingFraction
+          bucketTouched = true
+        }
+        if (typeof bucket.resetTime === 'string' && bucket.resetTime.trim()) {
+          next.resetTime = bucket.resetTime.trim()
+          bucketTouched = true
+        }
+        if (bucketTouched) {
+          nativeQuotaCache.models[modelId] = next
+          touched = true
+        }
+      }
+
+      if (hasBucketPayload) {
+        const prevJson = JSON.stringify(nativeQuotaCache.buckets || [])
+        const nextJson = JSON.stringify(normalizedBuckets)
+        if (prevJson !== nextJson) {
+          nativeQuotaCache.buckets = normalizedBuckets
+          touched = true
+        }
+      }
+
+      if (touched) {
+        persistNativeQuotaCache(false)
+      }
+    } catch {}
+  }
+
+  function stripDisplayEffortSuffix(name) {
+    const raw = String(name || '').trim()
+    if (!raw) return ''
+    return raw
+      .replace(/\s*\((?:off|minimal|low|medium|high|extra\s+high|xhigh|max)\)\s*$/i, '')
+      .replace(/\s+(?:extra\s+high|xhigh|minimal|medium|high|low|max|off)\s*$/i, '')
+      .trim()
+  }
+
+  function stateSeverity(state) {
+    const s = String(state || '').trim().toUpperCase()
+    if (!s) return 0
+    if (s.includes('EXHAUSTED')) return 4
+    if (s.includes('CONGESTED')) return 3
+    if (s.includes('HIGH_TRAFFIC')) return 2
+    if (s.includes('OPERATIONAL')) return 1
+    return 3
+  }
+
+  function getNativeQuotaSummary() {
+    const modelsObj = nativeQuotaCache.models && typeof nativeQuotaCache.models === 'object'
+      ? nativeQuotaCache.models
+      : {}
+    const groupedObj = nativeQuotaCache.groupedModels && typeof nativeQuotaCache.groupedModels === 'object'
+      ? nativeQuotaCache.groupedModels
+      : {}
+    const now = Date.now()
+    const threshold = cfg.swarmQuotaFallback?.threshold ?? DEFAULT_SWARM_QUOTA_FALLBACK.threshold
+    const updatedMs = nativeQuotaCache.updatedAt ? Date.parse(nativeQuotaCache.updatedAt) : NaN
+    const cacheIsFresh = Number.isFinite(updatedMs) && (now - updatedMs <= NATIVE_QUOTA_STALE_MS)
+    const isExcludedNativeId = id => !id || id.startsWith('supplier::')
+      || lastInjectedModelIds.has(id) || lastInjectedBaseIds.has(id)
+
+    const rawBuckets = Array.isArray(nativeQuotaCache.buckets) ? nativeQuotaCache.buckets : []
+    const buckets = rawBuckets.map(b => {
+      const rt = typeof b.resetTime === 'string' ? b.resetTime : ''
+      const rMs = rt ? Date.parse(rt) : NaN
+      return {
+        ...b,
+        resetPassed: Number.isFinite(rMs) && rMs <= now,
+      }
+    })
+
+    const lowQuotaModels = []
+    const byModelId = {}
+    const groupMap = new Map()
+    let nativeModelCount = 0
+
+    for (const [modelId, entry] of Object.entries(modelsObj)) {
+      if (isExcludedNativeId(modelId) || !entry || typeof entry !== 'object') continue
+      nativeModelCount += 1
+      const reconciled = reconcileQuotaWithBuckets(modelId, entry, buckets, now)
+      const resetTime = typeof reconciled.resetTime === 'string' ? reconciled.resetTime : ''
+      const resetMs = resetTime ? Date.parse(resetTime) : NaN
+      const hasFutureReset = Number.isFinite(resetMs) && resetMs > now
+      const hasPastReset = !reconciled.overriddenByBucket && Number.isFinite(resetMs) && resetMs <= now
+      const remaining = typeof reconciled.remainingFraction === 'number' && Number.isFinite(reconciled.remainingFraction)
+        ? reconciled.remainingFraction
+        : null
+      const bindingWindow = reconciled.bindingWindow || ''
+      const pool = reconciled.pool || ''
+      const available = entry.available !== false
+      const state = typeof entry.state === 'string' ? entry.state : ''
+      const displayName = typeof entry.displayName === 'string' && entry.displayName.trim()
+        ? entry.displayName.trim()
+        : modelId
+      const disabled = Boolean(entry.disabled)
+
+      byModelId[modelId] = {
+        displayName,
+        remainingFraction: remaining,
+        resetTime,
+        resetPassed: hasPastReset,
+        available,
+        state,
+        bindingWindow,
+        pool,
+      }
+
+      if (!hasPastReset && (cacheIsFresh || hasFutureReset || reconciled.overriddenByBucket)) {
+        const unavailable = !available
+        if (unavailable || (remaining !== null && remaining <= threshold)) {
+          lowQuotaModels.push({
+            modelId,
+            displayName,
+            remainingFraction: remaining,
+            resetTime,
+            state,
+            ...(bindingWindow ? { bindingWindow } : {}),
+            ...(pool ? { pool } : {}),
+            ...(unavailable ? { available: false } : {}),
+          })
+        }
+      }
+
+      const strippedId = stripEffortSuffix(modelId)
+      const baseModelId = groupedObj[modelId]
+        ? modelId
+        : (groupedObj[strippedId] ? strippedId : (strippedId || modelId))
+      if (!groupMap.has(baseModelId)) {
+        groupMap.set(baseModelId, {
+          baseModelId,
+          displayName: '',
+          variants: [],
+        })
+      }
+      groupMap.get(baseModelId).variants.push({
+        modelId,
+        displayName: typeof entry.displayName === 'string' ? entry.displayName.trim() : '',
+        remainingFraction: remaining,
+        resetTime,
+        resetMs,
+        hasFutureReset,
+        hasPastReset,
+        available,
+        state,
+        disabled,
+        bindingWindow,
+        pool,
+        isInternal: Boolean(entry.isInternal),
+      })
+    }
+
+    lowQuotaModels.sort((a, b) => {
+      const av = typeof a.remainingFraction === 'number' ? a.remainingFraction : -1
+      const bv = typeof b.remainingFraction === 'number' ? b.remainingFraction : -1
+      if (av !== bv) return av - bv
+      return a.modelId.localeCompare(b.modelId)
+    })
+
+    const recSet = new Set(Array.isArray(nativeQuotaCache.recommendedModelIds) ? nativeQuotaCache.recommendedModelIds : [])
+    const hasRecList = recSet.size > 0
+    const models = []
+    for (const [baseModelId, grp] of groupMap.entries()) {
+      const groupMeta = groupedObj[baseModelId] && typeof groupedObj[baseModelId] === 'object'
+        ? groupedObj[baseModelId]
+        : null
+      const modelIds = grp.variants.map(v => v.modelId).sort((a, b) => a.localeCompare(b))
+      const effortSet = new Set(Array.isArray(groupMeta?.supportedThinkingLevels) ? groupMeta.supportedThinkingLevels : [])
+      if (effortSet.size === 0) {
+        for (const v of grp.variants) {
+          const suffix = v.modelId.startsWith(`${baseModelId}-`) ? v.modelId.slice(baseModelId.length + 1).toLowerCase() : ''
+          if (VALID_EFFORTS.has(suffix)) effortSet.add(suffix)
+        }
+      }
+      const supportedEfforts = EFFORT_ORDER.filter(e => effortSet.has(e))
+      const activeVariants = grp.variants.some(v => !v.disabled)
+        ? grp.variants.filter(v => !v.disabled)
+        : grp.variants
+      const finiteRem = activeVariants
+        .map(v => v.remainingFraction)
+        .filter(n => typeof n === 'number' && Number.isFinite(n))
+      const remainingFraction = finiteRem.length > 0 ? Math.min(...finiteRem) : null
+      const bindingVariant = activeVariants.find(v => v.remainingFraction === remainingFraction && v.bindingWindow)
+        || activeVariants.find(v => v.bindingWindow)
+        || null
+      const bindingWindow = bindingVariant?.bindingWindow || ''
+      const pool = grp.variants.find(v => v.pool)?.pool || inferQuotaPoolForModel(baseModelId)
+
+      const futureResets = activeVariants.filter(v => v.hasFutureReset).sort((a, b) => a.resetMs - b.resetMs)
+      const pastResets = activeVariants.filter(v => v.hasPastReset).sort((a, b) => b.resetMs - a.resetMs)
+      let resetTime = ''
+      let resetPassed = false
+      if (futureResets.length > 0) {
+        resetTime = futureResets[0].resetTime
+        resetPassed = false
+      } else if (pastResets.length > 0) {
+        resetTime = pastResets[0].resetTime
+        resetPassed = true
+      }
+
+      const available = grp.variants.every(v => v.available !== false)
+      let worstState = ''
+      let worstSev = -1
+      for (const v of grp.variants) {
+        const sev = stateSeverity(v.state)
+        if (sev > worstSev) {
+          worstSev = sev
+          worstState = v.state
+        }
+      }
+      const disabled = grp.variants.every(v => v.disabled)
+      let displayName = typeof groupMeta?.displayName === 'string' && groupMeta.displayName.trim()
+        ? groupMeta.displayName.trim()
+        : ''
+      if (!displayName) {
+        const firstNamed = grp.variants.find(v => v.displayName)
+        if (firstNamed) {
+          displayName = stripDisplayEffortSuffix(firstNamed.displayName) || firstNamed.displayName
+        }
+      }
+      if (!displayName) displayName = baseModelId
+      const isHiddenInternal = isInternalNativeModelId(baseModelId) || grp.variants.every(v => v.isInternal)
+      const isOrchestrator = /orchestrator/i.test(baseModelId) || /orchestrator/i.test(displayName)
+      const recommended = hasRecList
+        ? (!isHiddenInternal && (recSet.has(baseModelId) || modelIds.some(id => recSet.has(id))))
+        : (!isHiddenInternal && (supportedEfforts.length > 0 || isOrchestrator))
+
+      models.push({
+        baseModelId,
+        displayName,
+        modelIds,
+        supportedEfforts,
+        remainingFraction,
+        resetTime,
+        resetPassed,
+        available,
+        state: worstState,
+        disabled,
+        recommended,
+        bindingWindow,
+        pool,
+      })
+    }
+
+    models.sort((a, b) => {
+      if (a.recommended !== b.recommended) return a.recommended ? -1 : 1
+      return a.displayName.localeCompare(b.displayName) || a.baseModelId.localeCompare(b.baseModelId)
+    })
+
+    const windowOrder = w => {
+      const s = String(w || '').toLowerCase()
+      if (s === 'weekly' || /week/.test(s)) return 0
+      if (s === '5h' || /5h|five/.test(s)) return 1
+      return 2
+    }
+    const poolOrder = p => (p === 'gemini' ? 0 : (p === '3p' ? 1 : 2))
+    const poolGroupsMap = new Map()
+    for (const b of buckets) {
+      const bPool = inferQuotaPoolForBucket(b)
+      const gName = String(b.groupName || '').trim()
+        || (bPool === 'gemini' ? 'Gemini Models' : (bPool === '3p' ? 'Claude and GPT models' : (b.displayName || b.bucketId || 'Other')))
+      const key = `${bPool}|${gName.toLowerCase()}`
+      if (!poolGroupsMap.has(key)) {
+        poolGroupsMap.set(key, {
+          pool: bPool,
+          groupName: gName,
+          buckets: [],
+        })
+      }
+      poolGroupsMap.get(key).buckets.push(b)
+    }
+    const groups = [...poolGroupsMap.values()].map(g => {
+      const sortedBuckets = [...g.buckets].sort((a, b) => windowOrder(a.window || a.bucketId) - windowOrder(b.window || b.bucketId))
+      const activeFracs = sortedBuckets
+        .filter(b => !b.disabled && !b.resetPassed && typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction))
+        .map(b => b.remainingFraction)
+      const effectiveRemaining = activeFracs.length > 0 ? Math.min(...activeFracs) : null
+      const modelNames = g.pool
+        ? models
+          .filter(m => m.recommended && m.pool === g.pool)
+          .map(m => m.displayName)
+          .filter(Boolean)
+        : []
+      return {
+        pool: g.pool,
+        groupName: g.groupName,
+        effectiveRemaining,
+        buckets: sortedBuckets,
+        modelNames,
+      }
+    }).sort((a, b) => poolOrder(a.pool) - poolOrder(b.pool) || a.groupName.localeCompare(b.groupName))
+
+    return {
+      updatedAt: nativeQuotaCache.updatedAt || null,
+      modelCount: nativeModelCount,
+      stale: !cacheIsFresh,
+      lowQuotaModels,
+      groups,
+      buckets,
+      models,
+      byModelId,
+    }
+  }
 
   function getPublicMetadataStatus() {
     const index = loadCachedCatalogIndex(metadataCachePath)
@@ -1228,6 +1894,23 @@ export function createCcpaHybridServer(options = {}) {
         ...cfg,
         tieredModelIds: { ...cfg.tieredModelIds },
         swarmRoleModels: { ...cfg.swarmRoleModels },
+        swarmCustomRoles: cfg.swarmCustomRoles.map(r => ({
+          ...r,
+          keywords: [...r.keywords],
+          effort: { ...r.effort },
+          escalation: { ...r.escalation },
+        })),
+        swarmRoleEffort: Object.fromEntries(
+          SWARM_ROLES.map(r => [r, { ...cfg.swarmRoleEffort[r] }]),
+        ),
+        swarmRoleEscalation: Object.fromEntries(
+          SWARM_ROLES.map(r => [r, { ...cfg.swarmRoleEscalation[r] }]),
+        ),
+        swarmQuotaFallback: {
+          ...cfg.swarmQuotaFallback,
+          fallbackChain: [...cfg.swarmQuotaFallback.fallbackChain],
+          roleFallbacks: structuredClone(cfg.swarmQuotaFallback.roleFallbacks),
+        },
         swarmRoleClassifier: { ...cfg.swarmRoleClassifier },
         swarmSuggestedRefs: [...cfg.swarmSuggestedRefs],
       },
@@ -1236,6 +1919,7 @@ export function createCcpaHybridServer(options = {}) {
         ? { endpoint: lastMutationError.endpoint, at: lastMutationError.at, errors: [...lastMutationError.errors] }
         : null,
       publicMetadata: getPublicMetadataStatus(),
+      nativeQuota: getNativeQuotaSummary(),
       lastSupplierDiagnostics: lastSupplierDiagnostics.map(d => ({ ...d })),
     }
   }
@@ -1280,6 +1964,13 @@ export function createCcpaHybridServer(options = {}) {
     try {
       const prevInjected = new Set([...lastInjectedModelIds, ...lastInjectedBaseIds])
       const isInjectedKey = key => typeof key === 'string' && (key.startsWith('supplier::') || prevInjected.has(key))
+
+      const knownSupplierIdsBefore = new Set()
+      for (const e of slotRegistry.listEntries()) {
+        if (e?.modelId) knownSupplierIdsBefore.add(e.modelId)
+        if (e?.baseModelId) knownSupplierIdsBefore.add(e.baseModelId)
+      }
+      recordNativeModelsFromFetch(parsed, isInjectedKey, knownSupplierIdsBefore)
 
       const usedEnums = collectUpstreamEnums(parsed.models, prevInjected)
       const usedModelIds = collectUpstreamModelIds(parsed.models, prevInjected)
@@ -1437,10 +2128,16 @@ export function createCcpaHybridServer(options = {}) {
       if (!slotRegistry.listEntries().length) {
         syncProvidersCatalog(lastUsedUpstreamEnums)
       }
+      const entries = slotRegistry.listEntries()
+      const knownSupplierIds = new Set()
+      for (const e of entries) {
+        if (e?.modelId) knownSupplierIds.add(e.modelId)
+        if (e?.baseModelId) knownSupplierIds.add(e.baseModelId)
+      }
+      recordNativeQuotaSummary(parsed, knownSupplierIds)
       if (!parsed.modelAvailabilities || typeof parsed.modelAvailabilities !== 'object' || Array.isArray(parsed.modelAvailabilities)) {
         parsed.modelAvailabilities = {}
       }
-      const entries = slotRegistry.listEntries()
       injectedIds = entries.map(e => e.modelId)
       for (const entry of entries) {
         parsed.modelAvailabilities[entry.modelId] = {

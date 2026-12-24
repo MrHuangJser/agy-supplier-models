@@ -13,13 +13,60 @@ import {
   publicCatalog,
 } from './provider.mjs'
 import { defaultLocalConfigPath, localeExpression, readPreferredLocale } from './i18n.mjs'
+import {
+  inferQuotaPoolForBucket,
+  inferQuotaPoolForModel,
+  mergeSwarmQuotaFallback,
+  normalizeSwarmRoleFallbacks,
+  pickSwarmRoleFallbacksPatch,
+  reconcileQuotaWithBuckets,
+  resolveSwarmDataDir,
+} from './swarm_role_classifier.mjs'
+import {
+  readSupplierQuotaCache,
+  refreshSupplierQuotas,
+  SUPPLIER_QUOTA_CACHE_TTL_MS,
+  SUPPLIER_QUOTA_UNSUPPORTED_TTL_MS,
+} from './supplier_quota.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|swarm_role_classifier\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|swarm_role_classifier\.mjs|supplier_quota\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 const DEFAULT_HYBRID_PORT_FALLBACK = 50110
 const DEFAULT_SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
 const VALID_PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
+const SWARM_ROLES = ['worker', 'verifier', 'researcher', 'monitor', 'narrator']
+const RESERVED_SWARM_ROLES = new Set([...SWARM_ROLES, 'all', 'coordinator'])
+const CUSTOM_ROLE_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
+const MAX_CUSTOM_SWARM_ROLES = 20
+const MAX_QUOTA_FALLBACK_CHAIN = 6
+const VALID_SOFT_QUOTA_ACTIONS = new Set(['none', 'downshift_effort', 'use_low_model'])
+const NATIVE_QUOTA_STALE_MS = 60 * 60 * 1000
+const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const EFFORT_SUFFIX_RE = /-(?:off|minimal|low|medium|high|xhigh|max)$/i
+const DEFAULT_SWARM_ROLE_EFFORT = {
+  worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+  verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+  researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+  monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+  narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+}
+const DEFAULT_SWARM_ROLE_ESCALATION = {
+  worker: { lowModel: '', highModel: '', maxModel: '' },
+  verifier: { lowModel: '', highModel: '', maxModel: '' },
+  researcher: { lowModel: '', highModel: '', maxModel: '' },
+  monitor: { lowModel: '', highModel: '', maxModel: '' },
+  narrator: { lowModel: '', highModel: '', maxModel: '' },
+}
+const DEFAULT_SWARM_QUOTA_FALLBACK = {
+  enabled: true,
+  softThreshold: 0.35,
+  softAction: 'downshift_effort',
+  threshold: 0.2,
+  fallbackModel: '',
+  fallbackChain: [],
+  respectRoleEffort: true,
+}
 
 let cachedHybridDeps = null
 async function defaultLoadHybridDeps() {
@@ -693,7 +740,196 @@ export function pickHybridConfigPatch(data) {
     if (typeof src.overrideExplicitModel === 'boolean') classifier.overrideExplicitModel = src.overrideExplicitModel
     if (Object.keys(classifier).length) patch.swarmRoleClassifier = classifier
   }
+  if (data.swarmRoleEffort && typeof data.swarmRoleEffort === 'object' && !Array.isArray(data.swarmRoleEffort)) {
+    const effortPatch = {}
+    for (const role of SWARM_ROLES) {
+      const rawRole = data.swarmRoleEffort[role]
+      if (!rawRole || typeof rawRole !== 'object' || Array.isArray(rawRole)) continue
+      const entry = {}
+      if (rawRole.mode === 'auto' || rawRole.mode === 'fixed') entry.mode = rawRole.mode
+      if (typeof rawRole.minEffort === 'string') entry.minEffort = normalizeEffortBound(rawRole.minEffort)
+      if (typeof rawRole.maxEffort === 'string') entry.maxEffort = normalizeEffortBound(rawRole.maxEffort)
+      if (entry.minEffort && entry.maxEffort && EFFORT_ORDER.indexOf(entry.minEffort) > EFFORT_ORDER.indexOf(entry.maxEffort)) {
+        entry.maxEffort = entry.minEffort
+      }
+      if (Object.keys(entry).length) effortPatch[role] = entry
+    }
+    if (Object.keys(effortPatch).length) patch.swarmRoleEffort = effortPatch
+  }
+  if (data.swarmRoleEscalation && typeof data.swarmRoleEscalation === 'object' && !Array.isArray(data.swarmRoleEscalation)) {
+    const escPatch = {}
+    for (const role of SWARM_ROLES) {
+      const rawRole = data.swarmRoleEscalation[role]
+      if (!rawRole || typeof rawRole !== 'object' || Array.isArray(rawRole)) continue
+      const entry = {}
+      if (typeof rawRole.lowModel === 'string') entry.lowModel = rawRole.lowModel.trim()
+      if (typeof rawRole.highModel === 'string') entry.highModel = rawRole.highModel.trim()
+      if (typeof rawRole.maxModel === 'string') entry.maxModel = rawRole.maxModel.trim()
+      if (Object.keys(entry).length) escPatch[role] = entry
+    }
+    if (Object.keys(escPatch).length) patch.swarmRoleEscalation = escPatch
+  }
+  if (Array.isArray(data.swarmCustomRoles)) {
+    patch.swarmCustomRoles = normalizeSwarmCustomRoles(data.swarmCustomRoles)
+  }
+  if (data.swarmQuotaFallback && typeof data.swarmQuotaFallback === 'object' && !Array.isArray(data.swarmQuotaFallback)) {
+    const src = data.swarmQuotaFallback
+    const fb = {}
+    if (typeof src.enabled === 'boolean') fb.enabled = src.enabled
+    if (typeof src.softThreshold === 'number' || (typeof src.softThreshold === 'string' && src.softThreshold.trim() !== '')) {
+      const n = Number(src.softThreshold)
+      if (Number.isFinite(n)) fb.softThreshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
+    }
+    if (typeof src.softAction === 'string') {
+      const act = src.softAction.trim().toLowerCase()
+      if (VALID_SOFT_QUOTA_ACTIONS.has(act)) fb.softAction = act
+    }
+    if (typeof src.threshold === 'number' || (typeof src.threshold === 'string' && src.threshold.trim() !== '')) {
+      const n = Number(src.threshold)
+      if (Number.isFinite(n)) fb.threshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
+    }
+    if (fb.softThreshold !== undefined && fb.threshold !== undefined && fb.softThreshold > 0 && fb.softThreshold < fb.threshold) {
+      fb.softThreshold = fb.threshold
+    }
+    if (typeof src.fallbackModel === 'string') fb.fallbackModel = src.fallbackModel.trim()
+    if (Array.isArray(src.fallbackChain)) fb.fallbackChain = normalizeFallbackChain(src.fallbackChain)
+    if (typeof src.respectRoleEffort === 'boolean') fb.respectRoleEffort = src.respectRoleEffort
+    const roleFallbacks = pickSwarmRoleFallbacksPatch(src.roleFallbacks)
+    if (Object.keys(roleFallbacks).length) fb.roleFallbacks = roleFallbacks
+    if (Object.keys(fb).length) patch.swarmQuotaFallback = fb
+  }
   return patch
+}
+
+function normalizeEffortBound(val) {
+  const e = String(val || '').trim().toLowerCase()
+  return EFFORT_ORDER.includes(e) ? e : ''
+}
+
+function normalizeSingleRoleEffort(raw, fallback = { mode: 'auto', minEffort: '', maxEffort: '' }) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const mode = (src.mode === 'auto' || src.mode === 'fixed') ? src.mode : fallback.mode
+  let minEffort = src.minEffort !== undefined ? normalizeEffortBound(src.minEffort) : normalizeEffortBound(fallback.minEffort)
+  let maxEffort = src.maxEffort !== undefined ? normalizeEffortBound(src.maxEffort) : normalizeEffortBound(fallback.maxEffort)
+  if (minEffort && maxEffort && EFFORT_ORDER.indexOf(minEffort) > EFFORT_ORDER.indexOf(maxEffort)) {
+    maxEffort = minEffort
+  }
+  return { mode, minEffort, maxEffort }
+}
+
+function normalizeSwarmRoleEffortConfig(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = {}
+  for (const role of SWARM_ROLES) {
+    out[role] = normalizeSingleRoleEffort(src[role], DEFAULT_SWARM_ROLE_EFFORT[role])
+  }
+  return out
+}
+
+function normalizeSingleEscalation(raw, fallback = { lowModel: '', highModel: '', maxModel: '' }) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  return {
+    lowModel: typeof src.lowModel === 'string' ? src.lowModel.trim() : String(fallback.lowModel || ''),
+    highModel: typeof src.highModel === 'string' ? src.highModel.trim() : String(fallback.highModel || ''),
+    maxModel: typeof src.maxModel === 'string' ? src.maxModel.trim() : String(fallback.maxModel || ''),
+  }
+}
+
+function normalizeSwarmRoleEscalationConfig(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = {}
+  for (const role of SWARM_ROLES) {
+    out[role] = normalizeSingleEscalation(src[role], DEFAULT_SWARM_ROLE_ESCALATION[role])
+  }
+  return out
+}
+
+function normalizeKeywordsList(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' ? raw.split(/[\n,，]/) : [])
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    const s = String(item || '').trim()
+    if (!s || seen.has(s.toLowerCase())) continue
+    seen.add(s.toLowerCase())
+    out.push(s.slice(0, 48))
+    if (out.length >= 24) break
+  }
+  return out
+}
+
+function normalizeSwarmCustomRoles(raw = []) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const id = String(item.id || '').trim().toLowerCase()
+    if (!CUSTOM_ROLE_ID_RE.test(id) || RESERVED_SWARM_ROLES.has(id) || seen.has(id)) continue
+    seen.add(id)
+    const label = String(item.label || '').trim().slice(0, 40) || id
+    const description = String(item.description || '').trim().slice(0, 240)
+    const keywords = normalizeKeywordsList(item.keywords)
+    const model = typeof item.model === 'string' ? item.model.trim() : ''
+    const effort = normalizeSingleRoleEffort(item.effort, { mode: 'auto', minEffort: '', maxEffort: '' })
+    const escalation = normalizeSingleEscalation(item.escalation)
+    const fallbackModel = typeof item.fallbackModel === 'string' ? item.fallbackModel.trim() : ''
+    out.push({ id, label, description, keywords, model, effort, escalation, fallbackModel })
+    if (out.length >= MAX_CUSTOM_SWARM_ROLES) break
+  }
+  return out
+}
+
+function normalizeFallbackChain(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' ? raw.split(/[\n,]/) : [])
+  const out = []
+  const seen = new Set()
+  for (const item of list) {
+    const s = String(item || '').trim()
+    if (!s || seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+    if (out.length >= MAX_QUOTA_FALLBACK_CHAIN) break
+  }
+  return out
+}
+
+function normalizeSwarmQuotaFallbackConfig(raw = {}) {
+  const out = {
+    enabled: DEFAULT_SWARM_QUOTA_FALLBACK.enabled,
+    softThreshold: DEFAULT_SWARM_QUOTA_FALLBACK.softThreshold,
+    softAction: DEFAULT_SWARM_QUOTA_FALLBACK.softAction,
+    threshold: DEFAULT_SWARM_QUOTA_FALLBACK.threshold,
+    fallbackModel: '',
+    fallbackChain: [],
+    respectRoleEffort: DEFAULT_SWARM_QUOTA_FALLBACK.respectRoleEffort,
+    roleFallbacks: normalizeSwarmRoleFallbacks(raw?.roleFallbacks),
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled
+  if (typeof raw.threshold === 'number' || (typeof raw.threshold === 'string' && raw.threshold.trim() !== '')) {
+    const n = Number(raw.threshold)
+    if (Number.isFinite(n)) out.threshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
+  }
+  if (typeof raw.softThreshold === 'number' || (typeof raw.softThreshold === 'string' && raw.softThreshold.trim() !== '')) {
+    const n = Number(raw.softThreshold)
+    if (Number.isFinite(n)) out.softThreshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
+  }
+  if (out.softThreshold > 0 && out.softThreshold < out.threshold) {
+    out.softThreshold = out.threshold
+  }
+  if (typeof raw.softAction === 'string') {
+    const act = raw.softAction.trim().toLowerCase()
+    if (VALID_SOFT_QUOTA_ACTIONS.has(act)) out.softAction = act
+  }
+  if (typeof raw.fallbackModel === 'string') out.fallbackModel = raw.fallbackModel.trim()
+  if (Array.isArray(raw.fallbackChain)) out.fallbackChain = normalizeFallbackChain(raw.fallbackChain)
+  if (typeof raw.respectRoleEffort === 'boolean') out.respectRoleEffort = raw.respectRoleEffort
+  return out
 }
 
 function normalizeSwarmRoleClassifierConfig(raw = {}) {
@@ -731,6 +967,262 @@ function defaultHybridConfigFallback(port = DEFAULT_HYBRID_PORT_FALLBACK) {
       timeoutMs: 4500,
       overrideExplicitModel: false,
     },
+    swarmRoleEffort: normalizeSwarmRoleEffortConfig(),
+    swarmRoleEscalation: normalizeSwarmRoleEscalationConfig(),
+    swarmCustomRoles: [],
+    swarmQuotaFallback: normalizeSwarmQuotaFallbackConfig(),
+  }
+}
+
+const STATE_SEVERITY = {
+  MODEL_AVAILABILITY_STATE_CONGESTED: 3,
+  MODEL_AVAILABILITY_STATE_HIGH_TRAFFIC: 2,
+  MODEL_AVAILABILITY_STATE_OPERATIONAL: 1,
+}
+
+function stripDisplayEffortSuffix(name) {
+  return String(name || '').trim().replace(/\s*\((?:off|minimal|low|medium|high|xhigh|extra high|max)\)\s*$/i, '').trim()
+}
+
+function isInternalNativeModelId(id) {
+  const s = String(id || '').trim().toLowerCase()
+  if (!s) return false
+  return /^tab_/.test(s)
+    || /-sonar$/.test(s)
+    || /-tiered$/.test(s)
+    || /-worker-agy$/.test(s)
+    || /-image$/.test(s)
+}
+
+export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), staleMs = NATIVE_QUOTA_STALE_MS, threshold = 0.2 } = {}) {
+  const dir = String(dataDir || '').trim() || String(process.env.AGY_SUPPLIER_DATA_DIR || '').trim() || dirname(defaultLocalConfigPath())
+  const cachePath = join(dir, 'native-quota-cache.json')
+  const raw = readJsonSafe(cachePath)
+  if (!raw || typeof raw !== 'object') {
+    return { updatedAt: null, modelCount: 0, stale: true, lowQuotaModels: [], groups: [], models: [], buckets: [], byModelId: {} }
+  }
+  const updatedAt = raw.updatedAt || null
+  const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN
+  const isFresh = Number.isFinite(updatedMs) && (now - updatedMs) <= staleMs
+  const modelsObj = raw.models && typeof raw.models === 'object' && !Array.isArray(raw.models) ? raw.models : {}
+  const groupedObj = raw.groupedModels && typeof raw.groupedModels === 'object' && !Array.isArray(raw.groupedModels) ? raw.groupedModels : {}
+  const rawBuckets = Array.isArray(raw.buckets) ? raw.buckets : []
+  const recSet = new Set(Array.isArray(raw.recommendedModelIds) ? raw.recommendedModelIds.map(id => String(id || '').trim()).filter(Boolean) : [])
+  const hasRecList = recSet.size > 0
+
+  const buckets = rawBuckets
+    .filter(b => b && typeof b === 'object')
+    .map(b => {
+      const resetTime = typeof b.resetTime === 'string' ? b.resetTime : ''
+      const resetMs = resetTime ? Date.parse(resetTime) : NaN
+      const resetPassed = Number.isFinite(resetMs) && resetMs <= now
+      const rawFrac = typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction)
+        ? Math.min(1, Math.max(0, b.remainingFraction))
+        : null
+      return {
+        groupName: String(b.groupName || '').trim(),
+        bucketId: String(b.bucketId || '').trim(),
+        displayName: String(b.displayName || b.bucketId || '').trim(),
+        window: String(b.window || '').trim(),
+        remainingFraction: resetPassed ? 1 : rawFrac,
+        remainingAmount: b.remainingAmount ?? null,
+        resetTime,
+        resetPassed,
+        disabled: Boolean(b.disabled),
+      }
+    })
+
+  const isInjectedId = id => /^supplier::/i.test(id)
+  const byModelId = {}
+  const lowQuotaModels = []
+  const familyMap = new Map()
+
+  for (const [modelId, entry] of Object.entries(modelsObj)) {
+    if (!modelId || isInjectedId(modelId) || !entry || typeof entry !== 'object') continue
+    const reconciled = reconcileQuotaWithBuckets(modelId, entry, buckets, now)
+    const resetTime = typeof reconciled.resetTime === 'string' ? reconciled.resetTime : ''
+    const resetMs = resetTime ? Date.parse(resetTime) : NaN
+    const resetPassed = !reconciled.overriddenByBucket && Number.isFinite(resetMs) && resetMs <= now
+    const rawFrac = typeof reconciled.remainingFraction === 'number' && Number.isFinite(reconciled.remainingFraction)
+      ? Math.min(1, Math.max(0, reconciled.remainingFraction))
+      : null
+    const effFrac = resetPassed ? 1 : rawFrac
+    const bindingWindow = reconciled.bindingWindow || ''
+    const pool = reconciled.pool || ''
+    const state = typeof entry.state === 'string' ? entry.state : ''
+    const available = typeof entry.available === 'boolean'
+      ? entry.available
+      : (state ? state === 'MODEL_AVAILABILITY_STATE_OPERATIONAL' : true)
+    const displayName = typeof entry.displayName === 'string' && entry.displayName.trim()
+      ? entry.displayName.trim()
+      : ''
+    const disabled = Boolean(entry.disabled)
+
+    byModelId[modelId] = { displayName, remainingFraction: effFrac, resetTime, resetPassed, available, state, bindingWindow, pool }
+
+    const isLow = (!disabled) && (
+      available === false
+      || (effFrac !== null && !resetPassed && effFrac <= threshold && (isFresh || (Number.isFinite(resetMs) && resetMs > now) || reconciled.overriddenByBucket))
+    )
+    if (isLow) {
+      lowQuotaModels.push({
+        modelId,
+        displayName,
+        remainingFraction: effFrac ?? 0,
+        resetTime,
+        state,
+        ...(bindingWindow ? { bindingWindow } : {}),
+        ...(pool ? { pool } : {}),
+      })
+    }
+
+    const baseId = modelId.replace(EFFORT_SUFFIX_RE, '')
+    if (!familyMap.has(baseId)) {
+      const grp = groupedObj[baseId] || {}
+      familyMap.set(baseId, {
+        baseModelId: baseId,
+        displayName: (typeof grp.displayName === 'string' && grp.displayName.trim()) || stripDisplayEffortSuffix(displayName) || baseId,
+        modelIds: [],
+        efforts: new Set(),
+        remainingFraction: null,
+        bindingWindow: '',
+        pool: '',
+        resetTime: '',
+        resetMs: NaN,
+        futureResetMs: NaN,
+        futureResetTime: '',
+        allResetPassed: true,
+        hasReset: false,
+        available: true,
+        state: '',
+        stateRank: 0,
+        allDisabled: true,
+        allInternal: true,
+      })
+    }
+    const fam = familyMap.get(baseId)
+    fam.modelIds.push(modelId)
+    if (!entry.isInternal) fam.allInternal = false
+    if (!fam.pool && pool) fam.pool = pool
+    const effMatch = modelId.match(/-((?:off|minimal|low|medium|high|xhigh|max))$/i)
+    if (effMatch) fam.efforts.add(effMatch[1].toLowerCase())
+    if (!fam.displayName || fam.displayName === baseId) {
+      const stripped = stripDisplayEffortSuffix(displayName)
+      if (stripped) fam.displayName = stripped
+    }
+    if (!disabled) {
+      fam.allDisabled = false
+      if (effFrac !== null && (fam.remainingFraction === null || effFrac < fam.remainingFraction)) {
+        fam.remainingFraction = effFrac
+        fam.bindingWindow = bindingWindow
+      } else if (effFrac === fam.remainingFraction && !fam.bindingWindow && bindingWindow) {
+        fam.bindingWindow = bindingWindow
+      }
+    }
+    if (!available) fam.available = false
+    const rank = STATE_SEVERITY[state] || 0
+    if (rank > fam.stateRank) {
+      fam.stateRank = rank
+      fam.state = state
+    }
+    if (resetTime && Number.isFinite(resetMs)) {
+      fam.hasReset = true
+      if (resetMs > now) {
+        fam.allResetPassed = false
+        if (!Number.isFinite(fam.futureResetMs) || resetMs < fam.futureResetMs) {
+          fam.futureResetMs = resetMs
+          fam.futureResetTime = resetTime
+        }
+      } else if (!Number.isFinite(fam.resetMs) || resetMs > fam.resetMs) {
+        fam.resetMs = resetMs
+        fam.resetTime = resetTime
+      }
+    }
+  }
+
+  const models = [...familyMap.values()].map(fam => {
+    const supportedEfforts = EFFORT_ORDER.filter(e => fam.efforts.has(e))
+    const resetTime = fam.futureResetTime || fam.resetTime || ''
+    const resetPassed = fam.hasReset && fam.allResetPassed && !fam.futureResetTime
+    const modelIds = fam.modelIds.sort()
+    const displayName = fam.displayName || fam.baseModelId
+    const isHiddenInternal = isInternalNativeModelId(fam.baseModelId) || fam.allInternal
+    const isOrchestrator = /orchestrator/i.test(fam.baseModelId) || /orchestrator/i.test(displayName)
+    const recommended = hasRecList
+      ? (!isHiddenInternal && (recSet.has(fam.baseModelId) || modelIds.some(id => recSet.has(id))))
+      : (!isHiddenInternal && (supportedEfforts.length > 0 || isOrchestrator))
+    return {
+      baseModelId: fam.baseModelId,
+      displayName,
+      modelIds,
+      supportedEfforts,
+      remainingFraction: fam.remainingFraction,
+      resetTime,
+      resetPassed,
+      available: fam.available,
+      state: fam.state,
+      disabled: fam.allDisabled,
+      recommended,
+      bindingWindow: fam.bindingWindow,
+      pool: fam.pool || inferQuotaPoolForModel(fam.baseModelId),
+    }
+  }).sort((a, b) => {
+    if (a.recommended !== b.recommended) return a.recommended ? -1 : 1
+    return a.displayName.localeCompare(b.displayName) || a.baseModelId.localeCompare(b.baseModelId)
+  })
+
+  const windowOrder = w => {
+    const s = String(w || '').toLowerCase()
+    if (s === 'weekly' || /week/.test(s)) return 0
+    if (s === '5h' || /5h|five/.test(s)) return 1
+    return 2
+  }
+  const poolOrder = p => (p === 'gemini' ? 0 : (p === '3p' ? 1 : 2))
+  const poolGroupsMap = new Map()
+  for (const b of buckets) {
+    const bPool = inferQuotaPoolForBucket(b)
+    const gName = String(b.groupName || '').trim()
+      || (bPool === 'gemini' ? 'Gemini Models' : (bPool === '3p' ? 'Claude and GPT models' : (b.displayName || b.bucketId || 'Other')))
+    const key = `${bPool}|${gName.toLowerCase()}`
+    if (!poolGroupsMap.has(key)) {
+      poolGroupsMap.set(key, {
+        pool: bPool,
+        groupName: gName,
+        buckets: [],
+      })
+    }
+    poolGroupsMap.get(key).buckets.push(b)
+  }
+  const groups = [...poolGroupsMap.values()].map(g => {
+    const sortedBuckets = [...g.buckets].sort((a, b) => windowOrder(a.window || a.bucketId) - windowOrder(b.window || b.bucketId))
+    const activeFracs = sortedBuckets
+      .filter(b => !b.disabled && !b.resetPassed && typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction))
+      .map(b => b.remainingFraction)
+    const effectiveRemaining = activeFracs.length > 0 ? Math.min(...activeFracs) : null
+    const modelNames = g.pool
+      ? models
+        .filter(m => m.recommended && m.pool === g.pool)
+        .map(m => m.displayName)
+        .filter(Boolean)
+      : []
+    return {
+      pool: g.pool,
+      groupName: g.groupName,
+      effectiveRemaining,
+      buckets: sortedBuckets,
+      modelNames,
+    }
+  }).sort((a, b) => poolOrder(a.pool) - poolOrder(b.pool) || a.groupName.localeCompare(b.groupName))
+
+  return {
+    updatedAt,
+    modelCount: Object.keys(byModelId).length,
+    stale: !isFresh,
+    lowQuotaModels,
+    groups,
+    models,
+    buckets,
+    byModelId,
   }
 }
 
@@ -768,6 +1260,10 @@ export function createHybridController({
       } catch {}
     }
     cfg.swarmRoleClassifier = normalizeSwarmRoleClassifierConfig(cfg.swarmRoleClassifier)
+    cfg.swarmRoleEffort = normalizeSwarmRoleEffortConfig(cfg.swarmRoleEffort)
+    cfg.swarmRoleEscalation = normalizeSwarmRoleEscalationConfig(cfg.swarmRoleEscalation)
+    cfg.swarmCustomRoles = normalizeSwarmCustomRoles(cfg.swarmCustomRoles)
+    cfg.swarmQuotaFallback = normalizeSwarmQuotaFallbackConfig(cfg.swarmQuotaFallback)
     return cfg
   }
 
@@ -943,6 +1439,26 @@ export function createHybridController({
     }
 
     const publicMetadata = await readPublicMetadataSummary(gatewayStatus)
+    let nativeQuota = gatewayStatus?.nativeQuota && typeof gatewayStatus.nativeQuota === 'object'
+      ? gatewayStatus.nativeQuota
+      : null
+    if (!nativeQuota || !Number(nativeQuota.modelCount) || (!Array.isArray(nativeQuota.models) && configWatchDir)) {
+      const diskQuota = buildNativeQuotaSummaryFromDisk(configWatchDir || dirname(defaultLocalConfigPath()), {
+        threshold: hybridConfig.swarmQuotaFallback?.threshold ?? 0.2,
+      })
+      if (!nativeQuota || !Number(nativeQuota.modelCount)) {
+        nativeQuota = diskQuota
+      } else if (diskQuota.modelCount > 0) {
+        nativeQuota = {
+          ...diskQuota,
+          ...nativeQuota,
+          models: Array.isArray(nativeQuota.models) && nativeQuota.models.length ? nativeQuota.models : diskQuota.models,
+          groups: Array.isArray(nativeQuota.groups) && nativeQuota.groups.length ? nativeQuota.groups : diskQuota.groups,
+          buckets: Array.isArray(nativeQuota.buckets) && nativeQuota.buckets.length ? nativeQuota.buckets : diskQuota.buckets,
+          byModelId: nativeQuota.byModelId && Object.keys(nativeQuota.byModelId).length ? nativeQuota.byModelId : diskQuota.byModelId,
+        }
+      }
+    }
 
     return {
       ok: true,
@@ -951,6 +1467,7 @@ export function createHybridController({
       mode,
       port,
       gatewayStatus,
+      nativeQuota,
       publicMetadata,
       launchd,
       daemon,
@@ -1046,11 +1563,44 @@ export function createHybridController({
       ? patch.autoBootstrap
       : (patch.enabled === false ? false : prevCfg.autoBootstrap)
 
-    const saved = serverMod.saveHybridConfig(patch)
+    const effectivePatch = { ...patch }
+    if (patch.swarmRoleEffort) {
+      const mergedEffort = {}
+      for (const role of SWARM_ROLES) {
+        mergedEffort[role] = {
+          ...prevCfg.swarmRoleEffort[role],
+          ...(patch.swarmRoleEffort[role] || {}),
+        }
+      }
+      effectivePatch.swarmRoleEffort = normalizeSwarmRoleEffortConfig(mergedEffort)
+    }
+    if (patch.swarmRoleEscalation) {
+      const mergedEsc = {}
+      for (const role of SWARM_ROLES) {
+        mergedEsc[role] = {
+          ...prevCfg.swarmRoleEscalation[role],
+          ...(patch.swarmRoleEscalation[role] || {}),
+        }
+      }
+      effectivePatch.swarmRoleEscalation = normalizeSwarmRoleEscalationConfig(mergedEsc)
+    }
+    if (patch.swarmCustomRoles) {
+      effectivePatch.swarmCustomRoles = normalizeSwarmCustomRoles(patch.swarmCustomRoles)
+    }
+    if (patch.swarmQuotaFallback) {
+      effectivePatch.swarmQuotaFallback = normalizeSwarmQuotaFallbackConfig(
+        mergeSwarmQuotaFallback(prevCfg.swarmQuotaFallback, patch.swarmQuotaFallback),
+      )
+    }
+    const saved = serverMod.saveHybridConfig(effectivePatch)
     persistAutoBootstrapFlag(daemonMod, nextAutoBootstrap)
 
     const cfg = { ...readConfig(serverMod, daemonMod), ...(saved || {}), autoBootstrap: nextAutoBootstrap }
     cfg.swarmRoleClassifier = normalizeSwarmRoleClassifierConfig(cfg.swarmRoleClassifier)
+    cfg.swarmRoleEffort = normalizeSwarmRoleEffortConfig(cfg.swarmRoleEffort)
+    cfg.swarmRoleEscalation = normalizeSwarmRoleEscalationConfig(cfg.swarmRoleEscalation)
+    cfg.swarmCustomRoles = normalizeSwarmCustomRoles(cfg.swarmCustomRoles)
+    cfg.swarmQuotaFallback = normalizeSwarmQuotaFallbackConfig(cfg.swarmQuotaFallback)
     if (portChanged && cfg.enabled !== false && daemonMod && !inProcessServer) {
       let daemonStatus = null
       try {
@@ -1276,6 +1826,11 @@ function buildSwarmRoutingConfig(hybridConfig) {
       monitor: typeof roles.monitor === 'string' ? roles.monitor.trim() : '',
       narrator: typeof roles.narrator === 'string' ? roles.narrator.trim() : '',
     },
+    customRoles: normalizeSwarmCustomRoles(hybridConfig?.swarmCustomRoles),
+    roleEscalation: normalizeSwarmRoleEscalationConfig(hybridConfig?.swarmRoleEscalation),
+    roleEffort: normalizeSwarmRoleEffortConfig(hybridConfig?.swarmRoleEffort),
+    quotaFallback: normalizeSwarmQuotaFallbackConfig(hybridConfig?.swarmQuotaFallback),
+    classifier: normalizeSwarmRoleClassifierConfig(hybridConfig?.swarmRoleClassifier),
   }
 }
 
@@ -1285,6 +1840,13 @@ function resolveTargetModelForRole(role, routing) {
   const pickNonFollowMain = val => {
     const s = String(val || '').trim()
     return s && s !== FOLLOW_MAIN_SENTINEL ? s : ''
+  }
+  const custom = Array.isArray(routing?.customRoles) ? routing.customRoles.find(c => c.id === role) : null
+  if (custom) {
+    const m = String(custom.model || '').trim()
+    if (m === FOLLOW_MAIN_SENTINEL) return ''
+    if (m) return m
+    return pickNonFollowMain(routing?.defaultWorker)
   }
   if (role === 'monitor') return pickNonFollowMain(r.monitor)
   if (role === 'narrator') return pickNonFollowMain(r.narrator)
@@ -1322,7 +1884,7 @@ export async function runRoleClassifyPreview(data = {}, {
   loadClassifierMod = defaultLoadSwarmClassifierMod,
 } = {}) {
   const mod = await loadClassifierMod().catch(() => null)
-  if (!mod || typeof mod.classifySwarmRole !== 'function') {
+  if (!mod || (typeof mod.resolveSwarmRouteDecision !== 'function' && typeof mod.classifySwarmRole !== 'function')) {
     return { ok: false, error: 'classifier_unavailable' }
   }
   try {
@@ -1335,6 +1897,47 @@ export async function runRoleClassifyPreview(data = {}, {
     const name = String(data?.name || '').trim()
     const brief = String(data?.brief || '').trim()
     const tasks = data?.tasks
+    const workspace = String(data?.workspace || '').trim()
+    const explicitModel = String(data?.explicitModel || data?.model || '').trim()
+    if (typeof mod.resolveSwarmRouteDecision === 'function') {
+      const decision = await mod.resolveSwarmRouteDecision({
+        name,
+        brief,
+        tasks,
+        workspace,
+        explicitModel,
+        routing,
+        providers: resolvedProviders,
+        bypassCache: true,
+      })
+      const role = String(decision?.role || 'worker').trim() || 'worker'
+      const customMatch = routing.customRoles.find(c => c.id === role)
+      const targetModel = String(decision?.resolvedModel || decision?.rawTargetModel || resolveTargetModelForRole(role, routing) || '')
+      const quotaFallback = Boolean(decision?.quotaFallback)
+      const quotaAction = String(decision?.quotaAction || (quotaFallback ? 'fallback' : 'none'))
+      return {
+        ok: true,
+        role,
+        roleLabel: String(decision?.roleLabel || customMatch?.label || ''),
+        isCustomRole: Boolean(decision?.isCustomRole ?? customMatch),
+        complexity: String(decision?.complexity || ''),
+        escalated: String(decision?.escalated || ''),
+        escalationFrom: String(decision?.escalationFrom || ''),
+        snappedEffort: String(decision?.snappedEffort || ''),
+        quotaAction,
+        quotaFallback,
+        quotaAdjusted: Boolean(decision?.quotaAdjusted ?? quotaFallback),
+        originalModel: String(decision?.originalModel || ''),
+        quotaRemaining: typeof decision?.quotaRemaining === 'number' && Number.isFinite(decision.quotaRemaining)
+          ? decision.quotaRemaining
+          : null,
+        method: String(decision?.method || 'heuristic'),
+        reason: String(decision?.reason || ''),
+        classifierModel: String(decision?.classifierModel || ''),
+        latencyMs: Number(decision?.latencyMs) || 0,
+        targetModel,
+      }
+    }
     const result = await mod.classifySwarmRole({
       name,
       brief,
@@ -1345,10 +1948,22 @@ export async function runRoleClassifyPreview(data = {}, {
       bypassCache: true,
     })
     const role = String(result?.role || 'worker').trim() || 'worker'
+    const customMatch = routing.customRoles.find(c => c.id === role)
     const targetModel = resolveTargetModelForRole(role, routing)
     return {
       ok: true,
       role,
+      roleLabel: String(customMatch?.label || ''),
+      isCustomRole: Boolean(customMatch),
+      complexity: String(result?.complexity || ''),
+      escalated: '',
+      escalationFrom: '',
+      snappedEffort: '',
+      quotaAction: 'none',
+      quotaFallback: false,
+      quotaAdjusted: false,
+      originalModel: '',
+      quotaRemaining: null,
       method: String(result?.method || 'heuristic'),
       reason: String(result?.reason || ''),
       classifierModel: String(result?.classifierModel || ''),
@@ -1358,6 +1973,154 @@ export async function runRoleClassifyPreview(data = {}, {
   } catch (err) {
     return { ok: false, error: String(err?.message || err) }
   }
+}
+
+// dataDir defaults to the directory the /swarm hook reads, so routing sees the quotas shown in the console.
+export function createSupplierQuotaService({
+  dataDir = resolveSwarmDataDir(),
+  loadProviders = loadCatalog,
+  fetchImpl = fetch,
+  log = console.error,
+} = {}) {
+  let inFlight = null
+  let inFlightForced = false
+  let lastFailureAt = 0
+
+  function read(providers = loadProviders()) {
+    const cache = readSupplierQuotaCache(dataDir)
+    const known = new Set(providers.map(p => p.id))
+    return {
+      updatedAt: cache.updatedAt,
+      providers: Object.fromEntries(Object.entries(cache.providers).filter(([id]) => known.has(id))),
+    }
+  }
+
+  function refresh({ force = true } = {}) {
+    if (inFlight && (inFlightForced || !force)) return inFlight
+    const prior = inFlight
+    const run = (async () => {
+      if (prior) await prior.catch(() => {})
+      const providers = loadProviders()
+      await refreshSupplierQuotas(providers, { dataDir, force, fetchImpl })
+      return read(providers)
+    })()
+    inFlight = run
+    inFlightForced = force
+    const settle = () => {
+      if (inFlight !== run) return
+      inFlight = null
+      inFlightForced = false
+    }
+    run.then(() => { lastFailureAt = 0; settle() }, () => { lastFailureAt = Date.now(); settle() })
+    return run
+  }
+
+  // A failed probe keeps the previous fetchedAt, so lastAttemptAt has to count too:
+  // otherwise an unreachable supplier would be retried on every 3s console poll.
+  function isDue(providers, cache, now = Date.now()) {
+    if (now - lastFailureAt < SUPPLIER_QUOTA_CACHE_TTL_MS) return false
+    return providers.some(p => {
+      if (p.enabled === false) return false
+      const entry = cache.providers[p.id]
+      if (!entry) return true
+      const ttl = entry.supported === false ? SUPPLIER_QUOTA_UNSUPPORTED_TTL_MS : SUPPLIER_QUOTA_CACHE_TTL_MS
+      return now - Math.max(Number(entry.fetchedAt) || 0, Number(entry.lastAttemptAt) || 0) >= ttl
+    })
+  }
+
+  // Never waits on the network: returns the cached quotas and refreshes them in the background when due.
+  function snapshot() {
+    const providers = loadProviders()
+    const cache = read(providers)
+    if (!inFlight && isDue(providers, cache)) {
+      refresh({ force: false }).catch(err => {
+        log?.('[agy-supplier] supplier quota refresh failed:', err?.message || err)
+      })
+    }
+    return cache
+  }
+
+  return { snapshot, refresh }
+}
+
+// The console is served from a random port, so localStorage (keyed by origin) is lost on every
+// sidecar restart. The layout is kept on disk next to hybrid-config.json instead.
+const CONSOLE_LAYOUT_MAX_CARDS = 200
+const CONSOLE_LAYOUT_MAX_ID_LENGTH = 160
+const isPlainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+const isLayoutCardId = v => typeof v === 'string' && v.length > 0 && v.length <= CONSOLE_LAYOUT_MAX_ID_LENGTH
+
+function normalizeConsoleLayoutTab(raw) {
+  const pickSizes = (sizes, min, max) => Object.fromEntries(
+    Object.entries(isPlainObject(sizes) ? sizes : {})
+      .filter(([id, v]) => isLayoutCardId(id) && typeof v === 'number' && Number.isFinite(v))
+      .slice(0, CONSOLE_LAYOUT_MAX_CARDS)
+      .map(([id, v]) => [id, Math.min(max, Math.max(min, Math.round(v)))]),
+  )
+  const order = Array.isArray(raw?.order) ? raw.order : []
+  return {
+    order: [...new Set(order.filter(isLayoutCardId))].slice(0, CONSOLE_LAYOUT_MAX_CARDS),
+    cols: pickSizes(raw?.cols, 3, 12),
+    heights: pickSizes(raw?.heights, 130, 1000),
+  }
+}
+
+export function normalizeConsoleLayout(raw) {
+  return {
+    version: 1,
+    overview: normalizeConsoleLayoutTab(raw?.overview),
+    routing: normalizeConsoleLayoutTab(raw?.routing),
+  }
+}
+
+export function resolveConsoleLayoutPath() {
+  return join(resolveSwarmDataDir(), 'console-layout.json')
+}
+
+export function readConsoleLayout(filePath = resolveConsoleLayoutPath()) {
+  return normalizeConsoleLayout(readJsonSafe(filePath))
+}
+
+// A tab missing from the payload keeps its saved layout; a payload with neither tab is rejected
+// so a malformed request cannot wipe the file.
+export function saveConsoleLayout(data, filePath = resolveConsoleLayoutPath()) {
+  if (!isPlainObject(data?.overview) && !isPlainObject(data?.routing)) return { ok: false, error: 'invalid layout' }
+  const saved = readConsoleLayout(filePath)
+  const consoleLayout = normalizeConsoleLayout({
+    overview: isPlainObject(data.overview) ? data.overview : saved.overview,
+    routing: isPlainObject(data.routing) ? data.routing : saved.routing,
+  })
+  try {
+    writeJsonAtomic(filePath, consoleLayout)
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) }
+  }
+  return { ok: true, consoleLayout }
+}
+
+export function registerConsoleStateRoutes(app, { status, supplierQuotaService, hybridController, consoleLayoutPath = resolveConsoleLayoutPath() }) {
+  const state = () => ({
+    ...status(),
+    supplierQuotas: supplierQuotaService.snapshot(),
+    consoleLayout: readConsoleLayout(consoleLayoutPath),
+  })
+  app.api('/api/status', state, 'GET')
+  app.api('/api/state', state, 'GET')
+  app.api('/api/console/layout', data => saveConsoleLayout(data, consoleLayoutPath), 'POST')
+  app.api('/api/suppliers/quotas/refresh', async data => {
+    try {
+      return { ok: true, supplierQuotas: await supplierQuotaService.refresh({ force: data?.force !== false }) }
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) }
+    }
+  }, 'POST')
+  app.api('/api/hybrid/refresh-models', async () => {
+    const [res, supplierQuotas] = await Promise.all([
+      hybridController.refreshModels(),
+      supplierQuotaService.refresh({ force: true }).catch(() => null),
+    ])
+    return { ...res, supplierQuotas }
+  }, 'POST')
 }
 
 export function snapshotCoreFiles(dir = here) {
@@ -1387,45 +2150,111 @@ export function renderSidePanel(preferredLocale) {
   --ag-fg:var(--foreground,#0f172a);
   --ag-muted:var(--muted-foreground,#64748b);
   --ag-border:var(--border,color-mix(in srgb,var(--ag-fg) 10%,transparent));
-  --ag-surface:color-mix(in srgb,var(--ag-fg) 4%,transparent);
-  --ag-surface-hover:color-mix(in srgb,var(--ag-fg) 7.5%,transparent);
-  --ag-elevated:var(--card,var(--ag-bg));
+  --ag-border-strong:color-mix(in srgb,var(--ag-fg) 18%,transparent);
+  --ag-surface:color-mix(in srgb,var(--ag-fg) 3.5%,transparent);
+  --ag-surface-hover:color-mix(in srgb,var(--ag-fg) 7%,transparent);
+  --ag-elevated:var(--card,#ffffff);
   --ag-ok:#16a34a;--ag-ok-fg:#15803d;
   --ag-warn:#d97706;--ag-warn-fg:#b45309;
   --ag-bad:#dc2626;--ag-bad-fg:#dc2626;
+  --ag-accent:#2563eb;--ag-accent-fg:#1d4ed8;
+  --ag-shadow:0 1px 3px rgba(15,23,42,.06);
 }
 @media (prefers-color-scheme: dark){
   :root{
-    --ag-bg:var(--background,#111318);
+    --ag-bg:var(--background,#0f1117);
     --ag-fg:var(--foreground,#f1f5f9);
     --ag-muted:var(--muted-foreground,#94a3b8);
+    --ag-elevated:var(--card,#181b23);
     --ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;
+    --ag-accent:#3b82f6;--ag-accent-fg:#60a5fa;
+    --ag-shadow:0 1px 4px rgba(0,0,0,.35);
   }
 }
-:root[data-theme="light"]{--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626}
-:root[data-theme="dark"]{--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171}
+:root[data-theme="light"]{--ag-elevated:var(--card,#ffffff);--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626;--ag-accent-fg:#1d4ed8;--ag-shadow:0 1px 3px rgba(15,23,42,.06)}
+:root[data-theme="dark"]{--ag-elevated:var(--card,#181b23);--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;--ag-accent-fg:#60a5fa;--ag-shadow:0 1px 4px rgba(0,0,0,.35)}
 *{box-sizing:border-box;margin:0;padding:0}
-body{padding:12px 14px 20px;background:var(--ag-bg);color:var(--ag-fg);font:12.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
-.app{max-width:600px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-.topbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--ag-border)}
-.brand{display:flex;align-items:center;gap:8px;min-width:0}
-h1{font-size:14px;line-height:20px;font-weight:600;letter-spacing:-.01em}
-.conn{font-size:11px;line-height:18px;padding:0 7px;border-radius:999px;background:var(--ag-surface);color:var(--ag-muted);font-weight:500;white-space:nowrap}
-.conn.ok{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 12%,transparent)}
-.conn.warn{color:var(--ag-warn-fg);background:color-mix(in srgb,var(--ag-warn) 12%,transparent)}
-.conn.bad{color:var(--ag-bad-fg);background:color-mix(in srgb,var(--ag-bad) 12%,transparent)}
-.sec{display:flex;flex-direction:column;gap:6px;padding-bottom:12px;border-bottom:1px solid var(--ag-border)}
-.sec:last-child{border-bottom:0;padding-bottom:0}
-.head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px}
-h2{font-size:11.5px;line-height:16px;font-weight:600;color:var(--ag-muted)}
+body{padding:14px 18px 28px;background:var(--ag-bg);color:var(--ag-fg);font:12.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+.app{max-width:1120px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+@media (max-width: 720px){body{padding:10px 12px 24px}.app{gap:10px}}
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 0 10px;background:var(--ag-bg);border-bottom:1px solid var(--ag-border)}
+.brand{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.topbar-right{display:flex;align-items:center;gap:8px;flex:none}
+h1{font-size:15px;line-height:22px;font-weight:650;letter-spacing:-.015em;white-space:nowrap}
+h2{font-size:12.5px;line-height:18px;font-weight:600;color:var(--ag-fg)}
+.conn{font-size:11px;line-height:18px;padding:0 8px;border-radius:999px;background:var(--ag-surface);color:var(--ag-muted);font-weight:500;white-space:nowrap}
+.conn.ok{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 13%,transparent)}
+.conn.warn{color:var(--ag-warn-fg);background:color-mix(in srgb,var(--ag-warn) 13%,transparent)}
+.conn.bad{color:var(--ag-bad-fg);background:color-mix(in srgb,var(--ag-bad) 13%,transparent)}
+.port-pill{font:11px/18px ui-monospace,Consolas,monospace;padding:0 8px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-muted);white-space:nowrap}
+.tab-bar-wrap{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.tab-bar{display:flex;gap:4px;padding:3px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);align-self:flex-start;flex-wrap:wrap}
+.bento-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:8px;grid-auto-flow:dense;column-gap:12px;row-gap:0;align-items:start;margin-bottom:-12px}
+.bento-card{position:relative;grid-column:span var(--bento-cols,4);align-self:start;margin-bottom:12px;transition:border-color .15s ease,box-shadow .15s ease,opacity .15s ease}
+.bento-card.dragging{opacity:.55}
+.bento-card.drag-over{border-color:var(--ag-accent)!important;border-style:dashed!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--ag-accent) 22%,transparent)}
+.bento-card.resizing{border-color:var(--ag-accent)!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--ag-accent) 20%,transparent);user-select:none;transition:none!important}
+.bento-card.has-custom-height{display:flex;flex-direction:column;overflow:hidden}
+.bento-card.has-custom-height > :not(.head):not(.classifier-head):not(.bento-resize-handle):not(.bento-resize-hud){min-height:0;overflow-y:auto}
+#hybridSec:not(.has-custom-height){overflow:visible}
+#hybridSec.has-custom-height > #hybridBox{flex:1 1 auto;min-height:0;overflow-y:auto}
+#hybridSec.has-custom-height > #hybridNote{flex:none}
+#routingLogCard.has-custom-height #routingLogBox{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+#routingLogCard.has-custom-height .log-list{flex:1;max-height:none;overflow-y:auto}
+@media (max-width: 919px) and (min-width: 640px){
+  .bento-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .bento-card{grid-column:span var(--bento-cols-md,3)}
+}
+@media (max-width: 639px){
+  .bento-grid{grid-template-columns:minmax(0,1fr);grid-auto-rows:auto;row-gap:12px;margin-bottom:0}
+  .bento-card{grid-column:1 / -1;grid-row-end:auto!important;margin-bottom:0}
+  .bento-span-btn,.bento-resize-handle{display:none!important}
+}
+.bento-grip{display:inline-flex;align-items:center;justify-content:center;color:var(--ag-muted);cursor:grab;font-size:12px;line-height:1;padding:2px 3px;margin:-2px 0 -2px -4px;border-radius:4px;user-select:none;letter-spacing:-1px;flex:none}
+.bento-grip:hover{color:var(--ag-fg);background:var(--ag-surface-hover)}
+.bento-grip:active{cursor:grabbing}
+.bento-span-btn{appearance:none;border:1px solid transparent;background:transparent;color:var(--ag-muted);cursor:pointer;border-radius:5px;padding:1px 5px;font-size:11px;line-height:15px;flex:none}
+.bento-span-btn:hover{color:var(--ag-fg);background:var(--ag-surface-hover);border-color:var(--ag-border)}
+.bento-resize-handle{position:absolute;right:2px;bottom:2px;width:16px;height:16px;cursor:nwse-resize;touch-action:none;z-index:5;border-radius:0 0 10px 0;opacity:.45;transition:opacity .15s ease}
+.bento-resize-handle::before{content:'';position:absolute;right:4px;bottom:4px;width:8px;height:8px;background:linear-gradient(135deg,transparent 0%,transparent 42%,var(--ag-muted) 42%,var(--ag-muted) 54%,transparent 54%,transparent 72%,var(--ag-muted) 72%,var(--ag-muted) 84%,transparent 84%)}
+.bento-card:hover .bento-resize-handle,.bento-card.resizing .bento-resize-handle{opacity:.95}
+.bento-resize-hud{position:absolute;right:22px;bottom:6px;z-index:6;pointer-events:none;font:600 10.5px/14px ui-monospace,Consolas,monospace;padding:2px 7px;border-radius:999px;background:var(--ag-accent);color:#fff;box-shadow:var(--ag-shadow);white-space:nowrap}
+.quota-contents{display:contents}
+.bento-extras{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
+.bento-extras-left{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bento-extras-drawer{display:flex;flex-direction:column;gap:8px}
+.tab-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);border-radius:7px;padding:5px 13px;font-size:12px;line-height:18px;font-weight:500;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease,box-shadow .15s ease}
+.tab-btn:hover{color:var(--ag-fg);background:var(--ag-surface-hover)}
+.tab-btn.active{background:var(--ag-elevated);color:var(--ag-fg);font-weight:600;box-shadow:var(--ag-shadow)}
+.tab-panel{display:flex;flex-direction:column;gap:14px}
+.tab-panel[hidden]{display:none!important}
+.routing-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:14px;align-items:start}
+.routing-side{display:flex;flex-direction:column;gap:14px;min-width:0}
+.prov-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:12px}
+.health-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px}
+@media (max-width: 860px){
+  .routing-grid{grid-template-columns:1fr}
+  .prov-grid{grid-template-columns:1fr}
+}
+.card{padding:14px 16px;border-radius:12px;border:1px solid var(--ag-border);background:var(--ag-elevated);box-shadow:0 1px 2px color-mix(in srgb,var(--ag-fg) 4%,transparent);display:flex;flex-direction:column;gap:10px;min-width:0}
+.gw-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px}
+.gw-kpis{display:flex;flex:1 1 320px;flex-wrap:wrap;align-items:center;gap:8px 14px;min-width:0}
+.gw-kpi{display:flex;flex-direction:column;gap:1px;min-width:0}
+.gw-kpi-lbl{font-size:10.5px;line-height:14px;color:var(--ag-muted)}
+.gw-kpi-val{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;font-weight:550;color:var(--ag-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
+.gw-kpi-val code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;font-weight:550}
+.gw-actions{display:flex;align-items:center;gap:6px;flex:none}
+.head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;flex-wrap:nowrap}
+.head-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:nowrap}
+.head .btns{flex:none;flex-wrap:nowrap;white-space:nowrap}
 .muted{color:var(--ag-muted);font-size:11px;line-height:16px}
-.kv-list{display:flex;flex-direction:column}
-.row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:4px 0}
+.kv-list{display:flex;flex-direction:column;gap:1px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:3px 0}
 .row-label{display:flex;align-items:center;gap:7px;color:var(--ag-muted);font-size:12px;flex:none}
 .row-val{font-size:12px;color:var(--ag-fg);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-variant-numeric:tabular-nums}
-.row-val-wrap{display:flex;align-items:center;gap:6px;min-width:0}
+.row-val-wrap{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
 .btn-xs{padding:2px 7px;font-size:10.5px;line-height:15px}
-.port-editor{display:flex;flex-direction:column;gap:4px;padding:6px 8px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
+.port-editor{display:flex;flex-direction:column;gap:4px;padding:7px 9px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
 .port-input{max-width:140px}
 code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all}
 .dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:color-mix(in srgb,var(--ag-muted) 60%,transparent);flex:none}
@@ -1433,75 +2262,150 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .err{margin-top:4px;padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--ag-bad) 9%,transparent);color:var(--ag-bad-fg);white-space:pre-wrap;word-break:break-word;font-size:11.5px;line-height:17px}
 .ok-note{color:var(--ag-ok-fg);font-size:11px;line-height:16px}
 .btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.btn{appearance:none;border:1px solid var(--ag-border);background:var(--ag-surface);color:var(--ag-fg);border-radius:6px;padding:3px 9px;font-size:11px;line-height:16px;cursor:pointer;transition:background-color .15s ease,border-color .15s ease;white-space:nowrap}
-.btn:hover{background:var(--ag-surface-hover)}.btn[disabled]{opacity:.55;cursor:default}
+.btn{appearance:none;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-fg);border-radius:6px;padding:3px 9px;font-size:11px;line-height:16px;cursor:pointer;transition:background-color .15s ease,border-color .15s ease;white-space:nowrap}
+.btn:hover{background:var(--ag-surface-hover);border-color:var(--ag-border-strong)}.btn[disabled]{opacity:.55;cursor:default}
 .btn.primary{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);border-color:color-mix(in srgb,var(--ag-ok) 35%,transparent);color:var(--ag-ok-fg);font-weight:500}
-.btn.danger{color:var(--ag-bad-fg);border-color:color-mix(in srgb,var(--ag-bad) 30%,transparent)}
-.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--ag-surface);flex:none;flex-wrap:wrap}
+.btn.danger{color:var(--ag-bad-fg);border-color:color-mix(in srgb,var(--ag-bad) 32%,transparent)}
+.btn.active{background:color-mix(in srgb,var(--ag-accent) 13%,transparent);border-color:color-mix(in srgb,var(--ag-accent) 38%,transparent);color:var(--ag-accent-fg);font-weight:500}
+.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--ag-surface);border:1px solid var(--ag-border);flex:none;flex-wrap:wrap}
 .seg-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);border-radius:5px;padding:3px 8px;font-size:11px;line-height:16px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
 .seg-btn:hover{color:var(--ag-fg)}
 .seg-btn[disabled]{opacity:.55;cursor:default}
-.seg-btn.active{background:var(--ag-elevated);color:var(--ag-fg);font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.08)}
-.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 6px;margin:0 -6px;border-radius:8px;cursor:pointer;text-align:left;transition:background-color .15s ease}
-.switch:hover{background:var(--ag-surface)}
+.seg-btn.active{background:var(--ag-elevated);color:var(--ag-fg);font-weight:600;box-shadow:var(--ag-shadow)}
+.seg-xs{padding:1px;border-radius:6px}
+.seg-xs .seg-btn{padding:1px 7px;font-size:10.5px;line-height:15px}
+.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 7px;margin:0 -7px;border-radius:8px;cursor:pointer;text-align:left;transition:background-color .15s ease}
+.switch:hover{background:var(--ag-surface-hover)}
 .switch[disabled]{opacity:.6;cursor:default}
-.sw-title{font-size:12.5px;line-height:17px;font-weight:500;color:var(--ag-fg)}
+.sw-title{font-size:12px;line-height:17px;font-weight:600;color:var(--ag-fg)}
 .pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 20%,transparent);flex:none;transition:background-color .18s ease}
 .pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
 .switch[aria-checked="true"] .pill{background:var(--ag-ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
-.ws-input{flex:1;min-width:0;appearance:none;background:var(--ag-surface);border:1px solid var(--ag-border);color:var(--ag-fg);border-radius:6px;padding:4px 8px;font:11.5px/16px ui-monospace,Consolas,monospace;outline:none}
-.ws-input:focus{border-color:color-mix(in srgb,var(--ag-fg) 40%,transparent)}
-.prov-title{font-size:11px;font-weight:500;color:var(--ag-muted);margin:6px 0 2px}
-.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}
-.model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12.5px}
+.ws-input{flex:1;min-width:0;appearance:none;background:var(--ag-elevated);border:1px solid var(--ag-border);color:var(--ag-fg);border-radius:6px;padding:4px 8px;font:11.5px/16px ui-monospace,Consolas,monospace;outline:none}
+.ws-input:focus{border-color:color-mix(in srgb,var(--ag-fg) 42%,transparent)}
+textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
+.health-group{padding:11px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:4px}
+.prov-title{font-size:11.5px;font-weight:600;color:var(--ag-muted);margin-bottom:2px;display:flex;align-items:center;justify-content:space-between;gap:6px}
+.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid color-mix(in srgb,var(--ag-fg) 5%,transparent)}
+.model-row:first-of-type{border-top:0}
+.model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12px}
 .model-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .badge{font-size:11px;color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .badge.ok{color:var(--ag-ok-fg)}.badge.warn{color:var(--ag-warn-fg)}.badge.bad{color:var(--ag-bad-fg)}
 .note-line{min-height:16px}
 .note-line:empty{display:none}
-.hybrid-card{padding:10px 11px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
-.hybrid-adv{margin-top:4px;padding-top:6px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:4px}
-.classifier-box{margin-top:6px;padding-top:8px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:6px}
+.hybrid-adv{margin-top:4px;padding-top:10px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:6px}
+.quota-list{display:flex;flex-direction:column;gap:10px}
+.quota-pool-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
+.quota-supplier-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+.quota-detail-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
+.quota-footer-links{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:2px}
+.quota-row{min-width:0;overflow:hidden;padding:10px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
+.quota-row-top{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.quota-name-wrap{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+.quota-name{font-size:12px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.q-meter{display:flex;flex-direction:column;gap:4px}
+.q-meter-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.q-meter-lbl{display:inline-flex;align-items:center;gap:5px;font-size:11px;line-height:15px;font-weight:500;color:var(--ag-fg);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.q-meter-meta{display:inline-flex;align-items:baseline;gap:8px;flex:none;white-space:nowrap}
+.q-meter-reset{font-size:10.5px;line-height:14px;color:var(--ag-muted)}
+.q-meter-pct{font:600 11.5px/15px ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums;min-width:34px;text-align:right}
+.q-meter-pct.ok{color:var(--ag-ok-fg)}.q-meter-pct.warn{color:var(--ag-warn-fg)}.q-meter-pct.bad{color:var(--ag-bad-fg)}
+.quota-bar-wrap{display:flex;align-items:center;gap:8px;min-width:0}
+.quota-bar{position:relative;flex:none;display:block;width:100%;height:6px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 11%,transparent);overflow:hidden}
+.quota-bar-wrap .quota-bar{flex:1 1 auto;width:auto;min-width:0}
+.quota-fill{display:block;height:100%;border-radius:999px;min-width:0;transition:width .25s ease;background:var(--ag-ok)}
+.quota-fill.warn{background:var(--ag-warn)}
+.quota-fill.bad{background:var(--ag-bad)}
+.quota-fill.disabled{background:color-mix(in srgb,var(--ag-fg) 24%,transparent)}
+.quota-group-card{padding:11px 13px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:8px}
+.quota-group-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:nowrap}
+.quota-group-title-wrap{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.quota-group-title{font-size:12.5px;font-weight:600;color:var(--ag-fg)}
+.quota-group-models{font-size:10.5px;color:var(--ag-muted);line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.quota-acc-row{display:flex;flex-direction:column;gap:6px;padding:7px 0;border-top:1px solid var(--ag-border)}
+.quota-acc-row:first-of-type{border-top:0;padding-top:2px}
+.quota-window-row{display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px solid color-mix(in srgb,var(--ag-fg) 6%,transparent)}
+.quota-window-row:first-of-type{border-top:0;padding-top:2px}
+.quota-window-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.quota-window-lbl{font-size:11px;font-weight:500;color:var(--ag-fg);display:flex;align-items:center;gap:5px;min-width:0}
+.quota-hint{font-size:10.5px;color:var(--ag-muted);line-height:15px}
+.quota-tick{position:absolute;top:0;bottom:0;width:1px;background:color-mix(in srgb,var(--ag-fg) 42%,transparent);pointer-events:none;z-index:2}
+.quota-tick.hard{background:color-mix(in srgb,var(--ag-bad) 75%,transparent)}
+.quota-tick.soft{background:color-mix(in srgb,var(--ag-warn) 80%,transparent)}
+.quota-pct{flex:none;white-space:nowrap;font:600 11.5px/16px ui-monospace,Consolas,monospace;min-width:34px;text-align:right;font-variant-numeric:tabular-nums}
+.quota-pct.ok{color:var(--ag-ok-fg)}.quota-pct.warn{color:var(--ag-warn-fg)}.quota-pct.bad{color:var(--ag-bad-fg)}
+.quota-row-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10.5px;color:var(--ag-muted);flex-wrap:wrap}
+.quota-buckets{margin-top:2px;padding-top:8px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:8px}
+.supplier-quota{margin-top:2px;padding-top:10px;border-top:1px solid var(--ag-border);display:flex;flex-direction:column;gap:8px}
+.supplier-quota-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.prov-quota-strip{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.quota-warn{padding:6px 9px;border-radius:8px;background:color-mix(in srgb,var(--ag-warn) 12%,transparent);border:1px solid color-mix(in srgb,var(--ag-warn) 32%,transparent);color:var(--ag-warn-fg);font-size:11px;line-height:15px;word-break:break-word}
+.roles-list{display:flex;flex-direction:column;gap:8px}
+.role-card{padding:10px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
+.role-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.role-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+.role-title-txt{font-size:12.5px;font-weight:600;color:var(--ag-fg)}
+.role-desc{font-size:11px;color:var(--ag-muted);line-height:15px}
+.role-effort-strip{display:flex;align-items:center;justify-content:space-between;gap:7px;padding-top:2px;flex-wrap:wrap}
+.role-effort-bounds{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.effort-bound-wrap{display:inline-flex;align-items:center;gap:4px}
+.effort-bound-lbl{font-size:10.5px;color:var(--ag-muted);white-space:nowrap}
+.esc-drawer{margin-top:2px;padding:8px 9px;border-radius:8px;border:1px dashed var(--ag-border-strong);background:var(--ag-surface);display:flex;flex-direction:column;gap:5px}
+.preset-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.tag{font-size:10px;line-height:15px;padding:0 6px;border-radius:5px;border:1px solid var(--ag-border);background:var(--ag-surface);color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.tag.local,.tag.ok{color:var(--ag-ok-fg);border-color:color-mix(in srgb,var(--ag-ok) 32%,transparent);background:color-mix(in srgb,var(--ag-ok) 8%,transparent)}
+.tag.shared{color:var(--ag-muted)}
+.tag.override,.tag.warn,.tag.quota-fb{color:var(--ag-warn-fg);border-color:color-mix(in srgb,var(--ag-warn) 38%,transparent);background:color-mix(in srgb,var(--ag-warn) 10%,transparent)}
+.tag.bad{color:var(--ag-bad-fg);border-color:color-mix(in srgb,var(--ag-bad) 36%,transparent);background:color-mix(in srgb,var(--ag-bad) 9%,transparent)}
+.tag.custom,.tag.accent{color:var(--ag-accent-fg);border-color:color-mix(in srgb,var(--ag-accent) 34%,transparent);background:color-mix(in srgb,var(--ag-accent) 9%,transparent)}
+.tag.effort{color:var(--ag-muted);font-size:10px;line-height:14px;padding:0 5px}
 .classifier-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.classifier-log{display:flex;flex-direction:column;gap:4px;margin-top:2px}
-.log-list{display:flex;flex-direction:column;gap:4px;max-height:190px;overflow-y:auto;padding:5px 6px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
-.log-item{display:flex;flex-direction:column;gap:2px;padding:4px 5px;border-radius:6px;font-size:11px;line-height:15px}
-.log-item:hover{background:var(--ag-surface)}
+.role-fb-row{display:flex;flex-direction:column;gap:5px;padding:8px 10px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface)}
+.sim-box{display:flex;flex-direction:column;gap:7px}
+.sim-result{padding:8px 10px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:4px;font-size:11px;line-height:16px}
+.sim-result-badges{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.log-list{display:flex;flex-direction:column;gap:0;max-height:220px;overflow-y:auto;padding:0;border-radius:0;border:0;background:transparent}
+.log-item{display:flex;flex-direction:column;gap:3px;padding:7px 6px;border-radius:6px;border-bottom:1px solid var(--ag-border);font-size:11px;line-height:15px;transition:background-color .12s ease}
+.log-item:last-child{border-bottom:0}
+.log-item:hover{background:var(--ag-surface-hover)}
 .log-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
-.log-name{font-weight:500;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
-.log-meta{color:var(--ag-muted);font-size:10.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
-.log-route{color:var(--ag-muted);font-size:10.5px;line-height:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
-.tier-list{display:flex;flex-direction:column;gap:4px;padding:4px 0}
+.log-main{display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap}
+.log-name{font-size:12px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px}
+.log-role-badge{display:inline-flex;align-items:center;font-size:10px;line-height:14px;padding:0 5px;border-radius:999px;font-weight:500;white-space:nowrap;border:1px solid transparent}
+.log-role-badge.role-worker{color:#2563eb;background:color-mix(in srgb,#3b82f6 12%,transparent);border-color:color-mix(in srgb,#3b82f6 26%,transparent)}
+.log-role-badge.role-verifier{color:#b45309;background:color-mix(in srgb,#f59e0b 14%,transparent);border-color:color-mix(in srgb,#f59e0b 30%,transparent)}
+.log-role-badge.role-researcher{color:#7c3aed;background:color-mix(in srgb,#8b5cf6 12%,transparent);border-color:color-mix(in srgb,#8b5cf6 26%,transparent)}
+.log-role-badge.role-muted{color:var(--ag-muted);background:var(--ag-surface);border-color:var(--ag-border)}
+.log-role-badge.role-custom{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 12%,transparent);border-color:color-mix(in srgb,var(--ag-ok) 28%,transparent)}
+.log-meta{color:var(--ag-muted);font-size:10.5px;white-space:nowrap;font-variant-numeric:tabular-nums;flex:none}
+.log-route{color:var(--ag-muted);font-size:11px;line-height:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
+.tier-list{display:flex;flex-direction:column;gap:5px;padding:2px 0}
 .tier-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:26px}
 .tier-label{font-size:11.5px;color:var(--ag-muted);flex:none}
 .tier-picker{position:relative;flex:1;min-width:0;display:flex;justify-content:flex-end}
 .tier-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tier-menu{display:flex;flex-direction:column;gap:2px;margin-top:4px;padding:4px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated);max-height:240px;overflow-y:auto;overflow-x:hidden}
+.tier-menu{display:flex;flex-direction:column;gap:2px;margin-top:3px;padding:4px;border-radius:8px;border:1px solid var(--ag-border-strong);background:var(--ag-elevated);max-height:240px;overflow-y:auto;overflow-x:hidden;box-shadow:var(--ag-shadow)}
 .tier-opt{appearance:none;border:0;background:transparent;color:var(--ag-fg);text-align:left;padding:5px 8px;border-radius:5px;font-size:11.5px;line-height:1.4;min-height:26px;flex:none;width:100%;box-sizing:border-box;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tier-opt:hover{background:var(--ag-surface-hover)}
 .tier-opt.active{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);color:var(--ag-ok-fg);font-weight:500}
-.hybrid-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:4px}
-.prov-list{display:flex;flex-direction:column;gap:8px}
-.prov-card{padding:9px 10px;border-radius:9px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
-.prov-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hybrid-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:3px}
+.prov-card{padding:12px 13px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:7px;min-width:0}
+.prov-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .prov-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
 .prov-card-name{font-size:12.5px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tag{font-size:10.5px;line-height:16px;padding:0 6px;border-radius:5px;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-muted);white-space:nowrap}
-.tag.local{color:var(--ag-ok-fg);border-color:color-mix(in srgb,var(--ag-ok) 30%,transparent)}
-.tag.shared{color:var(--ag-muted)}
-.tag.override{color:var(--ag-warn-fg);border-color:color-mix(in srgb,var(--ag-warn) 35%,transparent)}
 .prov-url{font:11px/15px ui-monospace,Consolas,monospace;color:var(--ag-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chip-list{display:flex;flex-wrap:wrap;gap:5px}
-.chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-elevated);font-size:11px;line-height:16px;max-width:100%}
+.chip-list{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-surface);font-size:11px;line-height:16px;max-width:100%}
 .chip-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
 .chip-meta{font-size:10px;color:var(--ag-muted)}
 .chip-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);cursor:pointer;font-size:10.5px;padding:0 2px;line-height:14px;border-radius:4px}
 .chip-btn:hover{color:var(--ag-fg);background:var(--ag-surface-hover)}
 .chip-btn.active{color:var(--ag-ok-fg);font-weight:600}
-.drawer{padding:10px 11px;border-radius:10px;border:1px solid color-mix(in srgb,var(--ag-fg) 18%,transparent);background:var(--ag-elevated);display:flex;flex-direction:column;gap:8px}
-.field{display:flex;flex-direction:column;gap:3px}
+.drawer{padding:11px 12px;border-radius:10px;border:1px solid var(--ag-border-strong);background:var(--ag-elevated);display:flex;flex-direction:column;gap:8px;box-shadow:var(--ag-shadow)}
+.field{display:flex;flex-direction:column;gap:3px;min-width:0}
 .field-label{font-size:11px;color:var(--ag-muted);font-weight:500}
-.field-row{display:flex;gap:6px;align-items:center}
+.field-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .field-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .check-row{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:2px 0}
 .check-label{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--ag-fg);cursor:pointer}
@@ -1513,25 +2417,165 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .effort-pills{display:flex;flex-wrap:wrap;gap:4px}
 .effort-pill{appearance:none;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-muted);border-radius:999px;padding:2px 8px;font-size:10.5px;cursor:pointer}
 .effort-pill.active{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);border-color:color-mix(in srgb,var(--ag-ok) 40%,transparent);color:var(--ag-ok-fg);font-weight:500}
-:is(button):focus-visible{outline:2px solid color-mix(in srgb,var(--ag-fg) 45%,transparent);outline-offset:1px}
+.sep-line{border:0;border-top:1px dashed var(--ag-border);margin:2px 0}
+.empty-box{padding:18px 12px;text-align:center;border-radius:9px;border:1px dashed var(--ag-border-strong);background:var(--ag-elevated);display:flex;flex-direction:column;gap:5px;align-items:center}
+:is(button):focus-visible{outline:2px solid color-mix(in srgb,var(--ag-accent) 60%,transparent);outline-offset:1px}
 @media (prefers-reduced-motion: reduce){
-  .btn,.seg-btn,.switch,.pill,.pill::after{transition:none!important}
+  .btn,.tab-btn,.seg-btn,.switch,.pill,.pill::after,.quota-fill{transition:none!important}
 }
 </style></head><body><main class="app">
-<header class="topbar"><div class="brand"><span id="connDot" class="dot"></span><h1 id="panelTitle">供应商模型控制台</h1><span id="connBadge" class="conn">…</span></div><span id="ver" class="muted"></span></header>
-<section class="sec" id="hybridSec"><div class="hybrid-card"><div class="head"><h2 id="hybridTitle">原生混合网关 (OAuth + 第三方共存)</h2><span id="hybridBadge" class="conn">…</span></div><div id="hybridBox" class="kv-list muted">读取状态中…</div><div id="hybridNote" class="muted note-line"></div></div></section>
-<section class="sec" id="providersSec"><div class="head"><h2 id="providersTitle">供应商与模型管理</h2><button id="addProviderBtn" type="button" class="btn primary">+ 添加供应商</button></div><div id="providerNote" class="muted note-line"></div><div id="providerFormWrap"></div><div id="providerList" class="prov-list muted">读取状态中…</div></section>
-<section class="sec" id="healthSec"><div class="head"><h2 id="healthTitle">模型状态</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button></div></div><div id="probeNote" class="muted note-line"></div><div id="healthList"></div></section>
+<header class="topbar">
+  <div class="brand">
+    <span id="connDot" class="dot"></span>
+    <h1 id="panelTitle">供应商模型控制台</h1>
+    <span id="connBadge" class="conn">…</span>
+    <span id="headerPortPill" class="port-pill">50110</span>
+  </div>
+  <div class="topbar-right">
+    <button id="headerRefreshBtn" type="button" class="btn">热刷新原生模型</button>
+    <span id="ver" class="muted"></span>
+  </div>
+</header>
+<div class="tab-bar-wrap">
+  <nav id="consoleTabs" class="tab-bar" role="tablist">
+    <button id="tabBtnOverview" type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">概览与额度</button>
+    <button id="tabBtnRouting" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="routing">蜂群智能路由</button>
+    <button id="tabBtnProviders" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="providers">供应商管理</button>
+  </nav>
+  <button id="resetLayoutBtn" type="button" class="btn btn-xs">重置布局</button>
+</div>
+<div id="tabOverview" class="tab-panel" role="tabpanel">
+  <div id="overviewGrid" class="bento-grid">
+    <section class="card bento-card" id="hybridSec" data-card-id="gateway" data-default-cols="8" draggable="true">
+      <div class="head"><div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="hybridTitle">原生混合网关 (OAuth + 第三方共存)</h2><span id="hybridBadge" class="conn">…</span></div><div class="btns"><button type="button" class="bento-span-btn" data-span-for="gateway" title="切换卡片宽度">⤡</button></div></div>
+      <div id="hybridBox" class="muted">读取状态中…</div>
+      <div id="hybridNote" class="muted note-line"></div>
+    </section>
+    <div id="quotaBox" class="quota-contents"></div>
+    <section class="card bento-card" id="healthSec" data-card-id="health" data-default-cols="8" draggable="true">
+      <div class="head"><div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="healthTitle">模型状态</h2></div><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button><button type="button" class="bento-span-btn" data-span-for="health" title="切换卡片宽度">⤡</button></div></div>
+      <div id="probeNote" class="muted note-line"></div>
+      <div id="healthList" class="health-grid"></div>
+    </section>
+  </div>
+  <section id="quotaSec" class="bento-extras-drawer">
+    <div class="bento-extras">
+      <div class="bento-extras-left">
+        <span id="quotaTitle" class="muted">原生模型额度</span>
+        <span id="quotaUpdatedBadge" class="tag">—</span>
+      </div>
+      <div id="quotaToggleBar" class="btns">
+        <button id="quotaRefreshBtn" type="button" class="btn btn-xs">刷新额度</button>
+      </div>
+    </div>
+    <div id="quotaExtrasBox"></div>
+  </section>
+</div>
+<div id="tabRouting" class="tab-panel" role="tabpanel" hidden>
+  <section id="routingSec" class="tab-panel">
+    <div id="routingNote" class="muted note-line"></div>
+    <div id="routingGrid" class="bento-grid">
+      <div class="card bento-card" id="rolesCard" data-card-id="roles" data-default-cols="8" draggable="true">
+        <div class="head">
+          <div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="rolesTitle">蜂群分角色模型路由</h2></div>
+          <div class="btns"><button id="addCustomRoleBtn" type="button" class="btn primary">+ 添加自定义角色</button><button type="button" class="bento-span-btn" data-span-for="roles" title="切换卡片宽度">⤡</button></div>
+        </div>
+        <div id="customRoleFormWrap"></div>
+        <div id="rolesList" class="roles-list muted">读取状态中…</div>
+      </div>
+      <div class="card bento-card" id="swarmClassifierBox" data-card-id="classifier" data-default-cols="4" draggable="true"></div>
+      <div class="card bento-card" id="swarmQuotaFallbackBox" data-card-id="quota-linkage" data-default-cols="4" draggable="true"></div>
+      <div class="card bento-card" id="routingLogCard" data-card-id="routing-log" data-default-cols="4" draggable="true">
+        <div id="routingLogBox"></div>
+      </div>
+      <div class="card bento-card" id="routingSimCard" data-card-id="simulator" data-default-cols="4" draggable="true">
+        <div id="simFormWrap" class="sim-box"></div>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="tabProviders" class="tab-panel" role="tabpanel" hidden>
+  <section class="card" id="providersSec">
+    <div class="head"><h2 id="providersTitle">供应商与模型管理</h2><button id="addProviderBtn" type="button" class="btn primary">+ 添加供应商</button></div>
+    <div id="providerNote" class="muted note-line"></div>
+    <div id="providerFormWrap"></div>
+    <div id="providerList" class="prov-grid muted">读取状态中…</div>
+  </section>
+</div>
 </main><script>
 const { locale, t, diagnostic } = ${localeExpression(preferredLocale)}
 document.documentElement.lang = locale
 document.title = t('供应商模型控制台')
-for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#hybridTitle": "原生混合网关 (OAuth + 第三方共存)", "#hybridBox": "读取状态中…", "#providersTitle": "供应商与模型管理", "#addProviderBtn": "+ 添加供应商", "#providerList": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态"})) {
+for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#headerRefreshBtn": "热刷新原生模型", "#tabBtnOverview": "概览与额度", "#tabBtnRouting": "蜂群智能路由", "#tabBtnProviders": "供应商管理", "#resetLayoutBtn": "重置布局", "#hybridTitle": "原生混合网关 (OAuth + 第三方共存)", "#hybridBox": "读取状态中…", "#quotaTitle": "原生模型额度", "#quotaRefreshBtn": "刷新额度", "#quotaBox": "读取状态中…", "#rolesTitle": "蜂群分角色模型路由", "#addCustomRoleBtn": "+ 添加自定义角色", "#rolesList": "读取状态中…", "#providersTitle": "供应商与模型管理", "#addProviderBtn": "+ 添加供应商", "#providerList": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态"})) {
   document.querySelector(selector).textContent = t(label)
 }
 const token = new URLSearchParams(location.search).get('token') || ''
 const ALL_PROTOCOLS = ['openai-responses', 'openai', 'anthropic', 'gemini']
 const ALL_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const BUILTIN_ROLES = ['worker', 'verifier', 'researcher', 'monitor', 'narrator']
+const RESERVED_ROLE_IDS = new Set(['worker', 'verifier', 'researcher', 'monitor', 'narrator', 'all', 'coordinator'])
+const CUSTOM_ROLE_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
+const EFFORT_SUFFIX_RE = /-(?:off|minimal|low|medium|high|xhigh|max)$/i
+const SOFT_QUOTA_THRESHOLDS = [0, 0.25, 0.35, 0.5]
+const HARD_QUOTA_THRESHOLDS = [0.1, 0.2, 0.3]
+const DEFAULT_ROLE_EFFORT_UI = {
+  worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+  verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+  researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+  monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+  narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+}
+const DEFAULT_ROLE_ESCALATION_UI = {
+  worker: { lowModel: '', highModel: '', maxModel: '' },
+  verifier: { lowModel: '', highModel: '', maxModel: '' },
+  researcher: { lowModel: '', highModel: '', maxModel: '' },
+  monitor: { lowModel: '', highModel: '', maxModel: '' },
+  narrator: { lowModel: '', highModel: '', maxModel: '' },
+}
+const NATIVE_SWARM_MODELS = [
+  ['gemini-4-neon-low', 'Gemini Neon (Low)'],
+  ['gemini-4-neon-medium', 'Gemini Neon (Medium)'],
+  ['gemini-4-neon-high', 'Gemini Neon (High)'],
+  ['gemini-4-neon-xhigh', 'Gemini Neon (XHigh)'],
+  ['gemini-4-carbon-low', 'Gemini Carbon (Low)'],
+  ['gemini-4-carbon-medium', 'Gemini Carbon (Medium)'],
+  ['gemini-4-carbon-high', 'Gemini Carbon (High)'],
+  ['gemini-4-hydrogen-low', 'Gemini Hydrogen (Low)'],
+  ['gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)'],
+  ['gemini-4-hydrogen-high', 'Gemini Hydrogen (High)'],
+  ['gemini-4-hydrogen-xhigh', 'Gemini Hydrogen (XHigh)'],
+  ['gemini-helium-low', 'Gemini Helium (Low)'],
+  ['gemini-helium-medium', 'Gemini Helium (Medium)'],
+  ['gemini-helium-high', 'Gemini Helium (High)'],
+  ['gemini-helium-xhigh', 'Gemini Helium (XHigh)'],
+  ['claude-opus-5-5-low', 'Claude Opus 5.5 (Low)'],
+  ['claude-opus-5-5-medium', 'Claude Opus 5.5 (Medium)'],
+  ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)'],
+  ['claude-sonnet-5-5-low', 'Claude Sonnet 5.5 (Low)'],
+  ['claude-sonnet-5-5-medium', 'Claude Sonnet 5.5 (Medium)'],
+  ['claude-sonnet-5-5-high', 'Claude Sonnet 5.5 (High)'],
+]
+const CUSTOM_ROLE_PRESETS = [
+  {
+    id: 'architect',
+    label: '架构师',
+    description: '负责系统架构设计、模块边界、技术方案与跨文件重构规划',
+    keywords: ['architect', 'architecture', 'design', 'rfc', '架构', '技术方案', '设计'],
+  },
+  {
+    id: 'chore',
+    label: '文档/轻改',
+    description: '负责文档更新、文案微调、注释补充、格式化与小改动',
+    keywords: ['chore', 'docs', 'readme', 'typo', 'copy', 'comment', '文档', '文案', '轻改', '错别字'],
+  },
+  {
+    id: 'security',
+    label: '安全审计',
+    description: '负责安全漏洞排查、鉴权权限审计、注入风险与敏感数据检查',
+    keywords: ['security', 'audit', 'vuln', 'xss', 'auth', '安全', '审计', '漏洞', '权限'],
+  },
+]
+let activeTab = 'overview'
 let probing = false
 let lastSig = ''
 let lastProvidersSig = ''
@@ -1539,15 +2583,31 @@ let openTierPicker = ''
 let openHybridAdvanced = false
 let openPortEditor = false
 let hybridPortDraft = ''
-let openRoutingLog = false
+let openQuotaBuckets = false
+let openAllQuotaModels = false
+let openPerModelQuota = false
+let openOtherSupplierQuotas = {}
+let lastSupplierQuotas = null
+let lastHealthSig = ''
+let lastRoutingLogSig = ''
+let openRoleEscalation = {}
+let openRoleFallbacks = false
+let openRoutingLog = true
 let routingLogEntries = null
 let routingLogLoading = false
 let routingLogError = ''
+let confirmDeleteRoleId = ''
+let customRoleForm = null
+let simInitialized = false
+let simRunning = false
+let simResult = null
+let simError = ''
 let lastHybridData = null
 let lastCatalogData = []
 let lastProvidersData = []
 let confirmDeleteId = ''
 let providerForm = null
+
 function syncTheme() {
   try {
     const bg = getComputedStyle(document.body).backgroundColor
@@ -1574,12 +2634,228 @@ function el(tag, cls, text) {
   if (text !== undefined) node.textContent = String(text)
   return node
 }
+function setRoutingNote(msg, isErr) {
+  const n = document.getElementById('routingNote')
+  if (n) {
+    n.className = (isErr ? 'err' : 'muted') + ' note-line'
+    n.textContent = msg || ''
+  }
+}
+function setHybridNote(msg) {
+  const n = document.getElementById('hybridNote')
+  if (n) n.textContent = msg || ''
+}
+function switchTab(tabName) {
+  const valid = ['overview', 'routing', 'providers'].includes(tabName) ? tabName : 'overview'
+  activeTab = valid
+  const map = { overview: 'tabOverview', routing: 'tabRouting', providers: 'tabProviders' }
+  const btnMap = { overview: 'tabBtnOverview', routing: 'tabBtnRouting', providers: 'tabBtnProviders' }
+  for (const [k, panelId] of Object.entries(map)) {
+    const panel = document.getElementById(panelId)
+    if (panel) panel.hidden = k !== valid
+    const btn = document.getElementById(btnMap[k])
+    if (btn) {
+      btn.className = 'tab-btn' + (k === valid ? ' active' : '')
+      btn.setAttribute('aria-selected', k === valid ? 'true' : 'false')
+    }
+  }
+  if (valid === 'routing') {
+    ensureSimForm()
+    if (routingLogEntries === null && !routingLogLoading) void fetchRoutingLog()
+  }
+  // Cards in a hidden panel measure 0px, so their row spans can only be computed once shown.
+  // Measure now as well: a webview may starve animation frames, and unspanned cards overlap.
+  if (valid !== 'providers') syncBentoMasonry(valid)
+  scheduleBentoMasonry()
+}
 function formatCompactTokens(num) {
   const n = Number(num)
   if (!Number.isFinite(n) || n <= 0) return ''
   if (n >= 1000000) return (n % 1000000 === 0 ? (n / 1000000) : (n / 1000000).toFixed(1)) + 'M'
   if (n >= 1000) return Math.round(n / 1000) + 'K'
   return String(n)
+}
+function formatEffortBadge(effort) {
+  const e = String(effort || '').trim().toLowerCase()
+  if (!e) return ''
+  if (e === 'xhigh') return 'XHigh'
+  return e.charAt(0).toUpperCase() + e.slice(1)
+}
+function formatEffortRangeBadge(entry) {
+  if (!entry || entry.mode !== 'auto') return t("固定")
+  const lo = formatEffortBadge(entry.minEffort)
+  const hi = formatEffortBadge(entry.maxEffort)
+  if (lo && hi) return t("自动 ({0})", lo === hi ? lo : (lo + '–' + hi))
+  if (lo) return t("自动 ({0})", lo + '+')
+  if (hi) return t("自动 ({0})", '≤' + hi)
+  return t("自动档")
+}
+function formatShortModel(modelId) {
+  const s = String(modelId || '').trim()
+  if (!s) return ''
+  const afterColon = s.includes('::') ? s.split('::').slice(1).join('::') : s
+  return afterColon.replace(/^gemini-4-/, '').replace(/^gemini-/, '').replace(/^claude-/, '')
+}
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return '—'
+  const ms = Date.parse(isoStr)
+  if (!Number.isFinite(ms)) return '—'
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+  if (diffSec < 45) return t("刚刚")
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return t("{0} 分钟前", diffMin)
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return t("{0} 小时前", diffHr)
+  return t("{0} 天前", Math.floor(diffHr / 24))
+}
+function formatResetCountdown(isoStr, resetPassed) {
+  if (resetPassed) return t("已重置")
+  if (!isoStr) return ''
+  const ms = Date.parse(isoStr)
+  if (!Number.isFinite(ms)) return ''
+  const diffMs = ms - Date.now()
+  if (diffMs <= 0) return t("已重置")
+  const mins = Math.floor(diffMs / 60000)
+  if (mins < 1) return t("即将重置")
+  if (mins < 60) return t("{0}分钟后重置", mins)
+  const hrs = Math.floor(mins / 60)
+  const remMins = mins % 60
+  if (hrs < 24) return t("{0}时{1}分后重置", hrs, remMins)
+  const days = Math.floor(hrs / 24)
+  const remHrs = hrs % 24
+  return t("{0}天{1}时后重置", days, remHrs)
+}
+function getEffectiveNativeQuota(h) {
+  if (h?.nativeQuota && Number(h.nativeQuota.modelCount) > 0) return h.nativeQuota
+  if (h?.gatewayStatus?.nativeQuota && Number(h.gatewayStatus.nativeQuota.modelCount) > 0) return h.gatewayStatus.nativeQuota
+  return h?.nativeQuota || h?.gatewayStatus?.nativeQuota || null
+}
+function lookupQuotaForModel(nq, modelId) {
+  const id = String(modelId || '').trim()
+  if (!id || id === '__follow_main__') return null
+  if (id.includes('::')) return { isThirdParty: true }
+  const isKnownNative = NATIVE_SWARM_MODELS.some(pair => pair[0] === id) || /^(?:gemini|claude)-/i.test(id)
+  if (nq?.byModelId && nq.byModelId[id]) {
+    return { ...nq.byModelId[id], found: true, isThirdParty: false }
+  }
+  const baseId = id.replace(EFFORT_SUFFIX_RE, '')
+  if (Array.isArray(nq?.models)) {
+    const fam = nq.models.find(m => m.baseModelId === baseId || (Array.isArray(m.modelIds) && m.modelIds.includes(id)))
+    if (fam) {
+      return {
+        displayName: fam.displayName,
+        remainingFraction: fam.remainingFraction,
+        resetTime: fam.resetTime,
+        resetPassed: fam.resetPassed,
+        available: fam.available,
+        state: fam.state,
+        bindingWindow: fam.bindingWindow || '',
+        pool: fam.pool || '',
+        found: true,
+        isThirdParty: false,
+      }
+    }
+  }
+  if (!isKnownNative) return { isThirdParty: true }
+  return { found: false, isThirdParty: false }
+}
+function quotaSeverity(frac, available, hardTh, softTh) {
+  if (available === false) return 'bad'
+  if (typeof frac !== 'number' || !Number.isFinite(frac)) return 'ok'
+  if (frac <= hardTh) return 'bad'
+  if (softTh > hardTh && frac <= softTh) return 'warn'
+  return 'ok'
+}
+function formatAvailabilityLabel(state, available) {
+  if (state === 'MODEL_AVAILABILITY_STATE_CONGESTED') return { text: t("拥堵"), cls: 'bad' }
+  if (state === 'MODEL_AVAILABILITY_STATE_HIGH_TRAFFIC') return { text: t("高负载"), cls: 'warn' }
+  if (available === false) return { text: t("不可用"), cls: 'bad' }
+  return { text: t("正常"), cls: 'ok' }
+}
+function readNormalizedRoleEffort(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = {}
+  for (const role of BUILTIN_ROLES) {
+    const def = DEFAULT_ROLE_EFFORT_UI[role]
+    const entry = src[role] && typeof src[role] === 'object' && !Array.isArray(src[role]) ? src[role] : {}
+    const mode = (entry.mode === 'auto' || entry.mode === 'fixed') ? entry.mode : def.mode
+    let minEffort = ALL_EFFORTS.includes(String(entry.minEffort || '').toLowerCase()) ? String(entry.minEffort).toLowerCase() : ''
+    let maxEffort = ALL_EFFORTS.includes(String(entry.maxEffort || '').toLowerCase()) ? String(entry.maxEffort).toLowerCase() : ''
+    if (minEffort && maxEffort && ALL_EFFORTS.indexOf(minEffort) > ALL_EFFORTS.indexOf(maxEffort)) {
+      maxEffort = minEffort
+    }
+    out[role] = { mode, minEffort, maxEffort }
+  }
+  return out
+}
+function readNormalizedRoleEscalation(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = {}
+  for (const role of BUILTIN_ROLES) {
+    const entry = src[role] && typeof src[role] === 'object' && !Array.isArray(src[role]) ? src[role] : {}
+    out[role] = {
+      lowModel: typeof entry.lowModel === 'string' ? entry.lowModel.trim() : '',
+      highModel: typeof entry.highModel === 'string' ? entry.highModel.trim() : '',
+      maxModel: typeof entry.maxModel === 'string' ? entry.maxModel.trim() : '',
+    }
+  }
+  return out
+}
+function readNormalizedQuotaFallback(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const threshold = typeof src.threshold === 'number' && Number.isFinite(src.threshold) ? src.threshold : 0.2
+  let softThreshold = typeof src.softThreshold === 'number' && Number.isFinite(src.softThreshold) ? src.softThreshold : 0.35
+  if (softThreshold > 0 && softThreshold < threshold) softThreshold = threshold
+  const act = String(src.softAction || 'downshift_effort').trim().toLowerCase()
+  const softAction = ['none', 'downshift_effort', 'use_low_model'].includes(act) ? act : 'downshift_effort'
+  const chain = Array.isArray(src.fallbackChain) ? src.fallbackChain.map(s => String(s || '').trim()).filter(Boolean).slice(0, 6) : []
+  return {
+    enabled: src.enabled !== false,
+    softThreshold,
+    softAction,
+    threshold,
+    fallbackModel: String(src.fallbackModel || '').trim(),
+    fallbackChain: chain,
+    respectRoleEffort: src.respectRoleEffort !== false,
+    roleFallbacks: src.roleFallbacks && typeof src.roleFallbacks === 'object' ? src.roleFallbacks : {},
+  }
+}
+function readRoleFallback(qf, roleId) {
+  const src = Object.hasOwn(qf.roleFallbacks, roleId) ? qf.roleFallbacks[roleId] : null
+  return {
+    model: String(src?.model || ''),
+    effort: {
+      mode: ['auto', 'fixed'].includes(src?.effort?.mode) ? src.effort.mode : 'inherit',
+      minEffort: String(src?.effort?.minEffort || ''),
+      maxEffort: String(src?.effort?.maxEffort || ''),
+    },
+  }
+}
+// Pools come first: many models share one pool, so listing each model repeats the same figure.
+function buildLowQuotaSummary(nq, qf) {
+  const limit = Math.max(qf.threshold, qf.softThreshold || 0)
+  const format = list => list
+    .sort((a, b) => a.frac - b.frac)
+    .map(item => item.name + ' (' + Math.round(item.frac * 100) + '%)')
+  const groups = Array.isArray(nq?.groups) ? nq.groups : []
+  if (groups.length) {
+    return format(groups
+      .filter(g => typeof g.effectiveRemaining === 'number' && g.effectiveRemaining <= limit)
+      .map(g => ({ name: formatQuotaGroupTitle(g.groupName), frac: g.effectiveRemaining }))).join('、')
+  }
+  let low = []
+  if (Array.isArray(nq?.models) && nq.models.length) {
+    low = nq.models
+      .filter(m => !m.disabled && m.recommended !== false)
+      .map(m => ({ name: m.displayName || m.baseModelId, frac: m.resetPassed ? 1 : m.remainingFraction, blocked: m.available === false }))
+      .filter(m => m.blocked || (typeof m.frac === 'number' && m.frac <= limit))
+  } else if (Array.isArray(nq?.lowQuotaModels)) {
+    low = nq.lowQuotaModels
+      .filter(m => !/^tab_|-(?:sonar|tiered|worker-agy|image)$/i.test(String(m.modelId || '')))
+      .map(m => ({ name: String(m.modelId || ''), frac: m.remainingFraction }))
+  }
+  const names = format(low.map(m => ({ name: m.name, frac: Number(m.frac) || 0 })))
+  return names.slice(0, 4).join('、') + (names.length > 4 ? ' +' + (names.length - 4) : '')
 }
 function makeRow(label, value, dotCls, titleText) {
   const row = el('div', 'row')
@@ -1603,12 +2879,10 @@ function makeHybridSwitch(key, title, note, checked) {
     btn.disabled = true
     try {
       const res = await postApi('/api/hybrid/config', { [key]: !checked })
-      if (res && res.ok === false && res.error) {
-        document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
-      }
+      if (res && res.ok === false && res.error) setHybridNote(t("更新失败：") + res.error)
       await tick(true)
     } catch (e) {
-      document.getElementById('hybridNote').textContent = t("开关更新失败：") + e.message
+      setHybridNote(t("开关更新失败：") + e.message)
     } finally {
       btn.disabled = false
     }
@@ -1635,12 +2909,37 @@ function makeSwarmClassifierSwitch(field, title, note, checked, currentClassifie
           [field]: !checked,
         },
       })
-      if (res && res.ok === false && res.error) {
-        document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
-      }
+      if (res && res.ok === false && res.error) setRoutingNote(t("更新失败：") + res.error, true)
       await tick(true)
     } catch (e) {
-      document.getElementById('hybridNote').textContent = t("开关更新失败：") + e.message
+      setRoutingNote(t("开关更新失败：") + e.message, true)
+    } finally {
+      btn.disabled = false
+    }
+  })
+  return btn
+}
+function makeSwarmQuotaFallbackSwitch(field, title, note, checked, currentQuotaFallback) {
+  const btn = el('button', 'switch')
+  btn.type = 'button'
+  btn.setAttribute('role', 'switch')
+  btn.setAttribute('aria-checked', checked ? 'true' : 'false')
+  const info = el('span')
+  info.append(el('div', 'sw-title', title), el('div', 'muted', note))
+  btn.append(info, el('span', 'pill'))
+  btn.addEventListener('click', async () => {
+    btn.disabled = true
+    try {
+      const res = await postApi('/api/hybrid/config', {
+        swarmQuotaFallback: {
+          ...currentQuotaFallback,
+          [field]: !checked,
+        },
+      })
+      if (res && res.ok === false && res.error) setRoutingNote(t("更新失败：") + res.error, true)
+      await tick(true)
+    } catch (e) {
+      setRoutingNote(t("开关更新失败：") + e.message, true)
     } finally {
       btn.disabled = false
     }
@@ -1672,9 +2971,42 @@ function buildTierOptions(catalog, currentVal) {
       opts.push({ value: ref, label: p.name + ' / ' + m })
     }
   }
-  if (currentVal && !seen.has(currentVal)) {
-    opts.push({ value: currentVal, label: currentVal })
+  if (currentVal && !seen.has(currentVal)) opts.push({ value: currentVal, label: currentVal })
+  return opts
+}
+function buildEffortBoundOptions() {
+  const opts = [{ value: '', label: t("不限") }]
+  for (const eff of ALL_EFFORTS) opts.push({ value: eff, label: formatEffortBadge(eff) })
+  return opts
+}
+function buildQuotaFallbackModelOptions(catalog, gw, currentVal, emptyLabel) {
+  const opts = [{ value: '', label: emptyLabel || t("自动选择（最佳健康第三方模型）") }]
+  const seen = new Set([''])
+  const entries = Array.isArray(gw?.entries) ? gw.entries : []
+  if (entries.length) {
+    for (const e of entries) {
+      const val = String(e.modelId || e.baseModelId || e.ref || '').trim()
+      if (!val || seen.has(val)) continue
+      seen.add(val)
+      const prov = String(e.providerName || e.providerId || '').trim()
+      const base = String(e.model || e.baseModelId || val).trim()
+      const eff = formatEffortBadge(e.effort)
+      const modelLabel = eff ? (base + ' (' + eff + ')') : base
+      opts.push({ value: val, label: prov ? (prov + ' / ' + modelLabel) : modelLabel })
+    }
+  } else {
+    for (const p of (catalog || [])) {
+      for (const m of (p.models || [])) {
+        const cleanModel = String(m || '').trim()
+        if (!cleanModel) continue
+        const ref = p.id + '::' + cleanModel
+        if (seen.has(ref)) continue
+        seen.add(ref)
+        opts.push({ value: ref, label: p.name + ' / ' + cleanModel })
+      }
+    }
   }
+  if (currentVal && !seen.has(currentVal)) opts.push({ value: currentVal, label: currentVal })
   return opts
 }
 function buildClassifierModelOptions(catalog, currentVal) {
@@ -1690,44 +3022,16 @@ function buildClassifierModelOptions(catalog, currentVal) {
       opts.push({ value: ref, label: p.name + ' / ' + cleanModel })
     }
   }
-  if (currentVal && !seen.has(currentVal)) {
-    opts.push({ value: currentVal, label: currentVal })
-  }
+  if (currentVal && !seen.has(currentVal)) opts.push({ value: currentVal, label: currentVal })
   return opts
 }
-const NATIVE_SWARM_MODELS = [
-  ['gemini-4-neon-low', 'Gemini Neon (Low)'],
-  ['gemini-4-neon-medium', 'Gemini Neon (Medium)'],
-  ['gemini-4-neon-high', 'Gemini Neon (High)'],
-  ['gemini-4-neon-xhigh', 'Gemini Neon (XHigh)'],
-  ['gemini-4-carbon-low', 'Gemini Carbon (Low)'],
-  ['gemini-4-carbon-medium', 'Gemini Carbon (Medium)'],
-  ['gemini-4-carbon-high', 'Gemini Carbon (High)'],
-  ['gemini-4-hydrogen-low', 'Gemini Hydrogen (Low)'],
-  ['gemini-4-hydrogen-medium', 'Gemini Hydrogen (Medium)'],
-  ['gemini-4-hydrogen-high', 'Gemini Hydrogen (High)'],
-  ['gemini-4-hydrogen-xhigh', 'Gemini Hydrogen (XHigh)'],
-  ['gemini-helium-low', 'Gemini Helium (Low)'],
-  ['gemini-helium-medium', 'Gemini Helium (Medium)'],
-  ['gemini-helium-high', 'Gemini Helium (High)'],
-  ['gemini-helium-xhigh', 'Gemini Helium (XHigh)'],
-  ['claude-opus-5-5-low', 'Claude Opus 5.5 (Low)'],
-  ['claude-opus-5-5-medium', 'Claude Opus 5.5 (Medium)'],
-  ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)'],
-  ['claude-sonnet-5-5-low', 'Claude Sonnet 5.5 (Low)'],
-  ['claude-sonnet-5-5-medium', 'Claude Sonnet 5.5 (Medium)'],
-  ['claude-sonnet-5-5-high', 'Claude Sonnet 5.5 (High)'],
-]
-function formatEffortBadge(effort) {
-  const e = String(effort || '').trim().toLowerCase()
-  if (!e) return ''
-  if (e === 'xhigh') return 'XHigh'
-  return e.charAt(0).toUpperCase() + e.slice(1)
-}
-function buildSwarmWorkerOptions(catalog, gw, currentVal, roleKind = 'worker') {
+function buildSwarmWorkerOptions(catalog, gw, currentVal, roleKind = 'worker', customEmptyLabel = '') {
   const opts = []
   const seen = new Set()
-  if (roleKind === 'verifier' || roleKind === 'researcher') {
+  if (customEmptyLabel) {
+    opts.push({ value: '', label: customEmptyLabel })
+    seen.add('')
+  } else if (roleKind === 'verifier' || roleKind === 'researcher' || roleKind === 'custom') {
     opts.push({ value: '', label: t("跟随默认力工（默认）") })
     opts.push({ value: '__follow_main__', label: t("跟随主会话") })
     seen.add('')
@@ -1774,341 +3078,1463 @@ function buildSwarmWorkerOptions(catalog, gw, currentVal, roleKind = 'worker') {
     seen.add(nativeId)
     opts.push({ value: nativeId, label: nativePrefix + nativeLabel })
   }
-  if (currentVal && !seen.has(currentVal)) {
-    opts.push({ value: currentVal, label: currentVal })
-  }
+  if (currentVal && !seen.has(currentVal)) opts.push({ value: currentVal, label: currentVal })
   return opts
 }
-function renderHybrid(h, catalog) {
-  const box = document.getElementById('hybridBox')
-  const badge = document.getElementById('hybridBadge')
-  if (!box || !badge) return
-  const prevMenu = typeof box.querySelector === 'function' ? box.querySelector('.tier-menu') : null
-  const prevMenuFor = prevMenu?.dataset?.menuFor || ''
-  const prevMenuScrollTop = Number(prevMenu?.scrollTop || 0)
-  lastHybridData = h
-  lastCatalogData = catalog || []
-  if (!h) {
-    badge.className = 'conn'
-    badge.textContent = t("已停止（网关）")
-    box.replaceChildren(el('div', 'muted', t("网关模块尚未就绪")))
+function captureMenuScroll(root) {
+  if (!root || typeof root.querySelector !== 'function') return { menuFor: '', top: 0 }
+  const m = root.querySelector('.tier-menu')
+  return { menuFor: m?.dataset?.menuFor || '', top: Number(m?.scrollTop || 0) }
+}
+function restoreMenuScroll(root, saved) {
+  if (!root || !saved?.menuFor || !saved.top || typeof root.querySelector !== 'function') return
+  const m = root.querySelector('.tier-menu')
+  if (m && m.dataset?.menuFor === saved.menuFor) m.scrollTop = saved.top
+}
+function captureScrollTop(root, selector) {
+  if (!root || typeof root.querySelector !== 'function') return 0
+  return Number(root.querySelector(selector)?.scrollTop || 0)
+}
+function restoreScrollTop(root, selector, top) {
+  if (!top || !root || typeof root.querySelector !== 'function') return
+  const node = root.querySelector(selector)
+  if (node) node.scrollTop = top
+}
+async function triggerHotRefresh(btn, targetNoteFn) {
+  if (btn) btn.disabled = true
+  targetNoteFn(t("刷新中…"))
+  try {
+    const res = await postApi('/api/hybrid/refresh-models', {})
+    targetNoteFn(res?.nativeRefresh?.refreshed
+      ? t("已热刷新原生模型列表")
+      : t("网关目录已重载（未检测到可刷新的 AGY 窗口）"))
+    await tick(true)
+  } catch (e) {
+    targetNoteFn(t("刷新失败：") + e.message)
+  } finally {
+    if (btn) btn.disabled = false
+  }
+}
+
+function formatQuotaGroupTitle(rawName) {
+  const s = String(rawName || '').trim()
+  if (/^gemini\\s+models$/i.test(s)) return t("Gemini 模型")
+  if (/claude\\s+and\\s+gpt\\s+models/i.test(s)) return t("Claude 和 GPT 模型")
+  return s || t("原生模型额度")
+}
+function formatQuotaWindowLabel(b) {
+  const w = String(b?.window || '').trim().toLowerCase()
+  const bid = String(b?.bucketId || '').trim().toLowerCase()
+  const dname = String(b?.displayName || '').trim()
+  if (w === 'weekly' || /weekly/.test(bid) || /weekly/i.test(dname)) return t("周限额")
+  if (w === '5h' || /5h/.test(bid) || /five\\s*hour|5h/i.test(dname)) return t("5 小时限额")
+  return dname || b?.bucketId || ''
+}
+function formatBindingWindowShort(win) {
+  const s = String(win || '').trim().toLowerCase()
+  if (s === 'weekly' || /week/.test(s)) return t("周限额")
+  if (s === '5h' || /5h|five/.test(s)) return t("5 小时限额")
+  return ''
+}
+function appendQuotaThresholdTicks(bar, qf) {
+  const hardPct = Math.round(qf.threshold * 100)
+  const softPct = Math.round(qf.softThreshold * 100)
+  if (qf.threshold > 0 && qf.threshold < 1) {
+    const hardTick = el('span', 'quota-tick hard')
+    hardTick.style.left = hardPct + '%'
+    hardTick.title = t("硬阈值 {0}%", hardPct)
+    bar.appendChild(hardTick)
+  }
+  if (qf.softThreshold > qf.threshold && qf.softThreshold < 1) {
+    const softTick = el('span', 'quota-tick soft')
+    softTick.style.left = softPct + '%'
+    softTick.title = t("软阈值 {0}%", softPct)
+    bar.appendChild(softTick)
+  }
+}
+function getSupplierQuotaEntry(providerId) {
+  const entry = lastSupplierQuotas?.providers?.[providerId]
+  return entry && entry.supported === true ? entry : null
+}
+function isSupplierQuotaStale(entry) {
+  const at = Number(entry?.fetchedAt) || 0
+  return !at || Date.now() - at > 6 * 60 * 1000
+}
+function toPercent(frac) {
+  return typeof frac === 'number' && Number.isFinite(frac) ? Math.round(Math.min(1, Math.max(0, frac)) * 100) : null
+}
+function supplierQuotaSeverity(frac, hasCredits, exhausted, qf) {
+  if (exhausted) return 'bad'
+  const sev = quotaSeverity(frac, true, qf.threshold, qf.softThreshold)
+  return hasCredits && sev === 'bad' ? 'warn' : sev
+}
+function formatSupplierWindowLabel(name) {
+  return String(name || '').split('·').map(raw => {
+    const part = raw.trim()
+    const m = /^(\\d+)\\s*(hours?|days?)$/i.exec(part)
+    if (m) return /^h/i.test(m[2]) ? t("{0} 小时", m[1]) : t("{0} 天", m[1])
+    if (/^month(?:ly)?$/i.test(part)) return t("月度")
+    return part
+  }).filter(Boolean).join(' · ')
+}
+function resolveSupplierModel(modelVal) {
+  const val = String(modelVal || '').trim()
+  const entries = Array.isArray(lastHybridData?.gatewayStatus?.entries) ? lastHybridData.gatewayStatus.entries : []
+  const slot = entries.find(e => e.modelId === val || e.baseModelId === val || e.ref === val)
+  if (slot?.providerId && slot.model) return { providerId: slot.providerId, model: slot.model }
+  if (val.includes('::')) {
+    const idx = val.indexOf('::')
+    return { providerId: val.slice(0, idx), model: val.slice(idx + 2).split('#')[0] }
+  }
+  const base = val.replace(EFFORT_SUFFIX_RE, '')
+  for (const p of lastCatalogData) {
+    const model = (p.models || []).find(m => m === val || m === base)
+    if (model) return { providerId: p.id, model }
+  }
+  return null
+}
+function lookupSupplierQuotaForModel(modelVal) {
+  const ref = resolveSupplierModel(modelVal)
+  const entry = ref ? getSupplierQuotaEntry(ref.providerId) : null
+  if (!entry || isSupplierQuotaStale(entry)) return null
+  return entry.byModel?.[ref.model] || entry.byModel?.[ref.model.replace(EFFORT_SUFFIX_RE, '')] || null
+}
+const LAYOUT_STORAGE_KEY = 'agy_supplier_console_layout_v1'
+const BENTO_COL_PRESETS = [4, 6, 8, 12]
+const BENTO_ROW_UNIT = 8
+const BENTO_ROW_GAP = 12
+let bentoDragState = null
+let bentoResizing = false
+let endBentoResize = null
+let bentoForceTickPending = false
+let bentoMasonryFrame = 0
+const bentoObservedCards = new WeakSet()
+const bentoResizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => scheduleBentoMasonry()) : null
+// Class edits work on tokens, not regexes: this script lives in a template literal, where an
+// unescaped regex word boundary is served as a backspace character and silently never matches.
+function dropClasses(node, ...names) {
+  const cur = String(node.className || '')
+  const next = cur.split(' ').filter(c => c && !names.includes(c)).join(' ')
+  if (next !== cur) node.className = next
+}
+function addClass(node, name) {
+  const cur = String(node.className || '')
+  if (!cur.split(' ').includes(name)) node.className = (cur + ' ' + name).trim()
+}
+function observeBentoCard(card) {
+  if (!bentoResizeObserver || !card || bentoObservedCards.has(card)) return
+  bentoObservedCards.add(card)
+  bentoResizeObserver.observe(card)
+}
+function syncBentoMasonry(tab) {
+  const cards = collectBentoCards(tab).filter(c => c.style)
+  if (typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 640) {
+    for (const card of cards) {
+      if (card.style.gridRowEnd) card.style.gridRowEnd = ''
+    }
     return
   }
-  const cfg = h.hybridConfig || {}
-  const gw = h.gatewayStatus || {}
-  const pubMeta = h.publicMetadata || gw.publicMetadata || {}
-  const boot = h.bootstrap || null
-  const running = Boolean(h.running)
-  const port = Number(h.port || cfg.port || 50110)
-  const upstreamRaw = String(gw.activeUpstreamUrl || gw.upstreamUrl || cfg.upstreamUrl || '')
-  const upstreamMode = String(gw.upstreamMode || '')
-  const slotCount = Number(gw.slotCount ?? gw.activeSlots ?? (Array.isArray(gw.entries) ? gw.entries.length : (Array.isArray(gw.slots) ? gw.slots.length : 0)))
-  const metaCount = Number(pubMeta.count || 0)
-  const launchd = h.launchd || {}
-  const daemon = h.daemon || launchd
-  const zshrc = h.zshrc || {}
-
-  badge.className = 'conn ' + (running ? 'ok' : '')
-  badge.textContent = running ? t("运行中") : t("已停止（网关）")
-
-  const autoEnabled = cfg.enabled !== false && cfg.autoBootstrap !== false
-  let autoText = t("自动启动中或未就绪")
-  let autoDot = ''
-  if (!autoEnabled) {
-    autoText = t("已暂停自动托管（手动模式）")
-    autoDot = 'warn'
-  } else if (boot?.liveActivated) {
-    autoText = t("已自动启用 · 已热联动 Antigravity")
-    autoDot = 'ok'
-  } else if (running && h.mode === 'daemon') {
-    autoText = t("已自动启用 · 后台守护运行中")
-    autoDot = 'ok'
-  } else if (running) {
-    autoText = t("已自动启用 · 进程内运行")
-    autoDot = 'ok'
+  // Read every height before writing any span, so the pass costs at most one reflow
+  const heights = cards.map(c => Math.ceil(c.offsetHeight || c.getBoundingClientRect?.().height || 0))
+  cards.forEach((card, i) => {
+    if (!(heights[i] > 0)) return
+    const rowEnd = 'span ' + Math.max(1, Math.ceil((heights[i] + BENTO_ROW_GAP) / BENTO_ROW_UNIT))
+    if (card.style.gridRowEnd !== rowEnd) card.style.gridRowEnd = rowEnd
+  })
+}
+function scheduleBentoMasonry() {
+  const run = () => {
+    bentoMasonryFrame = 0
+    syncBentoMasonry('overview')
+    syncBentoMasonry('routing')
   }
-
-  const daemonKindLabel = daemon.kind === 'systemd'
-    ? 'systemd'
-    : (daemon.kind === 'detached' ? t("运行中 (后台进程)") : 'LaunchAgent')
-  const modeSuffix = h.mode === 'daemon'
-    ? daemonKindLabel
-    : (h.mode === 'in-process' ? t("进程内回退") : t("已停止（网关）"))
-  const launchdText = daemon.kind === 'systemd'
-    ? (daemon.loaded ? t("运行中 (systemd)") : (daemon.installed ? t("已安装 (未运行)") : t("未安装")))
-    : (daemon.kind === 'detached'
-      ? (daemon.loaded ? t("运行中 (后台进程)") : t("未安装"))
-      : (launchd.supported === false
-        ? t("当前平台不支持")
-        : (launchd.loaded ? t("运行中 (LaunchAgent)") : (launchd.installed ? t("已安装 (未运行)") : t("未安装")))))
-  const launchdDot = (daemon.loaded || launchd.loaded) ? 'ok' : ((daemon.installed || launchd.installed) ? 'warn' : '')
-  const zshrcUrl = String(zshrc.url || '')
-  const zshrcText = zshrc.configured
-    ? (t("已配置") + (zshrcUrl ? ' · ' + zshrcUrl : ''))
-    : t("未配置")
-  const metaText = metaCount > 0 ? t("{0} 条", metaCount.toLocaleString()) : t("未缓存")
-  const metaDot = metaCount > 0 ? (pubMeta.stale ? 'warn' : 'ok') : ''
-
-  const portRow = el('div', 'row')
-  const portLeft = el('span', 'row-label')
-  if (running) portLeft.appendChild(el('span', 'dot ok'))
-  portLeft.appendChild(document.createTextNode(t("网关端口")))
-  const portRight = el('div', 'row-val-wrap')
-  portRight.appendChild(el('code', 'row-val', String(port) + ' · ' + modeSuffix))
-  const portEditBtn = el('button', 'btn btn-xs', openPortEditor ? t("收起") : t("修改端口"))
-  portEditBtn.type = 'button'
-  portEditBtn.dataset.action = 'togglePortEditor'
-  portEditBtn.addEventListener('click', () => {
-    if (openPortEditor) {
-      openPortEditor = false
-      hybridPortDraft = ''
-      renderHybrid(lastHybridData, lastCatalogData)
-    } else {
-      openPortEditor = true
-      hybridPortDraft = String(port)
-      renderHybrid(lastHybridData, lastCatalogData)
-      const inp = document.getElementById('hybridPortInput')
-      if (inp) {
-        inp.focus?.()
-        inp.select?.()
+  if (typeof requestAnimationFrame !== 'function') return run()
+  if (!bentoMasonryFrame) bentoMasonryFrame = requestAnimationFrame(run)
+}
+function clearBentoDragState() {
+  bentoDragState = null
+  const cards = typeof document.querySelectorAll === 'function'
+    ? document.querySelectorAll('.bento-card.dragging, .bento-card.drag-over')
+    : [...collectBentoCards('overview'), ...collectBentoCards('routing')]
+  for (const card of [...cards]) dropClasses(card, 'dragging', 'drag-over')
+}
+function markBentoDropTarget(tab, target) {
+  for (const card of collectBentoCards(tab)) {
+    if (card !== target) dropClasses(card, 'drag-over')
+  }
+  if (target) addClass(target, 'drag-over')
+}
+function findNearestBentoCard(tab, x, y, excludeId) {
+  let best = null
+  let bestDist = Infinity
+  for (const card of collectBentoCards(tab)) {
+    if (card.dataset?.cardId === excludeId || typeof card.getBoundingClientRect !== 'function') continue
+    const r = card.getBoundingClientRect()
+    if (!r.width || !r.height) continue
+    const dx = Math.max(r.left - x, 0, x - r.right)
+    const dy = Math.max(r.top - y, 0, y - r.bottom)
+    const dist = dx * dx + dy * dy
+    if (dist < bestDist) {
+      bestDist = dist
+      best = { card, place: y > r.bottom || (y >= r.top && x > r.right) ? 'after' : 'before' }
+    }
+  }
+  return best
+}
+function normalizeBentoCols(raw, fallback = 4) {
+  if (raw === 'full') return 12
+  if (raw === '2' || raw === 2) return 8
+  if (raw === '1' || raw === 1) return 4
+  const n = Number(raw)
+  if (Number.isFinite(n) && n >= 3 && n <= 12) return Math.round(n)
+  return fallback
+}
+function normalizeBentoHeight(raw) {
+  const n = Number(raw)
+  if (Number.isFinite(n) && n >= 130 && n <= 1000) return Math.round(n)
+  return null
+}
+function normalizeBentoTabState(raw) {
+  const order = Array.isArray(raw?.order) ? raw.order.map(String) : []
+  const cols = {}
+  const heights = {}
+  if (raw?.spans && typeof raw.spans === 'object') {
+    for (const [k, v] of Object.entries(raw.spans)) cols[k] = normalizeBentoCols(v, 4)
+  }
+  if (raw?.cols && typeof raw.cols === 'object') {
+    for (const [k, v] of Object.entries(raw.cols)) {
+      const n = normalizeBentoCols(v, 0)
+      if (n >= 3 && n <= 12) cols[k] = n
+    }
+  }
+  if (raw?.heights && typeof raw.heights === 'object') {
+    for (const [k, v] of Object.entries(raw.heights)) {
+      const h = normalizeBentoHeight(v)
+      if (h !== null) heights[k] = h
+    }
+  }
+  return { order, cols, heights }
+}
+function readBentoLayoutState() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) {
+      return { overview: { order: [], cols: {}, heights: {} }, routing: { order: [], cols: {}, heights: {} } }
+    }
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+    return {
+      overview: normalizeBentoTabState(parsed?.overview),
+      routing: normalizeBentoTabState(parsed?.routing),
+    }
+  } catch {
+    return { overview: { order: [], cols: {}, heights: {} }, routing: { order: [], cols: {}, heights: {} } }
+  }
+}
+let bentoLayout = readBentoLayoutState()
+let bentoLayoutHydrated = false
+let bentoLayoutRev = 0
+let bentoLayoutSavedRev = 0
+let bentoLayoutPushing = false
+function cacheBentoLayout() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(bentoLayout))
+    }
+  } catch {}
+}
+function saveBentoLayout() {
+  cacheBentoLayout()
+  bentoLayoutRev++
+  void pushBentoLayout()
+}
+// One request at a time, always ending on the newest revision, so rapid changes cannot land out
+// of order. A failed request leaves the revision unsaved and the next poll retries it.
+async function pushBentoLayout() {
+  if (bentoLayoutPushing) return
+  bentoLayoutPushing = true
+  try {
+    while (bentoLayoutSavedRev !== bentoLayoutRev) {
+      const rev = bentoLayoutRev
+      await postApi('/api/console/layout', bentoLayout)
+      bentoLayoutSavedRev = rev
+    }
+  } catch {
+  } finally {
+    bentoLayoutPushing = false
+  }
+}
+function hasCustomBentoLayout(layout) {
+  return ['overview', 'routing'].some(tab => {
+    const s = layout?.[tab]
+    return Boolean(s && (s.order.length || Object.keys(s.cols).length || Object.keys(s.heights).length))
+  })
+}
+// The saved layout is adopted once per page load. After that this page is the source of truth, so
+// a status response that was already in flight can never undo a newer drag.
+function hydrateBentoLayout(raw) {
+  if (bentoLayoutHydrated) {
+    if (bentoLayoutSavedRev !== bentoLayoutRev) void pushBentoLayout()
+    return
+  }
+  if (!raw) return
+  bentoLayoutHydrated = true
+  if (bentoLayoutRev > 0) return
+  const saved = { overview: normalizeBentoTabState(raw.overview), routing: normalizeBentoTabState(raw.routing) }
+  if (hasCustomBentoLayout(saved)) {
+    bentoLayout = saved
+    cacheBentoLayout()
+    applyBentoLayout('overview')
+    applyBentoLayout('routing')
+  } else if (hasCustomBentoLayout(bentoLayout)) {
+    saveBentoLayout()
+  }
+}
+function getBentoGrid(tab) {
+  return document.getElementById(tab === 'routing' ? 'routingGrid' : 'overviewGrid')
+}
+function collectBentoCards(tab) {
+  const grid = getBentoGrid(tab)
+  if (!grid) return []
+  if (typeof grid.querySelectorAll === 'function') {
+    const found = grid.querySelectorAll('.bento-card')
+    if (found && found.length) return [...found]
+  }
+  const out = []
+  const walk = node => {
+    for (const ch of (node?.children || [])) {
+      if (ch.dataset?.cardId) out.push(ch)
+      else if (ch.className === 'quota-contents' || ch.id === 'quotaBox') walk(ch)
+    }
+  }
+  walk(grid)
+  if (tab === 'overview') {
+    const qBox = document.getElementById('quotaBox')
+    if (qBox) walk(qBox)
+  }
+  return out
+}
+function applyBentoLayout(tab) {
+  const state = bentoLayout[tab] || { order: [], cols: {}, heights: {} }
+  const cards = collectBentoCards(tab)
+  if (!cards.length) return
+  const orderMap = new Map(state.order.map((id, i) => [id, i]))
+  const baseIdx = state.order.length + 1
+  let fallbackIdx = 0
+  for (const card of cards) {
+    const id = card.dataset?.cardId || ''
+    const defaultCols = normalizeBentoCols(card.dataset?.defaultCols || card.dataset?.defaultSpan, 4)
+    const effCols = normalizeBentoCols(state.cols?.[id], defaultCols)
+    const effColsMd = Math.min(6, Math.max(3, Math.round(effCols / 2)))
+    const effHeight = normalizeBentoHeight(state.heights?.[id])
+    dropClasses(card, 'span-2', 'span-full')
+    if (!bentoDragState) dropClasses(card, 'dragging', 'drag-over')
+    if (!bentoResizing) dropClasses(card, 'resizing')
+    if (effHeight !== null) addClass(card, 'has-custom-height')
+    else dropClasses(card, 'has-custom-height')
+    observeBentoCard(card)
+    if (card.style) {
+      if (typeof card.style.setProperty === 'function') {
+        card.style.setProperty('--bento-cols', String(effCols))
+        card.style.setProperty('--bento-cols-md', String(effColsMd))
+      } else {
+        card.style['--bento-cols'] = String(effCols)
+        card.style['--bento-cols-md'] = String(effColsMd)
+      }
+      card.style.height = effHeight !== null ? (effHeight + 'px') : ''
+      card.style.order = String(orderMap.has(id) ? orderMap.get(id) : (baseIdx + fallbackIdx++))
+    }
+    const spanBtn = typeof card.querySelector === 'function' ? card.querySelector('.bento-span-btn') : null
+    if (spanBtn) {
+      spanBtn.textContent = effCols >= 8 ? '⤡' : '⤢'
+      spanBtn.title = t("切换卡片宽度 ({0}/12)", effCols)
+    }
+  }
+  syncBentoMasonry(tab)
+  scheduleBentoMasonry()
+}
+function toggleBentoSpan(tab, cardId, defaultCols) {
+  if (!bentoLayout[tab]) bentoLayout[tab] = { order: [], cols: {}, heights: {} }
+  const def = normalizeBentoCols(defaultCols, 4)
+  const cur = normalizeBentoCols(bentoLayout[tab].cols?.[cardId], def)
+  const next = BENTO_COL_PRESETS.find(c => c > cur) || BENTO_COL_PRESETS[0]
+  bentoLayout[tab].cols[cardId] = next
+  saveBentoLayout()
+  applyBentoLayout(tab)
+}
+function reorderBentoCard(tab, fromId, toId, place = '') {
+  if (!fromId || !toId || fromId === toId) return
+  const cards = collectBentoCards(tab)
+  const existing = cards.map(c => c.dataset?.cardId).filter(Boolean)
+  if (!bentoLayout[tab]) bentoLayout[tab] = { order: [], cols: {}, heights: {} }
+  const order = [...bentoLayout[tab].order]
+  for (const id of existing) {
+    if (!order.includes(id)) order.push(id)
+  }
+  const fromIdx = order.indexOf(fromId)
+  const toIdx = order.indexOf(toId)
+  if (fromIdx === -1 || toIdx === -1) return
+  order.splice(fromIdx, 1)
+  // Card-on-card drops take over the target's slot; gap drops say which side of the target they mean
+  order.splice(place ? order.indexOf(toId) + (place === 'after' ? 1 : 0) : toIdx, 0, fromId)
+  bentoLayout[tab].order = order
+  saveBentoLayout()
+  applyBentoLayout(tab)
+}
+function resetBentoLayout(tab) {
+  bentoLayout[tab] = { order: [], cols: {}, heights: {} }
+  saveBentoLayout()
+  applyBentoLayout(tab)
+}
+function resetBentoCardSize(tab, cardId) {
+  if (!bentoLayout[tab]) return
+  delete bentoLayout[tab].cols[cardId]
+  delete bentoLayout[tab].heights[cardId]
+  saveBentoLayout()
+  applyBentoLayout(tab)
+}
+function ensureBentoChrome(cardEl, tab, cardId, defaultCols) {
+  if (!cardEl) return
+  observeBentoCard(cardEl)
+  const defCols = normalizeBentoCols(defaultCols, 4)
+  const head = typeof cardEl.querySelector === 'function' ? (cardEl.querySelector('.head') || cardEl.querySelector('.classifier-head')) : null
+  if (head) {
+    const existingGrip = typeof head.querySelector === 'function' ? head.querySelector('.bento-grip') : null
+    if (!existingGrip) {
+      const grip = el('span', 'bento-grip', '⋮⋮')
+      grip.title = t("拖拽调整卡片顺序")
+      if (typeof head.prepend === 'function') head.prepend(grip)
+      else head.appendChild(grip)
+    }
+    const existingSpan = typeof head.querySelector === 'function' ? head.querySelector('.bento-span-btn') : null
+    if (!existingSpan) {
+      const spanBtn = el('button', 'bento-span-btn', defCols >= 8 ? '⤡' : '⤢')
+      spanBtn.type = 'button'
+      spanBtn.dataset.spanFor = cardId
+      spanBtn.title = t("切换卡片宽度 ({0}/12)", defCols)
+      spanBtn.addEventListener('click', e => {
+        e.stopPropagation?.()
+        toggleBentoSpan(tab, cardId, defCols)
+      })
+      const rightBtns = typeof head.querySelector === 'function' ? head.querySelector('.btns') : null
+      if (rightBtns) rightBtns.appendChild(spanBtn)
+      else head.appendChild(spanBtn)
+    } else if (existingSpan.dataset?.spanWired !== '1') {
+      if (!existingSpan.dataset) existingSpan.dataset = {}
+      existingSpan.dataset.spanWired = '1'
+      existingSpan.addEventListener('click', e => {
+        e.stopPropagation?.()
+        toggleBentoSpan(tab, cardId, defCols)
+      })
+    }
+  }
+  const existingHandle = typeof cardEl.querySelector === 'function' ? cardEl.querySelector('.bento-resize-handle') : null
+  if (!existingHandle) {
+    const handle = el('div', 'bento-resize-handle')
+    handle.title = t("拖拽调整卡片宽高（双击还原）")
+    const onDown = e => {
+      e.preventDefault?.()
+      e.stopPropagation?.()
+      endBentoResize?.()
+      bentoResizing = true
+      cardEl.draggable = false
+      addClass(cardEl, 'resizing')
+      const grid = getBentoGrid(tab)
+      const gridRect = grid?.getBoundingClientRect ? grid.getBoundingClientRect() : { width: 960 }
+      const cardRect = cardEl.getBoundingClientRect ? cardEl.getBoundingClientRect() : { width: 320, height: 220 }
+      // Same breakpoints as the CSS media queries, which look at the viewport and not the grid
+      const viewportWidth = (typeof window !== 'undefined' && window.innerWidth) || gridRect.width
+      const gridCols = viewportWidth < 640 ? 1 : (viewportWidth < 920 ? 6 : 12)
+      const colUnit = Math.max(40, (gridRect.width + 12) / gridCols)
+      const startX = e.clientX || 0
+      const startY = e.clientY || 0
+      let nextCols = normalizeBentoCols(bentoLayout[tab]?.cols?.[cardId], defCols)
+      let nextHeight = normalizeBentoHeight(bentoLayout[tab]?.heights?.[cardId])
+      let movedW = false
+      let movedH = false
+      const hud = el('div', 'bento-resize-hud', t("{0}/12 列", nextCols))
+      cardEl.appendChild(hud)
+      const onMove = ev => {
+        const dx = (ev.clientX || 0) - startX
+        const dy = (ev.clientY || 0) - startY
+        if (Math.abs(dx) >= 12 && gridCols >= 6) {
+          movedW = true
+          const rawCols = Math.round((cardRect.width + dx + 12) / colUnit)
+          nextCols = Math.max(3, Math.min(12, gridCols === 6 ? rawCols * 2 : rawCols))
+          const mdCols = Math.min(6, Math.max(3, Math.round(nextCols / 2)))
+          if (cardEl.style?.setProperty) {
+            cardEl.style.setProperty('--bento-cols', String(nextCols))
+            cardEl.style.setProperty('--bento-cols-md', String(mdCols))
+          }
+        }
+        if (Math.abs(dy) >= 8) {
+          movedH = true
+          nextHeight = Math.max(130, Math.min(1000, Math.round((cardRect.height + dy) / 10) * 10))
+          if (cardEl.style) cardEl.style.height = nextHeight + 'px'
+          addClass(cardEl, 'has-custom-height')
+        }
+        scheduleBentoMasonry()
+        hud.textContent = movedH && nextHeight !== null ? t("{0}/12 列 · {1}px", nextCols, nextHeight) : t("{0}/12 列", nextCols)
+      }
+      const onUp = () => {
+        document.removeEventListener('pointermove', onMove)
+        document.removeEventListener('mousemove', onMove)
+        document.removeEventListener('pointerup', onUp)
+        document.removeEventListener('mouseup', onUp)
+        document.removeEventListener('pointercancel', onUp)
+        endBentoResize = null
+        bentoResizing = false
+        hud.remove?.()
+        dropClasses(cardEl, 'resizing')
+        cardEl.draggable = true
+        if (!bentoLayout[tab]) bentoLayout[tab] = { order: [], cols: {}, heights: {} }
+        if (movedW) bentoLayout[tab].cols[cardId] = nextCols
+        if (movedH && nextHeight !== null) bentoLayout[tab].heights[cardId] = nextHeight
+        if (movedW || movedH) {
+          saveBentoLayout()
+          applyBentoLayout(tab)
+        }
+      }
+      endBentoResize = onUp
+      document.addEventListener('pointercancel', onUp)
+      document.addEventListener('pointermove', onMove)
+      document.addEventListener('mousemove', onMove)
+      document.addEventListener('pointerup', onUp)
+      document.addEventListener('mouseup', onUp)
+    }
+    handle.addEventListener('pointerdown', onDown)
+    handle.addEventListener('dblclick', e => {
+      e.preventDefault?.()
+      e.stopPropagation?.()
+      resetBentoCardSize(tab, cardId)
+    })
+    cardEl.appendChild(handle)
+  }
+}
+function wireBentoCard(cardEl, tab, cardId, defaultCols) {
+  if (!cardEl) return
+  if (!cardEl.dataset) cardEl.dataset = {}
+  const defCols = normalizeBentoCols(defaultCols, 4)
+  cardEl.dataset.cardId = cardId
+  cardEl.dataset.defaultCols = String(defCols)
+  cardEl.draggable = true
+  ensureBentoChrome(cardEl, tab, cardId, defCols)
+  if (cardEl.dataset.bentoWired === '1') return
+  cardEl.dataset.bentoWired = '1'
+  cardEl.addEventListener('dragstart', e => {
+    const targetTag = String(e.target?.tagName || '').toLowerCase()
+    if (['input', 'textarea', 'button', 'select', 'code'].includes(targetTag)) {
+      e.preventDefault?.()
+      return
+    }
+    bentoDragState = { tab, cardId }
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move'
+      try { e.dataTransfer.setData('text/plain', cardId) } catch {}
+    }
+    addClass(cardEl, 'dragging')
+  })
+  cardEl.addEventListener('dragover', e => {
+    if (!bentoDragState || bentoDragState.tab !== tab || bentoDragState.cardId === cardId) return
+    e.preventDefault?.()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+    markBentoDropTarget(tab, cardEl)
+  })
+  cardEl.addEventListener('dragleave', () => dropClasses(cardEl, 'drag-over'))
+  cardEl.addEventListener('drop', e => {
+    e.preventDefault?.()
+    const fromId = bentoDragState?.cardId || ''
+    if (bentoDragState?.tab === tab && fromId && fromId !== cardId) {
+      reorderBentoCard(tab, fromId, cardId)
+    }
+    // The browser may never send dragend once the drop has moved the source card
+    clearBentoDragState()
+  })
+  cardEl.addEventListener('dragend', clearBentoDragState)
+}
+function wireBentoGrid(tab) {
+  const grid = getBentoGrid(tab)
+  if (!grid) return
+  const overCard = e => Boolean(e.target?.closest?.('.bento-card'))
+  grid.addEventListener('dragover', e => {
+    if (bentoDragState?.tab !== tab || overCard(e)) return
+    e.preventDefault?.()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+    markBentoDropTarget(tab, findNearestBentoCard(tab, e.clientX, e.clientY, bentoDragState.cardId)?.card)
+  })
+  grid.addEventListener('dragleave', e => {
+    if (bentoDragState && !grid.contains?.(e.relatedTarget)) markBentoDropTarget(tab, null)
+  })
+  grid.addEventListener('drop', e => {
+    // A drop on a card was already handled (and the state cleared) by that card
+    if (bentoDragState?.tab === tab && !overCard(e)) {
+      e.preventDefault?.()
+      const fromId = bentoDragState.cardId
+      const near = findNearestBentoCard(tab, e.clientX, e.clientY, fromId)
+      if (near) reorderBentoCard(tab, fromId, near.card.dataset.cardId, near.place)
+    }
+    clearBentoDragState()
+  })
+}
+function wireBentoWindowGuards() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  const release = () => {
+    if (bentoDragState || document.querySelector('.bento-card.dragging, .bento-card.drag-over')) clearBentoDragState()
+  }
+  for (const type of ['dragend', 'drop', 'pointerup', 'mouseup']) window.addEventListener(type, release)
+  window.addEventListener('blur', () => {
+    release()
+    endBentoResize?.()
+  })
+  window.addEventListener('keydown', e => { if (e.key === 'Escape') release() })
+  window.addEventListener('resize', scheduleBentoMasonry)
+}
+function slugifyCardId(raw) {
+  return String(raw || 'default').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'default'
+}
+function nativePoolCardId(groupName) {
+  const s = String(groupName || '').toLowerCase()
+  if (s.includes('gemini')) return 'native-gemini'
+  if (s.includes('claude') || s.includes('gpt') || s.includes('3p')) return 'native-3p'
+  return 'native-' + slugifyCardId(s)
+}
+function buildQuotaMeter(label, opts) {
+  const { resetText = '', resetTitle = '', pct = null, pctText = '—', sev = 'ok', disabled = false, disabledTag = '', ticks = null } = opts || {}
+  const meter = el('div', 'q-meter')
+  const head = el('div', 'q-meter-head')
+  const lbl = el('span', 'q-meter-lbl', label)
+  if (disabledTag) lbl.appendChild(el('span', 'tag bad', disabledTag))
+  const meta = el('span', 'q-meter-meta')
+  if (resetText) {
+    const rEl = el('span', 'q-meter-reset', resetText)
+    if (resetTitle) rEl.title = String(resetTitle)
+    meta.appendChild(rEl)
+  }
+  meta.appendChild(el('span', 'q-meter-pct ' + (disabled ? '' : sev), pctText))
+  head.append(lbl, meta)
+  const bar = el('div', 'quota-bar')
+  const fill = el('div', 'quota-fill' + (disabled ? ' disabled' : (sev === 'ok' ? '' : ' ' + sev)))
+  const widthPct = disabled ? 0 : (pct !== null ? pct : 0)
+  fill.style.width = widthPct + '%'
+  fill.style.minWidth = (!disabled && widthPct > 0 && widthPct < 2) ? '3px' : '0'
+  bar.appendChild(fill)
+  if (typeof ticks === 'function' && !disabled) ticks(bar)
+  meter.append(head, bar)
+  return meter
+}
+function buildSupplierAccountRow(acc, qf) {
+  const row = el('div', 'quota-acc-row')
+  const top = el('div', 'quota-window-top')
+  top.appendChild(el('span', 'quota-window-lbl', [acc.plan, acc.pinTag].filter(Boolean).join(' · ') || acc.kind || '—'))
+  if (acc.balance?.raw) top.appendChild(el('span', 'tag' + (acc.hasPositiveBalance ? ' ok' : ''), acc.balance.raw))
+  row.appendChild(top)
+  if (acc.error) row.appendChild(el('div', 'muted', acc.error))
+  for (const w of (Array.isArray(acc.windows) ? acc.windows : [])) {
+    const resetPassed = Boolean(w.resetPassed) || (Boolean(w.resetsAt) && Date.parse(w.resetsAt) <= Date.now())
+    const reset = formatResetCountdown(w.resetsAt, resetPassed)
+    const frac = resetPassed ? 1 : w.remainingFraction
+    const pct = toPercent(frac)
+    const sev = supplierQuotaSeverity(frac, acc.hasPositiveBalance, false, qf)
+    row.appendChild(buildQuotaMeter(formatSupplierWindowLabel(w.name), {
+      resetText: reset,
+      resetTitle: String(w.resetsAt || ''),
+      pct,
+      pctText: pct === null ? '—' : (resetPassed ? t("已重置 {0}%", pct) : (pct + '%')),
+      sev,
+      ticks: !acc.hasPositiveBalance ? bar => appendQuotaThresholdTicks(bar, qf) : null,
+    }))
+  }
+  return row
+}
+function buildSupplierChannelCard(c, qf, providerMeta) {
+  const isBento = Boolean(providerMeta)
+  const card = el('div', isBento ? 'card bento-card' : 'quota-group-card')
+  const head = el('div', 'head')
+  const nameWrap = el('div', 'head-left')
+  if (isBento) {
+    const grip = el('span', 'bento-grip', '⋮⋮')
+    grip.title = t("拖拽调整卡片顺序")
+    nameWrap.appendChild(grip)
+  }
+  const titleText = isBento ? (providerMeta.label + ' · ' + (c.displayName || c.upstreamProvider)) : (c.displayName || c.upstreamProvider)
+  nameWrap.appendChild(el('span', 'quota-group-title', titleText))
+  if (c.accountCount > 1) nameWrap.appendChild(el('span', 'tag', t("{0} 个账号", c.accountCount)))
+  if (providerMeta?.stale) nameWrap.appendChild(el('span', 'tag warn', t("缓存过期")))
+  head.appendChild(nameWrap)
+  const right = el('div', 'btns')
+  const pct = toPercent(c.bestRemaining)
+  let pillText = pct === null ? '' : pct + '%'
+  if (c.exhausted) pillText = t("已耗尽 0%")
+  else if (c.hasCreditBalance) pillText = pct === null ? c.balanceSummary : pillText + ' · Credits'
+  if (pillText) {
+    right.appendChild(el('span', 'tag ' + supplierQuotaSeverity(c.bestRemaining, c.hasCreditBalance, c.exhausted, qf), pillText))
+  }
+  if (isBento) {
+    const spanBtn = el('button', 'bento-span-btn', '⤢')
+    spanBtn.type = 'button'
+    spanBtn.title = t("切换单列/宽卡")
+    right.appendChild(spanBtn)
+  }
+  head.appendChild(right)
+  card.appendChild(head)
+  for (const acc of (Array.isArray(c.accounts) ? c.accounts : [])) card.appendChild(buildSupplierAccountRow(acc, qf))
+  if (isBento) {
+    const cid = 'sq:' + providerMeta.providerId + ':' + slugifyCardId(c.upstreamProvider)
+    wireBentoCard(card, 'overview', cid, '1')
+  }
+  return card
+}
+function buildSupplierQuotaCards(qf) {
+  const supported = Object.entries(lastSupplierQuotas?.providers || {})
+    .filter(([, e]) => e?.supported === true && Array.isArray(e.channels) && e.channels.length > 0)
+  const cards = []
+  const extraToggles = []
+  const extraDrawers = []
+  for (const [providerId, entry] of supported) {
+    const stale = isSupplierQuotaStale(entry)
+    const label = entry.kind === 'magpie' ? 'Magpie' : (entry.providerName || providerId)
+    const configuredChannels = entry.channels
+      .filter(c => c.configured === true)
+      .slice()
+      .sort((a, b) => {
+        const ac = Number(a?.accountCount) || 1
+        const bc = Number(b?.accountCount) || 1
+        if (ac !== bc) return ac - bc
+        return String(a?.displayName || a?.upstreamProvider || '').localeCompare(String(b?.displayName || b?.upstreamProvider || ''))
+      })
+    for (const c of configuredChannels) {
+      cards.push(buildSupplierChannelCard(c, qf, { providerId, label, stale }))
+    }
+    const otherChannels = entry.channels.filter(c => c.configured !== true)
+    if (otherChannels.length) {
+      const isOpen = Boolean(openOtherSupplierQuotas[providerId])
+      const toggle = el('button', 'btn btn-xs', isOpen
+        ? '▾ ' + t("收起其他渠道")
+        : '▸ ' + t("显示其他渠道 (+{0})", otherChannels.length))
+      toggle.type = 'button'
+      toggle.dataset.action = 'toggleOtherSupplierQuotas:' + providerId
+      toggle.addEventListener('click', () => {
+        openOtherSupplierQuotas[providerId] = !openOtherSupplierQuotas[providerId]
+        renderQuotaPanel(lastHybridData)
+      })
+      extraToggles.push(toggle)
+      if (isOpen) {
+        const oGrid = el('div', 'quota-detail-grid')
+        for (const c of otherChannels) oGrid.appendChild(buildSupplierChannelCard(c, qf))
+        extraDrawers.push(oGrid)
       }
     }
-  })
-  portRight.appendChild(portEditBtn)
-  portRow.append(portLeft, portRight)
+  }
+  return { cards, extraToggles, extraDrawers }
+}
+function buildSupplierQuotaNodes(qf) {
+  const { cards, extraToggles, extraDrawers } = buildSupplierQuotaCards(qf)
+  return [...cards, ...extraToggles, ...extraDrawers]
+}
+function buildSupplierRoleBadge(q, qf) {
+  const pct = toPercent(q.remainingFraction)
+  if (pct === null && !q.hasCreditBalance) return null
+  const text = pct === null
+    ? t("余额") + ' ' + (q.balanceSummary || '')
+    : t("额度 {0}%", pct) + (q.hasCreditBalance ? ' · ' + t("余额") : '')
+  const tag = el('span', 'tag ' + supplierQuotaSeverity(q.remainingFraction, q.hasCreditBalance, q.exhausted, qf), text.trim())
+  const tipParts = [q.displayName || q.upstreamProvider]
+  if (q.accountCount > 1) tipParts.push(t("{0} 个账号", q.accountCount))
+  if (q.balanceSummary) tipParts.push(q.balanceSummary)
+  if (q.resetTime) tipParts.push(formatResetCountdown(q.resetTime, false) + ' (' + q.resetTime + ')')
+  tag.title = tipParts.filter(Boolean).join(' · ')
+  return tag
+}
+function buildProviderQuotaStrip(entry) {
+  const channels = (Array.isArray(entry.channels) ? entry.channels : []).filter(c => c.configured === true)
+  if (!channels.length) return null
+  const qf = readNormalizedQuotaFallback(lastHybridData?.hybridConfig?.swarmQuotaFallback)
+  const strip = el('div', 'prov-quota-strip')
+  for (const c of channels) {
+    const pct = toPercent(c.bestRemaining)
+    const amount = pct === null ? (c.balanceSummary || '—') : pct + '%' + (c.hasCreditBalance ? ' · credits' : '')
+    const tag = el('span', 'tag ' + supplierQuotaSeverity(c.bestRemaining, c.hasCreditBalance, c.exhausted, qf), c.upstreamProvider + ' ' + amount)
+    tag.title = [c.displayName, c.balanceSummary].filter(Boolean).join(' · ')
+    strip.appendChild(tag)
+  }
+  if (isSupplierQuotaStale(entry)) strip.appendChild(el('span', 'tag warn', t("缓存过期")))
+  return strip
+}
+function renderQuotaPanel(h) {
+  const box = document.getElementById('quotaBox')
+  const badge = document.getElementById('quotaUpdatedBadge')
+  const toggleBar = document.getElementById('quotaToggleBar')
+  const extrasBox = document.getElementById('quotaExtrasBox')
+  const refreshBtn = document.getElementById('quotaRefreshBtn')
+  if (!box) return
+  const cfg = h?.hybridConfig || {}
+  const qf = readNormalizedQuotaFallback(cfg.swarmQuotaFallback)
+  const nq = getEffectiveNativeQuota(h)
+  const models = Array.isArray(nq?.models) ? nq.models : []
+  const buckets = Array.isArray(nq?.buckets) ? nq.buckets : []
+  const rawGroups = Array.isArray(nq?.groups) ? nq.groups : []
+  const groups = rawGroups.length > 0 ? rawGroups : (() => {
+    if (!buckets.length) return []
+    const byName = new Map()
+    for (const b of buckets) {
+      const gName = String(b.groupName || b.displayName || b.bucketId || 'default')
+      if (!byName.has(gName)) byName.set(gName, { groupName: gName, modelNames: [], buckets: [], effectiveRemaining: null })
+      byName.get(gName).buckets.push(b)
+    }
+    for (const g of byName.values()) {
+      const fracs = g.buckets
+        .filter(b => !b.disabled && typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction))
+        .map(b => Math.min(1, Math.max(0, b.resetPassed ? 1 : b.remainingFraction)))
+      if (fracs.length) g.effectiveRemaining = Math.min(...fracs)
+    }
+    return [...byName.values()]
+  })()
+  if (badge) {
+    if (nq?.updatedAt) {
+      badge.textContent = formatRelativeTime(nq.updatedAt) + (nq.stale ? ' · ' + t("缓存过期") : '')
+      badge.className = 'tag' + (nq.stale ? ' warn' : ' ok')
+      badge.title = String(nq.updatedAt)
+    } else {
+      badge.textContent = t("未缓存")
+      badge.className = 'tag'
+      badge.title = ''
+    }
+  }
+  const sup = buildSupplierQuotaCards(qf)
+  const syncExtras = (extraToggles, extraDrawers) => {
+    if (toggleBar) {
+      const items = [...extraToggles]
+      if (refreshBtn) items.push(refreshBtn)
+      toggleBar.replaceChildren(...items)
+    }
+    if (extrasBox) extrasBox.replaceChildren(...extraDrawers)
+  }
+  if (!models.length && !buckets.length && !groups.length) {
+    const empty = el('div', 'card bento-card')
+    const eHead = el('div', 'head')
+    const eLeft = el('div', 'head-left')
+    const grip = el('span', 'bento-grip', '⋮⋮')
+    grip.title = t("拖拽调整卡片顺序")
+    eLeft.append(grip, el('span', 'quota-group-title', t("原生模型额度")))
+    eHead.appendChild(eLeft)
+    empty.append(
+      eHead,
+      el('div', 'sw-title', t("暂无原生模型额度缓存")),
+      el('div', 'muted', t("点击右上角「刷新额度」或在 Antigravity 模型选择器刷新一次，网关会自动捕获原生额度。")),
+    )
+    wireBentoCard(empty, 'overview', 'native-quota', '1')
+    box.replaceChildren(empty, ...sup.cards)
+    syncExtras(sup.extraToggles, sup.extraDrawers)
+    applyBentoLayout('overview')
+    return
+  }
+  const cards = []
+  const extraToggles = []
+  const extraDrawers = []
+  const appendThresholdTicks = bar => appendQuotaThresholdTicks(bar, qf)
+  const buildQuotaRow = (m) => {
+    const row = el('div', 'quota-row')
+    const top = el('div', 'quota-row-top')
+    const nameWrap = el('div', 'quota-name-wrap')
+    const displayName = m.displayName || m.baseModelId
+    const nameEl = el('span', 'quota-name', displayName)
+    nameEl.title = (Array.isArray(m.modelIds) && m.modelIds.length ? m.modelIds.join(', ') : m.baseModelId)
+    nameWrap.appendChild(nameEl)
+    if (Array.isArray(m.supportedEfforts) && m.supportedEfforts.length) {
+      nameWrap.appendChild(el('span', 'tag effort', t("{0} 档", m.supportedEfforts.length)))
+    }
+    const bwLabel = formatBindingWindowShort(m.bindingWindow)
+    if (bwLabel) {
+      nameWrap.appendChild(el('span', 'tag', bwLabel))
+    }
+    const availInfo = m.disabled
+      ? { text: t("已禁用"), cls: 'bad' }
+      : formatAvailabilityLabel(m.state, m.available)
+    top.append(nameWrap, el('span', 'tag ' + availInfo.cls, availInfo.text))
+    row.appendChild(top)
 
-  const nodes = [
-    makeRow(t("自动托管"), autoText, autoDot, (boot?.notes || []).join(', ')),
-    portRow,
-  ]
-  if (openPortEditor) {
-    const portWrap = el('div', 'port-editor')
-    const portFormRow = el('div', 'field-row')
-    const portInput = el('input', 'ws-input port-input')
-    portInput.id = 'hybridPortInput'
-    portInput.type = 'number'
-    portInput.min = '1024'
-    portInput.max = '65535'
-    portInput.step = '1'
-    portInput.inputMode = 'numeric'
-    portInput.placeholder = t("输入端口 (1024-65535)")
-    portInput.value = hybridPortDraft || String(port)
-    portInput.addEventListener('input', () => {
-      hybridPortDraft = portInput.value
+    const frac = typeof m.remainingFraction === 'number' && Number.isFinite(m.remainingFraction)
+      ? Math.min(1, Math.max(0, m.resetPassed ? 1 : m.remainingFraction))
+      : null
+    const pct = frac !== null ? Math.round(frac * 100) : null
+    const sev = m.disabled ? 'bad' : quotaSeverity(frac, m.available, qf.threshold, qf.softThreshold)
+
+    const barWrap = el('div', 'quota-bar-wrap')
+    const bar = el('div', 'quota-bar')
+    const fill = el('div', 'quota-fill' + (sev === 'ok' ? '' : ' ' + sev))
+    fill.style.width = (pct !== null ? pct : 0) + '%'
+    bar.appendChild(fill)
+    appendThresholdTicks(bar)
+    const pctText = pct === null ? '—' : (m.resetPassed ? t("已重置 {0}%", pct) : (pct + '%'))
+    barWrap.append(bar, el('span', 'quota-pct ' + sev, pctText))
+    row.appendChild(barWrap)
+
+    const meta = el('div', 'quota-row-meta')
+    const resetLabel = formatResetCountdown(m.resetTime, m.resetPassed)
+    meta.appendChild(el('span', '', m.baseModelId))
+    if (resetLabel) {
+      const resetEl = el('span', '', resetLabel)
+      if (m.resetTime) resetEl.title = String(m.resetTime)
+      meta.appendChild(resetEl)
+    }
+    row.appendChild(meta)
+    return row
+  }
+
+  const flaggedPrimary = models.filter(m => m.recommended !== false)
+  const primaryModels = flaggedPrimary.length > 0 ? flaggedPrimary : models
+  const otherModels = flaggedPrimary.length > 0 ? models.filter(m => m.recommended === false) : []
+
+  const appendOtherModelsToggle = (container) => {
+    if (!otherModels.length) return
+    const oWrap = el('div', 'quota-buckets')
+    const oToggle = el('button', 'btn btn-xs', openAllQuotaModels
+      ? '▾ ' + t("收起内部/旧版模型")
+      : '▸ ' + t("显示内部/旧版模型 (+{0})", otherModels.length))
+    oToggle.type = 'button'
+    oToggle.dataset.action = 'toggleAllQuotaModels'
+    oToggle.style.alignSelf = 'flex-start'
+    oToggle.addEventListener('click', () => {
+      openAllQuotaModels = !openAllQuotaModels
+      renderQuotaPanel(lastHybridData)
     })
-    const portApplyBtn = el('button', 'btn primary', t("应用"))
-    portApplyBtn.type = 'button'
-    const portCancelBtn = el('button', 'btn', t("取消"))
-    portCancelBtn.type = 'button'
-    const submitPort = async () => {
-      const note = document.getElementById('hybridNote')
-      const nextPort = Number(String(portInput.value || '').trim())
-      if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
-        note.textContent = t("端口号需在 1024–65535 之间")
+    oWrap.appendChild(oToggle)
+    if (openAllQuotaModels) {
+      const oGrid = el('div', 'quota-detail-grid')
+      for (const m of otherModels) oGrid.appendChild(buildQuotaRow(m))
+      oWrap.appendChild(oGrid)
+    }
+    container.appendChild(oWrap)
+  }
+
+  if (groups.length > 0) {
+    for (const g of groups) {
+      const card = el('div', 'card bento-card')
+      const head = el('div', 'head')
+      const titleLeft = el('div', 'head-left')
+      const grip = el('span', 'bento-grip', '⋮⋮')
+      grip.title = t("拖拽调整卡片顺序")
+      const titleWrap = el('div', 'quota-group-title-wrap')
+      titleWrap.appendChild(el('div', 'quota-group-title', 'Google · ' + formatQuotaGroupTitle(g.groupName)))
+      if (Array.isArray(g.modelNames) && g.modelNames.length) {
+        const modelsText = g.modelNames.join(' · ')
+        const modelsEl = el('div', 'quota-group-models', modelsText)
+        modelsEl.title = modelsText
+        titleWrap.appendChild(modelsEl)
+      }
+      titleLeft.append(grip, titleWrap)
+      head.appendChild(titleLeft)
+      const right = el('div', 'btns')
+      const effFrac = typeof g.effectiveRemaining === 'number' && Number.isFinite(g.effectiveRemaining)
+        ? Math.min(1, Math.max(0, g.effectiveRemaining))
+        : null
+      if (effFrac !== null) {
+        const effPct = Math.round(effFrac * 100)
+        const effSev = quotaSeverity(effFrac, true, qf.threshold, qf.softThreshold)
+        const pillText = effPct === 0 ? t("已耗尽 0%") : t("剩余 {0}%", effPct)
+        right.appendChild(el('span', 'tag ' + effSev, pillText))
+      }
+      const spanBtn = el('button', 'bento-span-btn', '⤢')
+      spanBtn.type = 'button'
+      spanBtn.title = t("切换单列/宽卡")
+      right.appendChild(spanBtn)
+      head.appendChild(right)
+      card.appendChild(head)
+
+      for (const b of (Array.isArray(g.buckets) ? g.buckets : [])) {
+        const wRow = el('div', 'quota-window-row')
+        const bReset = formatResetCountdown(b.resetTime, b.resetPassed)
+        const frac = typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction)
+          ? Math.min(1, Math.max(0, b.resetPassed ? 1 : b.remainingFraction))
+          : null
+        const pct = frac !== null ? Math.round(frac * 100) : null
+        const sev = b.disabled ? 'bad' : quotaSeverity(frac, true, qf.threshold, qf.softThreshold)
+        const pctText = b.disabled
+          ? '—'
+          : (pct === null ? '—' : (b.resetPassed ? t("已重置 {0}%", pct) : (pct + '%')))
+        wRow.appendChild(buildQuotaMeter(formatQuotaWindowLabel(b), {
+          resetText: b.disabled ? '' : bReset,
+          resetTitle: b.resetTime ? String(b.resetTime) : '',
+          pct,
+          pctText,
+          sev,
+          disabled: Boolean(b.disabled),
+          disabledTag: b.disabled ? t("受周限额限制") : '',
+          ticks: !b.disabled ? appendThresholdTicks : null,
+        }))
+        card.appendChild(wRow)
+      }
+      wireBentoCard(card, 'overview', nativePoolCardId(g.groupName), '1')
+      cards.push(card)
+    }
+
+    if (primaryModels.length || otherModels.length) {
+      const mToggle = el('button', 'btn btn-xs', openPerModelQuota
+        ? '▾ ' + t("收起单模型明细")
+        : '▸ ' + t("按单模型查看 ({0})", primaryModels.length))
+      mToggle.type = 'button'
+      mToggle.dataset.action = 'togglePerModelQuota'
+      mToggle.addEventListener('click', () => {
+        openPerModelQuota = !openPerModelQuota
+        renderQuotaPanel(lastHybridData)
+      })
+      extraToggles.push(mToggle)
+      if (openPerModelQuota) {
+        const mWrap = el('div', 'quota-buckets')
+        const mGrid = el('div', 'quota-detail-grid')
+        for (const m of primaryModels) mGrid.appendChild(buildQuotaRow(m))
+        mWrap.appendChild(mGrid)
+        appendOtherModelsToggle(mWrap)
+        extraDrawers.push(mWrap)
+      }
+    }
+  } else {
+    const fbCard = el('div', 'card bento-card span-2')
+    const fbHead = el('div', 'head')
+    const fbLeft = el('div', 'head-left')
+    const grip = el('span', 'bento-grip', '⋮⋮')
+    grip.title = t("拖拽调整卡片顺序")
+    fbLeft.append(grip, el('span', 'quota-group-title', t("原生模型额度")))
+    const spanBtn = el('button', 'bento-span-btn', '⤡')
+    spanBtn.type = 'button'
+    spanBtn.title = t("切换单列/宽卡")
+    fbHead.append(fbLeft, spanBtn)
+    fbCard.appendChild(fbHead)
+    const mGrid = el('div', 'quota-detail-grid')
+    for (const m of primaryModels) mGrid.appendChild(buildQuotaRow(m))
+    fbCard.appendChild(mGrid)
+    fbCard.appendChild(el('div', 'quota-hint', t("点击 Antigravity 底部「查看用量」后将自动同步周限额与 5 小时限额双窗口配额池")))
+    appendOtherModelsToggle(fbCard)
+    wireBentoCard(fbCard, 'overview', 'native-quota', '2')
+    cards.push(fbCard)
+  }
+  box.replaceChildren(...cards, ...sup.cards)
+  syncExtras([...extraToggles, ...sup.extraToggles], [...extraDrawers, ...sup.extraDrawers])
+  applyBentoLayout('overview')
+}
+
+function buildRoleQuotaBadge(nq, modelVal, qf) {
+  const val = String(modelVal || '').trim()
+  if (!val || val === '__follow_main__') return null
+  const q = lookupQuotaForModel(nq, val)
+  if (!q) return null
+  if (!q.found) {
+    const supplierQuota = lookupSupplierQuotaForModel(val)
+    const supplierBadge = supplierQuota ? buildSupplierRoleBadge(supplierQuota, qf) : null
+    if (supplierBadge) return supplierBadge
+  }
+  if (q.isThirdParty) return el('span', 'tag', t("第三方"))
+  if (!q.found) return el('span', 'tag', t("原生"))
+  if (q.available === false) {
+    const tag = el('span', 'tag bad', t("拥堵"))
+    if (q.resetTime) tag.title = formatResetCountdown(q.resetTime, q.resetPassed) + ' · ' + q.resetTime
+    return tag
+  }
+  if (typeof q.remainingFraction === 'number' && Number.isFinite(q.remainingFraction)) {
+    const frac = q.resetPassed ? 1 : q.remainingFraction
+    const pct = Math.round(frac * 100)
+    const sev = quotaSeverity(frac, q.available, qf.threshold, qf.softThreshold)
+    const txt = q.resetPassed ? t("已重置 {0}%", pct) : t("额度 {0}%", pct)
+    const tag = el('span', 'tag ' + sev, txt)
+    const tipParts = []
+    if (q.displayName) tipParts.push(q.displayName)
+    const bwTip = formatBindingWindowShort(q.bindingWindow)
+    if (bwTip) tipParts.push(bwTip)
+    if (q.resetTime) tipParts.push(formatResetCountdown(q.resetTime, q.resetPassed) + ' (' + q.resetTime + ')')
+    if (tipParts.length) tag.title = tipParts.join(' · ')
+    return tag
+  }
+  return el('span', 'tag', t("原生"))
+}
+
+function buildEscalationSummary(esc) {
+  if (!esc || typeof esc !== 'object') return ''
+  const parts = []
+  if (esc.lowModel) parts.push(t("低") + '→' + formatShortModel(esc.lowModel))
+  if (esc.highModel) parts.push(t("高") + '→' + formatShortModel(esc.highModel))
+  if (esc.maxModel) parts.push(t("极高") + '→' + formatShortModel(esc.maxModel))
+  return parts.join(' · ')
+}
+
+function openCustomRoleEditor(existing = null) {
+  if (existing) {
+    customRoleForm = {
+      mode: 'edit',
+      id: existing.id,
+      label: existing.label || existing.id,
+      description: existing.description || '',
+      keywords: Array.isArray(existing.keywords) ? existing.keywords.join(', ') : '',
+      model: existing.model || '',
+      effort: {
+        mode: existing.effort?.mode === 'fixed' ? 'fixed' : 'auto',
+        minEffort: existing.effort?.minEffort || '',
+        maxEffort: existing.effort?.maxEffort || '',
+      },
+      escalation: {
+        lowModel: existing.escalation?.lowModel || '',
+        highModel: existing.escalation?.highModel || '',
+        maxModel: existing.escalation?.maxModel || '',
+      },
+      fallbackModel: existing.fallbackModel || '',
+      openPicker: '',
+      error: '',
+      busy: false,
+    }
+  } else {
+    customRoleForm = {
+      mode: 'add',
+      id: '',
+      label: '',
+      description: '',
+      keywords: '',
+      model: '',
+      effort: { mode: 'auto', minEffort: '', maxEffort: '' },
+      escalation: { lowModel: '', highModel: '', maxModel: '' },
+      fallbackModel: '',
+      openPicker: '',
+      error: '',
+      busy: false,
+    }
+  }
+  renderCustomRoleForm()
+}
+function closeCustomRoleEditor() {
+  customRoleForm = null
+  const wrap = document.getElementById('customRoleFormWrap')
+  if (wrap) wrap.replaceChildren()
+}
+function renderCustomRoleForm() {
+  const wrap = document.getElementById('customRoleFormWrap')
+  if (!wrap) return
+  if (!customRoleForm) {
+    wrap.replaceChildren()
+    return
+  }
+  const f = customRoleForm
+  const cfg = lastHybridData?.hybridConfig || {}
+  const gw = lastHybridData?.gatewayStatus || {}
+  const existingRoles = Array.isArray(cfg.swarmCustomRoles) ? cfg.swarmCustomRoles : []
+  const box = el('div', 'drawer')
+  const head = el('div', 'head')
+  head.appendChild(el('div', 'sw-title', f.mode === 'edit' ? t("编辑自定义角色") : t("添加自定义角色")))
+  const closeBtn = el('button', 'btn btn-xs', t("关闭表单"))
+  closeBtn.type = 'button'
+  closeBtn.addEventListener('click', closeCustomRoleEditor)
+  head.appendChild(closeBtn)
+  box.appendChild(head)
+
+  if (f.mode === 'add') {
+    const presetRow = el('div', 'preset-row')
+    presetRow.appendChild(el('span', 'muted', t("快捷预设：")))
+    for (const p of CUSTOM_ROLE_PRESETS) {
+      const pBtn = el('button', 'btn btn-xs', p.id + ' ' + p.label)
+      pBtn.type = 'button'
+      pBtn.addEventListener('click', () => {
+        f.id = p.id
+        f.label = p.label
+        f.description = p.description
+        f.keywords = p.keywords.join(', ')
+        f.error = ''
+        renderCustomRoleForm()
+      })
+      presetRow.appendChild(pBtn)
+    }
+    box.appendChild(presetRow)
+  }
+
+  const grid = el('div', 'field-grid')
+  const idField = el('div', 'field')
+  idField.appendChild(el('label', 'field-label', t("角色 ID (slug)")))
+  const idInp = el('input', 'ws-input')
+  idInp.type = 'text'
+  idInp.value = f.id
+  idInp.placeholder = 'architect'
+  idInp.disabled = f.mode === 'edit'
+  idInp.addEventListener('input', () => { f.id = idInp.value })
+  idField.appendChild(idInp)
+
+  const lblField = el('div', 'field')
+  lblField.appendChild(el('label', 'field-label', t("显示名称")))
+  const lblInp = el('input', 'ws-input')
+  lblInp.type = 'text'
+  lblInp.value = f.label
+  lblInp.placeholder = t("例如 架构师")
+  lblInp.addEventListener('input', () => { f.label = lblInp.value })
+  lblField.appendChild(lblInp)
+  grid.append(idField, lblField)
+  box.appendChild(grid)
+
+  const descField = el('div', 'field')
+  descField.appendChild(el('label', 'field-label', t("职责描述（用于语义评估）")))
+  const descInp = el('textarea', 'ws-input')
+  descInp.value = f.description
+  descInp.placeholder = t("描述该角色负责的任务类型，语义评估器据此归类")
+  descInp.addEventListener('input', () => { f.description = descInp.value })
+  descField.appendChild(descInp)
+  box.appendChild(descField)
+
+  const kwField = el('div', 'field')
+  kwField.appendChild(el('label', 'field-label', t("关键词（逗号分隔）")))
+  const kwInp = el('input', 'ws-input')
+  kwInp.type = 'text'
+  kwInp.value = f.keywords
+  kwInp.placeholder = 'architect, design, 架构, 方案'
+  kwInp.addEventListener('input', () => { f.keywords = kwInp.value })
+  kwField.appendChild(kwInp)
+  box.appendChild(kwField)
+
+  const addDrawerPicker = (pickerKey, labelText, curVal, opts, onPick) => {
+    const row = el('div', 'tier-row')
+    row.appendChild(el('span', 'tier-label', labelText))
+    const pWrap = el('div', 'tier-picker')
+    const active = opts.find(o => o.value === curVal) || opts[0]
+    const trig = el('button', 'btn tier-trigger', active.label)
+    trig.type = 'button'
+    trig.addEventListener('click', () => {
+      f.openPicker = f.openPicker === pickerKey ? '' : pickerKey
+      renderCustomRoleForm()
+    })
+    pWrap.appendChild(trig)
+    row.appendChild(pWrap)
+    box.appendChild(row)
+    if (f.openPicker === pickerKey) {
+      const menu = el('div', 'tier-menu')
+      menu.dataset.menuFor = pickerKey
+      for (const opt of opts) {
+        const b = el('button', 'tier-opt' + (opt.value === curVal ? ' active' : ''), opt.label)
+        b.type = 'button'
+        b.addEventListener('click', () => {
+          f.openPicker = ''
+          onPick(opt.value)
+          renderCustomRoleForm()
+        })
+        menu.appendChild(b)
+      }
+      box.appendChild(menu)
+    }
+  }
+
+  addDrawerPicker('model', t("主路由模型"), f.model, buildSwarmWorkerOptions(lastCatalogData, gw, f.model, 'custom'), val => { f.model = val })
+
+  const effRow = el('div', 'tier-row')
+  effRow.appendChild(el('span', 'tier-label', t("思考档位策略")))
+  const effSeg = el('div', 'seg seg-xs')
+  for (const [mVal, mLbl] of [['auto', t("自动")], ['fixed', t("固定")]]) {
+    const b = el('button', 'seg-btn' + (f.effort.mode === mVal ? ' active' : ''), mLbl)
+    b.type = 'button'
+    b.addEventListener('click', () => {
+      f.effort.mode = mVal
+      renderCustomRoleForm()
+    })
+    effSeg.appendChild(b)
+  }
+  effRow.appendChild(effSeg)
+  box.appendChild(effRow)
+
+  if (f.effort.mode === 'auto') {
+    const boundOpts = buildEffortBoundOptions()
+    addDrawerPicker('minEffort', t("档位下限"), f.effort.minEffort, boundOpts, val => { f.effort.minEffort = val })
+    addDrawerPicker('maxEffort', t("档位上限"), f.effort.maxEffort, boundOpts, val => { f.effort.maxEffort = val })
+  }
+
+  box.appendChild(el('div', 'muted', t("跨模型升降档（可选，留空沿用主路由模型）")))
+  const escEmpty = t("不切换（沿用主模型）")
+  addDrawerPicker('lowModel', t("低复杂度降档 (low)"), f.escalation.lowModel, buildSwarmWorkerOptions(lastCatalogData, gw, f.escalation.lowModel, 'custom', escEmpty), val => { f.escalation.lowModel = val })
+  addDrawerPicker('highModel', t("高复杂度 (high)"), f.escalation.highModel, buildSwarmWorkerOptions(lastCatalogData, gw, f.escalation.highModel, 'custom', escEmpty), val => { f.escalation.highModel = val })
+  addDrawerPicker('maxModel', t("极高复杂度升档 (max)"), f.escalation.maxModel, buildSwarmWorkerOptions(lastCatalogData, gw, f.escalation.maxModel, 'custom', escEmpty), val => { f.escalation.maxModel = val })
+  addDrawerPicker('fallbackModel', t("专属兜底模型（可选）"), f.fallbackModel, buildQuotaFallbackModelOptions(lastCatalogData, gw, f.fallbackModel, t("跟随全局兜底策略")), val => { f.fallbackModel = val })
+
+  if (f.error) box.appendChild(el('div', 'err', f.error))
+
+  const foot = el('div', 'btns')
+  const saveBtn = el('button', 'btn primary', f.busy ? t("保存中…") : t("保存角色"))
+  saveBtn.type = 'button'
+  saveBtn.disabled = f.busy
+  saveBtn.addEventListener('click', async () => {
+    const cleanId = String(f.id || '').trim().toLowerCase()
+    if (!CUSTOM_ROLE_ID_RE.test(cleanId)) {
+      f.error = t("角色 ID 须以小写字母开头，仅含小写字母/数字/-/_（2–32 位）")
+      renderCustomRoleForm()
+      return
+    }
+    if (RESERVED_ROLE_IDS.has(cleanId)) {
+      f.error = t("角色 ID 不能与内置角色或保留词冲突")
+      renderCustomRoleForm()
+      return
+    }
+    if (f.mode === 'add' && existingRoles.some(r => r.id === cleanId)) {
+      f.error = t("角色 ID 已存在：{0}", cleanId)
+      renderCustomRoleForm()
+      return
+    }
+    let minE = f.effort.minEffort
+    let maxE = f.effort.maxEffort
+    if (minE && maxE && ALL_EFFORTS.indexOf(minE) > ALL_EFFORTS.indexOf(maxE)) maxE = minE
+    const kwList = String(f.keywords || '').split(/[\\n,，]/).map(s => s.trim()).filter(Boolean)
+    const entry = {
+      id: cleanId,
+      label: String(f.label || '').trim().slice(0, 40) || cleanId,
+      description: String(f.description || '').trim().slice(0, 240),
+      keywords: [...new Set(kwList)].slice(0, 24),
+      model: String(f.model || '').trim(),
+      effort: { mode: f.effort.mode, minEffort: minE, maxEffort: maxE },
+      escalation: {
+        lowModel: String(f.escalation.lowModel || '').trim(),
+        highModel: String(f.escalation.highModel || '').trim(),
+        maxModel: String(f.escalation.maxModel || '').trim(),
+      },
+      fallbackModel: String(f.fallbackModel || '').trim(),
+    }
+    const nextList = f.mode === 'edit'
+      ? existingRoles.map(r => (r.id === cleanId ? entry : r))
+      : [...existingRoles, entry]
+    f.busy = true
+    renderCustomRoleForm()
+    try {
+      const res = await postApi('/api/hybrid/config', { swarmCustomRoles: nextList })
+      if (res && res.ok === false) {
+        f.busy = false
+        f.error = t("保存失败：") + (res.error || 'unknown')
+        renderCustomRoleForm()
         return
       }
-      portApplyBtn.disabled = true
-      portCancelBtn.disabled = true
-      portInput.disabled = true
-      note.textContent = t("切换中…")
-      try {
-        const res = await postApi('/api/hybrid/config', { port: nextPort })
-        if (res && res.ok === false) {
-          note.textContent = t("更新失败：") + (res.error || 'unknown')
-        } else if (res?.running || res?.hybridConfig?.enabled === false) {
-          openPortEditor = false
-          hybridPortDraft = ''
-          note.textContent = t("已切换端口至 {0}", nextPort)
-        } else {
-          hybridPortDraft = String(nextPort)
-          note.textContent = t("端口 {0} 启动失败：{1}", nextPort, res?.startError || 'unknown')
-        }
-        await tick(true)
-      } catch (e) {
-        note.textContent = t("更新失败：") + e.message
-      } finally {
-        portApplyBtn.disabled = false
-        portCancelBtn.disabled = false
-        portInput.disabled = false
-      }
+      setRoutingNote(t("已保存自定义角色：{0}", entry.label), false)
+      closeCustomRoleEditor()
+      await tick(true)
+    } catch (e) {
+      f.busy = false
+      f.error = t("保存失败：") + e.message
+      renderCustomRoleForm()
     }
-    portInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') {
-        e.preventDefault()
-        void submitPort()
-      } else if (e.key === 'Escape') {
-        e.preventDefault()
-        openPortEditor = false
-        hybridPortDraft = ''
-        renderHybrid(lastHybridData, lastCatalogData)
-      }
-    })
-    portApplyBtn.addEventListener('click', () => { void submitPort() })
-    portCancelBtn.addEventListener('click', () => {
-      openPortEditor = false
-      hybridPortDraft = ''
-      renderHybrid(lastHybridData, lastCatalogData)
-    })
-    portFormRow.append(portInput, portApplyBtn, portCancelBtn)
-    portWrap.append(portFormRow, el('div', 'muted', t("端口范围 1024–65535，保存后自动切换并热联动")))
-    nodes.push(portWrap)
-  }
-  if (!running && h.startError) {
-    nodes.push(el('div', 'err', t("网关启动失败：{0}", h.startError)))
-  }
-  nodes.push(
-    makeRow(t("上游链路"), formatHybridUpstream(upstreamRaw, upstreamMode), running ? 'ok' : '', upstreamRaw || 'Google'),
-    makeRow(t("活跃槽位"), t("{0} 个 (M1500+)", slotCount), slotCount > 0 ? 'ok' : ''),
-    makeRow(t("公共元信息库"), metaText, metaDot, pubMeta.updatedAt || ''),
-  )
-  if (h.available === false) {
-    nodes.push(el('div', 'muted', t("网关模块尚未就绪")))
-  }
-
-  const swarmRoles = (cfg.swarmRoleModels && typeof cfg.swarmRoleModels === 'object') ? cfg.swarmRoleModels : {}
-  const swarmHint = t("未显式指定 model 的 /swarm 成员按角色自动路由（支持第三方全档位与原生模型；主控跟随主会话选择器，显式指定的 model 优先保留）")
-  const swarmWrap = el('div', 'tier-list')
-  swarmWrap.append(el('div', 'sw-title', t("蜂群分角色模型路由")))
-  const swarmRoleSpecs = [
-    { key: 'worker', pickerId: 'swarmWorker', label: t("默认力工 (worker)"), val: String(cfg.defaultSwarmWorkerModel || '') },
-    { key: 'verifier', pickerId: 'swarmRole:verifier', label: t("审查/验收 (verifier)"), val: String(swarmRoles.verifier || '') },
-    { key: 'researcher', pickerId: 'swarmRole:researcher', label: t("调研/规划 (researcher)"), val: String(swarmRoles.researcher || '') },
-    { key: 'monitor', pickerId: 'swarmRole:monitor', label: t("监控 (monitor)"), val: String(swarmRoles.monitor || '') },
-    { key: 'narrator', pickerId: 'swarmRole:narrator', label: t("解说 (narrator)"), val: String(swarmRoles.narrator || '') },
-  ]
-  for (const spec of swarmRoleSpecs) {
-    const roleOpts = buildSwarmWorkerOptions(catalog, gw, spec.val, spec.key)
-    const roleActive = roleOpts.find(o => o.value === spec.val) || roleOpts[0]
-    const row = el('div', 'tier-row')
-    const lbl = el('span', 'tier-label', spec.label)
-    lbl.title = swarmHint
-    row.appendChild(lbl)
-    const picker = el('div', 'tier-picker')
-    const trig = el('button', 'btn tier-trigger', roleActive.label)
-    trig.type = 'button'
-    trig.dataset.picker = spec.pickerId
-    trig.title = (spec.val || roleActive.label) + ' · ' + swarmHint
-    trig.addEventListener('click', () => {
-      openTierPicker = openTierPicker === spec.pickerId ? '' : spec.pickerId
-      renderHybrid(lastHybridData, lastCatalogData)
-    })
-    picker.appendChild(trig)
-    row.appendChild(picker)
-    swarmWrap.appendChild(row)
-    if (openTierPicker === spec.pickerId) {
-      const menu = el('div', 'tier-menu')
-      menu.dataset.menuFor = spec.pickerId
-      for (const opt of roleOpts) {
-        const optBtn = el('button', 'tier-opt' + (opt.value === spec.val ? ' active' : ''), opt.label)
-        optBtn.type = 'button'
-        optBtn.addEventListener('click', async () => {
-          optBtn.disabled = true
-          openTierPicker = ''
-          try {
-            const payload = spec.key === 'worker'
-              ? { defaultSwarmWorkerModel: opt.value }
-              : {
-                  swarmRoleModels: {
-                    verifier: String(swarmRoles.verifier || ''),
-                    researcher: String(swarmRoles.researcher || ''),
-                    monitor: String(swarmRoles.monitor || ''),
-                    narrator: String(swarmRoles.narrator || ''),
-                    [spec.key]: opt.value,
-                  },
-                }
-            const res = await postApi('/api/hybrid/config', payload)
-            if (res && res.ok === false && res.error) {
-              document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
-            }
-            await tick(true)
-          } catch (e) {
-            document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
-          }
-        })
-        menu.appendChild(optBtn)
-      }
-      swarmWrap.appendChild(menu)
-    }
-  }
-  swarmWrap.appendChild(el('div', 'muted', swarmHint))
-
-  const classifierCfg = (cfg.swarmRoleClassifier && typeof cfg.swarmRoleClassifier === 'object') ? cfg.swarmRoleClassifier : {}
-  const classifierEnabled = classifierCfg.enabled !== false
-  const overrideExplicit = Boolean(classifierCfg.overrideExplicitModel)
-  const classifierModelVal = String(classifierCfg.model || '')
-  const classifierHint = t("未指定时自动选择当前最快的健康第三方模型进行语义分类；模型不可用时自动回退本地启发式规则")
-  const classifierBox = el('div', 'classifier-box')
-  classifierBox.id = 'swarmClassifierBox'
-  const classifierHead = el('div', 'classifier-head')
-  classifierHead.append(
-    el('div', 'sw-title', t("智能角色语义评估")),
-    el('span', 'tag' + (classifierEnabled ? ' local' : ''), classifierEnabled ? t("已开启") : t("未开启")),
-  )
-  classifierBox.appendChild(classifierHead)
-  classifierBox.append(
-    makeSwarmClassifierSwitch('enabled', t("启用第三方模型语义评估"), t("评估 worker 的 name + brief 以自动识别角色（模型不可用时自动回退本地启发式规则）"), classifierEnabled, classifierCfg),
-    makeSwarmClassifierSwitch('overrideExplicitModel', t("拦截并覆写已指定的模型"), t("开启后，即使调用方显式传入了 model 参数也会被拦截，并按分类得到的角色改写为对应路由模型"), overrideExplicit, classifierCfg),
-  )
-  const classifierOpts = buildClassifierModelOptions(catalog, classifierModelVal)
-  const activeClassifierOpt = classifierOpts.find(o => o.value === classifierModelVal) || classifierOpts[0]
-  const classifierModelRow = el('div', 'tier-row')
-  const classifierModelLbl = el('span', 'tier-label', t("评估用模型"))
-  classifierModelLbl.title = classifierHint
-  classifierModelRow.appendChild(classifierModelLbl)
-  const classifierPicker = el('div', 'tier-picker')
-  const classifierTrig = el('button', 'btn tier-trigger', activeClassifierOpt.label)
-  classifierTrig.type = 'button'
-  classifierTrig.dataset.picker = 'swarmRoleClassifierModel'
-  classifierTrig.title = (classifierModelVal || activeClassifierOpt.label) + ' · ' + classifierHint
-  classifierTrig.addEventListener('click', () => {
-    openTierPicker = openTierPicker === 'swarmRoleClassifierModel' ? '' : 'swarmRoleClassifierModel'
-    renderHybrid(lastHybridData, lastCatalogData)
   })
-  classifierPicker.appendChild(classifierTrig)
-  classifierModelRow.appendChild(classifierPicker)
-  classifierBox.appendChild(classifierModelRow)
-  classifierBox.appendChild(el('div', 'muted', classifierHint))
-  if (openTierPicker === 'swarmRoleClassifierModel') {
-    const menu = el('div', 'tier-menu')
-    menu.dataset.menuFor = 'swarmRoleClassifierModel'
-    for (const opt of classifierOpts) {
-      const optBtn = el('button', 'tier-opt' + (opt.value === classifierModelVal ? ' active' : ''), opt.label)
-      optBtn.type = 'button'
-      optBtn.addEventListener('click', async () => {
-        optBtn.disabled = true
-        openTierPicker = ''
-        try {
-          const res = await postApi('/api/hybrid/config', {
-            swarmRoleClassifier: {
-              enabled: classifierCfg.enabled !== false,
-              model: opt.value,
-              timeoutMs: Number(classifierCfg.timeoutMs) || 4500,
-              overrideExplicitModel: Boolean(classifierCfg.overrideExplicitModel),
-            },
-          })
-          if (res && res.ok === false && res.error) {
-            document.getElementById('hybridNote').textContent = t("更新失败：") + res.error
-          }
-          await tick(true)
-        } catch (e) {
-          document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
-        }
-      })
-      menu.appendChild(optBtn)
+  const cancelBtn = el('button', 'btn', t("取消"))
+  cancelBtn.type = 'button'
+  cancelBtn.addEventListener('click', closeCustomRoleEditor)
+  foot.append(saveBtn, cancelBtn)
+  box.appendChild(foot)
+  wrap.replaceChildren(box)
+}
+
+function ensureSimForm() {
+  const wrap = document.getElementById('simFormWrap')
+  if (!wrap || simInitialized) return
+  simInitialized = true
+  const head = el('div', 'head')
+  head.appendChild(el('div', 'sw-title', t("路由模拟测试")))
+  wrap.appendChild(head)
+  const nameField = el('div', 'field')
+  nameField.appendChild(el('label', 'field-label', t("工蜂名 (name)")))
+  const nameInp = el('input', 'ws-input')
+  nameInp.id = 'simNameInput'
+  nameInp.type = 'text'
+  nameInp.placeholder = 'arch-reviewer'
+  nameField.appendChild(nameInp)
+  const briefField = el('div', 'field')
+  briefField.appendChild(el('label', 'field-label', t("任务描述 (brief)")))
+  const briefInp = el('textarea', 'ws-input')
+  briefInp.id = 'simBriefInput'
+  briefInp.placeholder = t("输入任务描述以预览角色识别、升降档与配额联动结果")
+  briefField.appendChild(briefInp)
+  const actRow = el('div', 'btns')
+  const runBtn = el('button', 'btn primary', t("模拟测试"))
+  runBtn.id = 'simRunBtn'
+  runBtn.type = 'button'
+  runBtn.addEventListener('click', async () => {
+    const nVal = String(nameInp.value || '').trim()
+    const bVal = String(briefInp.value || '').trim()
+    if (!nVal && !bVal) {
+      simError = t("请至少输入工蜂名或任务描述")
+      simResult = null
+      renderSimResult()
+      return
     }
-    classifierBox.appendChild(menu)
+    simRunning = true
+    simError = ''
+    runBtn.disabled = true
+    runBtn.textContent = t("评估中…")
+    try {
+      const res = await postApi('/api/hybrid/test-role-classify', { name: nVal, brief: bVal })
+      if (res && res.ok) {
+        simResult = res
+        simError = ''
+      } else {
+        simResult = null
+        simError = res?.error || 'unknown'
+      }
+    } catch (e) {
+      simResult = null
+      simError = e.message
+    } finally {
+      simRunning = false
+      runBtn.disabled = false
+      runBtn.textContent = t("模拟测试")
+      renderSimResult()
+    }
+  })
+  actRow.appendChild(runBtn)
+  const resBox = el('div')
+  resBox.id = 'simResultBox'
+  wrap.append(nameField, briefField, actRow, resBox)
+  ensureBentoChrome(document.getElementById('routingSimCard'), 'routing', 'simulator', 4)
+  renderSimResult()
+}
+
+function renderSimResult() {
+  const box = document.getElementById('simResultBox')
+  if (!box) return
+  if (simError) {
+    box.replaceChildren(el('div', 'err', t("模拟失败：") + simError))
+    return
   }
-  const logSection = el('div', 'classifier-log')
+  if (!simResult) {
+    box.replaceChildren()
+    return
+  }
+  const r = simResult
+  const card = el('div', 'sim-result')
+  const badges = el('div', 'sim-result-badges')
+  const roleText = r.roleLabel ? (r.roleLabel + ' (' + r.role + ')') : r.role
+  badges.appendChild(el('span', 'tag ' + (r.isCustomRole ? 'custom' : 'local'), r.complexity ? (roleText + ' · ' + r.complexity) : roleText))
+  if (r.escalated === 'up') badges.appendChild(el('span', 'tag accent', t("升档")))
+  else if (r.escalated === 'down') badges.appendChild(el('span', 'tag', t("降档")))
+  if (r.snappedEffort) badges.appendChild(el('span', 'tag effort', formatEffortBadge(r.snappedEffort)))
+  const qa = r.quotaAction || (r.quotaFallback ? 'fallback' : 'none')
+  if (qa === 'fallback') badges.appendChild(el('span', 'tag quota-fb', t("配额兜底")))
+  else if (qa === 'soft_effort_downshift') badges.appendChild(el('span', 'tag warn', t("配额降档")))
+  else if (qa === 'soft_model_stepdown') badges.appendChild(el('span', 'tag warn', t("配额降配")))
+  if (r.method) badges.appendChild(el('span', 'tag', r.method + (r.latencyMs ? ' · ' + Math.round(r.latencyMs) + 'ms' : '')))
+  card.appendChild(badges)
+  const routeParts = []
+  if (r.escalationFrom && r.escalated) routeParts.push(r.escalationFrom + ' → ')
+  if (r.originalModel && qa !== 'none') routeParts.push(r.originalModel + ' → ')
+  card.appendChild(el('div', 'log-route', routeParts.join('') + (r.targetModel || t("跟随主会话"))))
+  if (r.originalModel && r.quotaRemaining !== null && r.quotaRemaining !== undefined && qa !== 'none') {
+    card.appendChild(el('div', 'muted', t("原定 {0} 剩余 {1}%", r.originalModel, Math.round(r.quotaRemaining * 100))))
+  }
+  if (r.reason) card.appendChild(el('div', 'muted', r.reason))
+  box.replaceChildren(card)
+}
+
+function renderRoutingLog() {
+  const box = document.getElementById('routingLogBox')
+  if (!box) return
+  const routingLogSig = JSON.stringify([routingLogEntries, routingLogLoading, routingLogError])
+  if (routingLogSig === lastRoutingLogSig) return
+  lastRoutingLogSig = routingLogSig
+  const prevLogScrollTop = captureScrollTop(box, '.log-list')
+  const nodes = []
   const logHead = el('div', 'head')
-  const logCount = Array.isArray(routingLogEntries) ? ' (' + routingLogEntries.length + ')' : ''
-  const logToggle = el('button', 'btn btn-xs', (openRoutingLog ? '▾ ' : '▸ ') + t("最近路由记录") + logCount)
-  logToggle.type = 'button'
-  logToggle.dataset.action = 'toggleRoutingLog'
-  logToggle.addEventListener('click', () => {
-    openRoutingLog = !openRoutingLog
-    renderHybrid(lastHybridData, lastCatalogData)
-    if (openRoutingLog) void fetchRoutingLog()
-  })
+  const headLeft = el('div', 'head-left')
+  const grip = el('span', 'bento-grip', '⋮⋮')
+  grip.title = t("拖拽调整卡片顺序")
+  const titleEl = el('h2', '', t("路由记录"))
+  titleEl.id = 'routingLogTitle'
+  headLeft.append(grip, titleEl)
+  if (Array.isArray(routingLogEntries)) {
+    const countEl = el('span', 'conn', String(routingLogEntries.length))
+    countEl.id = 'routingLogCount'
+    headLeft.appendChild(countEl)
+  }
+  const headRight = el('div', 'btns')
   const logRefreshBtn = el('button', 'btn btn-xs', routingLogLoading ? t("刷新中…") : t("刷新"))
   logRefreshBtn.type = 'button'
   logRefreshBtn.disabled = routingLogLoading
@@ -2116,217 +4542,1059 @@ function renderHybrid(h, catalog) {
   logRefreshBtn.addEventListener('click', () => {
     if (!routingLogLoading) void fetchRoutingLog()
   })
-  logHead.append(logToggle, logRefreshBtn)
-  logSection.appendChild(logHead)
-  if (openRoutingLog) {
-    if (routingLogError) {
-      logSection.appendChild(el('div', 'err', t("加载路由记录失败：") + routingLogError))
-    } else if (!Array.isArray(routingLogEntries)) {
-      logSection.appendChild(el('div', 'muted', t("读取状态中…")))
-    } else if (!routingLogEntries.length) {
-      logSection.appendChild(el('div', 'muted', t("暂无路由记录")))
-    } else {
-      const logList = el('div', 'log-list')
-      for (const entry of routingLogEntries.slice(0, 30)) {
-        const item = el('div', 'log-item')
-        const workerName = String(entry?.workerName || 'worker')
-        const role = String(entry?.role || 'worker')
-        const method = String(entry?.method || '')
-        const resolvedModel = String(entry?.resolvedModel || '')
-        const latencyMs = Number(entry?.latencyMs)
-        const reason = String(entry?.reason || '')
-        const classifierModel = String(entry?.classifierModel || '')
-        const explicitModel = String(entry?.explicitModel || '')
-        const overwritten = Boolean(entry?.overwritten)
-        const at = String(entry?.at || '')
-        const top = el('div', 'log-top')
-        const left = el('div', 'row-val-wrap')
-        left.appendChild(el('span', 'log-name', workerName))
-        left.appendChild(el('span', 'tag' + (overwritten ? ' override' : ' local'), role))
-        if (overwritten) left.appendChild(el('span', 'tag override', t("覆写")))
-        const metaParts = []
-        if (method) metaParts.push(method)
-        if (Number.isFinite(latencyMs) && latencyMs >= 0) metaParts.push(Math.round(latencyMs) + 'ms')
-        top.append(left, el('span', 'log-meta', metaParts.join(' · ')))
-        const routeLine = el('div', 'log-route', resolvedModel || t("跟随主会话"))
-        const titleParts = []
-        if (reason) titleParts.push(reason)
-        if (classifierModel) titleParts.push('classifier: ' + classifierModel)
-        if (explicitModel) titleParts.push('explicit: ' + explicitModel)
-        if (at) titleParts.push(at)
-        item.title = titleParts.join(' | ')
-        item.append(top, routeLine)
-        logList.appendChild(item)
-      }
-      logSection.appendChild(logList)
-    }
-  }
-  classifierBox.appendChild(logSection)
-  swarmWrap.appendChild(classifierBox)
-  nodes.push(swarmWrap)
+  const spanBtn = el('button', 'bento-span-btn', '⤢')
+  spanBtn.type = 'button'
+  spanBtn.dataset.spanFor = 'routing-log'
+  spanBtn.title = t("切换卡片宽度")
+  headRight.append(logRefreshBtn, spanBtn)
+  logHead.append(headLeft, headRight)
+  nodes.push(logHead)
+  if (routingLogError) {
+    nodes.push(el('div', 'err', t("加载路由记录失败：") + routingLogError))
+  } else if (!Array.isArray(routingLogEntries)) {
+    nodes.push(el('div', 'muted', t("读取状态中…")))
+  } else if (!routingLogEntries.length) {
+    nodes.push(el('div', 'muted', t("暂无路由记录")))
+  } else {
+    const logList = el('div', 'log-list')
+    for (const entry of routingLogEntries.slice(0, 30)) {
+      const item = el('div', 'log-item')
+      const workerName = String(entry?.workerName || 'worker')
+      const role = String(entry?.role || 'worker')
+      const roleLabel = String(entry?.roleLabel || '')
+      const isCustomRole = Boolean(entry?.isCustomRole)
+      const complexity = String(entry?.complexity || '').trim()
+      const escalated = String(entry?.escalated || '').trim()
+      const escalationFrom = String(entry?.escalationFrom || '').trim()
+      const snappedEffort = String(entry?.snappedEffort || '').trim()
+      const quotaFallback = Boolean(entry?.quotaFallback)
+      const quotaAction = String(entry?.quotaAction || (quotaFallback ? 'fallback' : 'none'))
+      const originalModel = String(entry?.originalModel || '').trim()
+      const quotaRemaining = typeof entry?.quotaRemaining === 'number' && Number.isFinite(entry.quotaRemaining)
+        ? entry.quotaRemaining
+        : null
+      const method = String(entry?.method || '')
+      const resolvedModel = String(entry?.resolvedModel || '')
+      const latencyMs = Number(entry?.latencyMs)
+      const reason = String(entry?.reason || '')
+      const classifierModel = String(entry?.classifierModel || '')
+      const explicitModel = String(entry?.explicitModel || '')
+      const overwritten = Boolean(entry?.overwritten)
+      const at = String(entry?.at || '')
 
-  const actions = el('div', 'hybrid-actions')
-  const refreshBtn = el('button', 'btn', t("热刷新原生模型"))
-  refreshBtn.type = 'button'
-  refreshBtn.addEventListener('click', async () => {
-    refreshBtn.disabled = true
-    const note = document.getElementById('hybridNote')
-    note.textContent = t("刷新中…")
+      const top = el('div', 'log-top')
+      const left = el('div', 'log-main')
+      left.appendChild(el('span', 'log-name', workerName))
+      if (overwritten) {
+        const dot = el('span', 'dot ok')
+        dot.title = t("覆写")
+        left.appendChild(dot)
+      }
+      const roleDisplay = roleLabel || role
+      const roleKey = role.toLowerCase()
+      const roleTone = isCustomRole
+        ? 'role-custom'
+        : (roleKey === 'worker' ? 'role-worker'
+          : (roleKey === 'verifier' ? 'role-verifier'
+            : (roleKey === 'researcher' ? 'role-researcher' : 'role-muted')))
+      left.appendChild(el('span', 'log-role-badge ' + roleTone, roleDisplay))
+      if (complexity) left.appendChild(el('span', 'tag effort', complexity))
+      if (escalated === 'up') {
+        const et = el('span', 'tag accent', t("升档"))
+        if (escalationFrom) et.title = escalationFrom
+        left.appendChild(et)
+      } else if (escalated === 'down') {
+        const et = el('span', 'tag', t("降档"))
+        if (escalationFrom) et.title = escalationFrom
+        left.appendChild(et)
+      }
+      if (snappedEffort) left.appendChild(el('span', 'tag effort', formatEffortBadge(snappedEffort)))
+      let fallbackNote = ''
+      if (quotaAction !== 'none' || quotaFallback) {
+        if (originalModel && quotaRemaining !== null) {
+          fallbackNote = t("原定 {0} 剩余 {1}%", originalModel, Math.round(quotaRemaining * 100))
+        } else if (originalModel) {
+          fallbackNote = t("原定 {0}", originalModel)
+        }
+        const badgeTxt = quotaAction === 'soft_effort_downshift'
+          ? t("配额降档")
+          : (quotaAction === 'soft_model_stepdown' ? t("配额降配") : t("配额兜底"))
+        const fbTag = el('span', 'tag quota-fb', badgeTxt)
+        if (fallbackNote) fbTag.title = fallbackNote
+        left.appendChild(fbTag)
+      }
+      const metaParts = []
+      if (method) metaParts.push(method)
+      if (Number.isFinite(latencyMs) && latencyMs >= 0) {
+        metaParts.push(latencyMs >= 1000 ? (latencyMs / 1000).toFixed(1) + 's' : Math.round(latencyMs) + 'ms')
+      }
+      top.append(left, el('span', 'log-meta', metaParts.join(' · ')))
+      const routeText = (quotaAction !== 'none' || quotaFallback) && originalModel
+        ? (originalModel + ' → ' + (resolvedModel || t("跟随主会话")))
+        : (resolvedModel || t("跟随主会话"))
+      const routeLine = el('div', 'log-route', routeText)
+      const titleParts = []
+      if (overwritten) titleParts.push(t("覆写"))
+      if (fallbackNote) titleParts.push(fallbackNote)
+      if (escalationFrom && escalated) titleParts.push('escalation: ' + escalationFrom)
+      if (snappedEffort) titleParts.push('effort: ' + snappedEffort)
+      if (complexity) titleParts.push('complexity: ' + complexity)
+      if (reason) titleParts.push(reason)
+      if (classifierModel) titleParts.push('classifier: ' + classifierModel)
+      if (explicitModel) titleParts.push('explicit: ' + explicitModel)
+      if (at) titleParts.push(at)
+      item.title = titleParts.join(' | ')
+      item.append(top, routeLine)
+      logList.appendChild(item)
+    }
+    nodes.push(logList)
+  }
+  box.replaceChildren(...nodes)
+  ensureBentoChrome(document.getElementById('routingLogCard'), 'routing', 'routing-log', 4)
+  restoreScrollTop(box, '.log-list', prevLogScrollTop)
+}
+
+function renderRoutingPanel(h, catalog) {
+  const rolesBox = document.getElementById('rolesList')
+  const classifierBox = document.getElementById('swarmClassifierBox')
+  const quotaBox = document.getElementById('swarmQuotaFallbackBox')
+  if (!rolesBox && !classifierBox && !quotaBox) return
+  const savedRolesScroll = captureMenuScroll(rolesBox)
+  const savedClassifierScroll = captureMenuScroll(classifierBox)
+  const savedQuotaScroll = captureMenuScroll(quotaBox)
+
+  const cfg = h?.hybridConfig || {}
+  const gw = h?.gatewayStatus || {}
+  const nq = getEffectiveNativeQuota(h)
+  const swarmRoles = (cfg.swarmRoleModels && typeof cfg.swarmRoleModels === 'object') ? cfg.swarmRoleModels : {}
+  const swarmEffortAll = readNormalizedRoleEffort(cfg.swarmRoleEffort)
+  const swarmEscAll = readNormalizedRoleEscalation(cfg.swarmRoleEscalation)
+  const customRoles = Array.isArray(cfg.swarmCustomRoles) ? cfg.swarmCustomRoles : []
+  const qf = readNormalizedQuotaFallback(cfg.swarmQuotaFallback)
+  const effortBoundOpts = buildEffortBoundOptions()
+  const swarmHint = t("未显式指定 model 的 /swarm 成员按角色自动路由（支持第三方全档位与原生模型；主控跟随主会话选择器，显式指定的 model 优先保留）")
+
+  const saveConfigPatch = async patch => {
     try {
-      const res = await postApi('/api/hybrid/refresh-models', {})
-      note.textContent = res?.nativeRefresh?.refreshed
-        ? t("已热刷新原生模型列表")
-        : t("网关目录已重载（未检测到可刷新的 AGY 窗口）")
+      const res = await postApi('/api/hybrid/config', patch)
+      if (res && res.ok === false && res.error) setRoutingNote(t("更新失败：") + res.error, true)
       await tick(true)
     } catch (e) {
-      note.textContent = t("刷新失败：") + e.message
-    } finally {
-      refreshBtn.disabled = false
+      setRoutingNote(t("更新失败：") + e.message, true)
     }
-  })
-  actions.appendChild(refreshBtn)
+  }
 
-  const advToggle = el('button', 'btn', openHybridAdvanced ? t("收起高级选项") : t("高级与手动管理"))
-  advToggle.type = 'button'
-  advToggle.addEventListener('click', () => {
-    openHybridAdvanced = !openHybridAdvanced
-    renderHybrid(lastHybridData, lastCatalogData)
-  })
-  actions.appendChild(advToggle)
-  nodes.push(actions)
+  const saveBuiltinRoleEffort = async (roleKey, patchEntry) => {
+    const merged = { ...swarmEffortAll[roleKey], ...patchEntry }
+    if (merged.minEffort && merged.maxEffort) {
+      const minIdx = ALL_EFFORTS.indexOf(merged.minEffort)
+      const maxIdx = ALL_EFFORTS.indexOf(merged.maxEffort)
+      if (minIdx > maxIdx) {
+        if (Object.hasOwn(patchEntry, 'maxEffort') && !Object.hasOwn(patchEntry, 'minEffort')) merged.minEffort = merged.maxEffort
+        else merged.maxEffort = merged.minEffort
+      }
+    }
+    await saveConfigPatch({ swarmRoleEffort: { [roleKey]: merged } })
+  }
+  const saveCustomRoleUpdate = async (roleId, updater) => {
+    const nextList = customRoles.map(r => (r.id === roleId ? updater({ ...r, effort: { ...(r.effort || {}) }, escalation: { ...(r.escalation || {}) } }) : r))
+    await saveConfigPatch({ swarmCustomRoles: nextList })
+  }
 
-  if (openHybridAdvanced) {
-    const adv = el('div', 'hybrid-adv')
-    adv.append(
-      makeRow(t("后台守护"), launchdText, launchdDot, launchd.plistPath || daemon.unitPath || ''),
-      makeRow(t("Shell 环境变量"), zshrcText, zshrc.configured ? 'ok' : 'warn', zshrcUrl),
-      makeHybridSwitch('enabled', t("启用原生混合网关"), t("启动本地 CCPA 混合网关，原生 OAuth 与第三方模型共存于原生选择器"), Boolean(cfg.enabled)),
-      makeHybridSwitch('autoBootstrap', t("自动后台守护与热联动"), t("插件启动时自动拉起后台网关并热切换到 Antigravity，无需手动执行脚本"), cfg.autoBootstrap !== false),
-      makeHybridSwitch('exposeToSubagent', t("开放给子代理 (MODEL_PROVIDER_GOOGLE)"), t("允许子代理与蜂群通过原生协议调用已配置的第三方模型"), cfg.exposeToSubagent !== false),
-    )
+  const builtinRoleLabels = {
+    worker: t("默认力工 (worker)"),
+    verifier: t("审查/验收 (verifier)"),
+    researcher: t("调研/规划 (researcher)"),
+    monitor: t("监控 (monitor)"),
+    narrator: t("解说 (narrator)"),
+  }
 
-    const tiers = (cfg.tieredModelIds && typeof cfg.tieredModelIds === 'object') ? cfg.tieredModelIds : {}
-    const tierWrap = el('div', 'tier-list')
-    tierWrap.append(el('div', 'sw-title', t("子代理分层路由")), el('div', 'muted', t("为不同档位子代理指定第三方模型，留空则使用默认 Google")))
-    const tierSpecs = [
-      ['flashLite', 'flashLite'],
-      ['flash', 'flash'],
-      ['pro', 'pro'],
+  if (rolesBox) {
+    const roleSpecs = [
+      { key: 'worker', isCustom: false, label: builtinRoleLabels.worker, val: String(cfg.defaultSwarmWorkerModel || ''), effort: swarmEffortAll.worker, escalation: swarmEscAll.worker },
+      { key: 'verifier', isCustom: false, label: builtinRoleLabels.verifier, val: String(swarmRoles.verifier || ''), effort: swarmEffortAll.verifier, escalation: swarmEscAll.verifier },
+      { key: 'researcher', isCustom: false, label: builtinRoleLabels.researcher, val: String(swarmRoles.researcher || ''), effort: swarmEffortAll.researcher, escalation: swarmEscAll.researcher },
+      { key: 'monitor', isCustom: false, label: builtinRoleLabels.monitor, val: String(swarmRoles.monitor || ''), effort: swarmEffortAll.monitor, escalation: swarmEscAll.monitor },
+      { key: 'narrator', isCustom: false, label: builtinRoleLabels.narrator, val: String(swarmRoles.narrator || ''), effort: swarmEffortAll.narrator, escalation: swarmEscAll.narrator },
+      ...customRoles.map(r => ({
+        key: r.id,
+        isCustom: true,
+        raw: r,
+        label: r.label || r.id,
+        description: r.description || '',
+        val: String(r.model || ''),
+        effort: {
+          mode: r.effort?.mode === 'fixed' ? 'fixed' : 'auto',
+          minEffort: r.effort?.minEffort || '',
+          maxEffort: r.effort?.maxEffort || '',
+        },
+        escalation: {
+          lowModel: r.escalation?.lowModel || '',
+          highModel: r.escalation?.highModel || '',
+          maxModel: r.escalation?.maxModel || '',
+        },
+      })),
     ]
-    for (const [tierKey, tierLabel] of tierSpecs) {
-      const currentVal = String(tiers[tierKey] || '')
-      const opts = buildTierOptions(catalog, currentVal)
-      const activeOpt = opts.find(o => o.value === currentVal) || opts[0]
-      const row = el('div', 'tier-row')
-      row.appendChild(el('span', 'tier-label', tierLabel))
+
+    const roleNodes = []
+    for (const spec of roleSpecs) {
+      const pickerId = spec.key === 'worker' ? 'swarmWorker' : (spec.isCustom ? 'swarmCustom:' + spec.key : 'swarmRole:' + spec.key)
+      const roleOpts = buildSwarmWorkerOptions(catalog, gw, spec.val, spec.isCustom ? 'custom' : spec.key)
+      const roleActive = roleOpts.find(o => o.value === spec.val) || roleOpts[0]
+      const hasConfiguredModel = Boolean(spec.val && spec.val !== '__follow_main__')
+      const card = el('div', 'role-card')
+      card.dataset.role = spec.key
+
+      const head = el('div', 'role-card-head')
+      const titleWrap = el('div', 'role-card-title')
+      const titleEl = el('span', 'role-title-txt', spec.label)
+      titleEl.title = swarmHint
+      titleWrap.appendChild(titleEl)
+      if (spec.isCustom) {
+        titleWrap.appendChild(el('span', 'tag custom', t("自定义")))
+        titleWrap.appendChild(el('span', 'tag', spec.key))
+      }
+      const qBadge = buildRoleQuotaBadge(nq, spec.val, qf)
+      if (qBadge) titleWrap.appendChild(qBadge)
+      if (hasConfiguredModel) {
+        titleWrap.appendChild(el('span', 'tag effort', formatEffortRangeBadge(spec.effort)))
+      }
+      head.appendChild(titleWrap)
+      if (spec.isCustom) {
+        const cBtns = el('div', 'btns')
+        const editBtn = el('button', 'btn btn-xs', t("编辑"))
+        editBtn.type = 'button'
+        editBtn.addEventListener('click', () => {
+          confirmDeleteRoleId = ''
+          openCustomRoleEditor(spec.raw)
+        })
+        const isConf = confirmDeleteRoleId === spec.key
+        const delBtn = el('button', 'btn btn-xs' + (isConf ? ' danger' : ''), isConf ? t("确认删除?") : t("删除"))
+        delBtn.type = 'button'
+        delBtn.addEventListener('click', () => {
+          if (confirmDeleteRoleId !== spec.key) {
+            confirmDeleteRoleId = spec.key
+            renderRoutingPanel(lastHybridData, lastCatalogData)
+            return
+          }
+          confirmDeleteRoleId = ''
+          delBtn.disabled = true
+          void saveConfigPatch({
+            swarmCustomRoles: customRoles.filter(r => r.id !== spec.key),
+            // Otherwise a role created later under the same id would pick up the old override
+            ...(Object.hasOwn(qf.roleFallbacks, spec.key)
+              ? { swarmQuotaFallback: { roleFallbacks: { [spec.key]: readRoleFallback({ roleFallbacks: {} }, spec.key) } } }
+              : {}),
+          })
+        })
+        cBtns.append(editBtn, delBtn)
+        head.appendChild(cBtns)
+      }
+      card.appendChild(head)
+      if (spec.isCustom && spec.description) card.appendChild(el('div', 'role-desc', spec.description))
+
+      const modelRow = el('div', 'tier-row')
+      modelRow.appendChild(el('span', 'tier-label', t("主路由模型")))
       const picker = el('div', 'tier-picker')
-      const trig = el('button', 'btn tier-trigger', activeOpt.label)
+      const trig = el('button', 'btn tier-trigger', roleActive.label)
       trig.type = 'button'
-      trig.dataset.tier = tierKey
-      trig.title = currentVal || t("默认 Google")
+      trig.dataset.picker = pickerId
+      trig.title = (spec.val || roleActive.label) + ' · ' + swarmHint
       trig.addEventListener('click', () => {
-        openTierPicker = openTierPicker === tierKey ? '' : tierKey
-        renderHybrid(lastHybridData, lastCatalogData)
+        openTierPicker = openTierPicker === pickerId ? '' : pickerId
+        renderRoutingPanel(lastHybridData, lastCatalogData)
       })
       picker.appendChild(trig)
-      row.appendChild(picker)
-      tierWrap.appendChild(row)
-      if (openTierPicker === tierKey) {
+      modelRow.appendChild(picker)
+      card.appendChild(modelRow)
+
+      if (openTierPicker === pickerId) {
         const menu = el('div', 'tier-menu')
-        menu.dataset.menuFor = tierKey
-        for (const opt of opts) {
-          const optBtn = el('button', 'tier-opt' + (opt.value === currentVal ? ' active' : ''), opt.label)
+        menu.dataset.menuFor = pickerId
+        for (const opt of roleOpts) {
+          const optBtn = el('button', 'tier-opt' + (opt.value === spec.val ? ' active' : ''), opt.label)
           optBtn.type = 'button'
-          optBtn.addEventListener('click', async () => {
+          optBtn.addEventListener('click', () => {
             optBtn.disabled = true
             openTierPicker = ''
-            try {
-              const nextTiers = {
-                flashLite: String(tiers.flashLite || ''),
-                flash: String(tiers.flash || ''),
-                pro: String(tiers.pro || ''),
-                [tierKey]: opt.value,
-              }
-              await postApi('/api/hybrid/config', { tieredModelIds: nextTiers })
-              await tick(true)
-            } catch (e) {
-              document.getElementById('hybridNote').textContent = t("更新失败：") + e.message
+            if (spec.isCustom) {
+              void saveCustomRoleUpdate(spec.key, r => ({ ...r, model: opt.value }))
+            } else if (spec.key === 'worker') {
+              void saveConfigPatch({ defaultSwarmWorkerModel: opt.value })
+            } else {
+              void saveConfigPatch({
+                swarmRoleModels: {
+                  verifier: String(swarmRoles.verifier || ''),
+                  researcher: String(swarmRoles.researcher || ''),
+                  monitor: String(swarmRoles.monitor || ''),
+                  narrator: String(swarmRoles.narrator || ''),
+                  [spec.key]: opt.value,
+                },
+              })
             }
           })
           menu.appendChild(optBtn)
         }
-        tierWrap.appendChild(menu)
+        card.appendChild(menu)
       }
+
+      const escSummary = buildEscalationSummary(spec.escalation)
+      const isEscOpen = Boolean(openRoleEscalation[spec.key])
+      const strip = el('div', 'role-effort-strip')
+      const leftControls = el('div', 'role-effort-bounds')
+      if (hasConfiguredModel) {
+        const modeSeg = el('div', 'seg seg-xs')
+        for (const [modeVal, modeLabel] of [['auto', t("自动")], ['fixed', t("固定")]]) {
+          const modeBtn = el('button', 'seg-btn' + (spec.effort.mode === modeVal ? ' active' : ''), modeLabel)
+          modeBtn.type = 'button'
+          modeBtn.dataset.effortMode = spec.key + ':' + modeVal
+          modeBtn.addEventListener('click', () => {
+            if (spec.effort.mode === modeVal) return
+            modeBtn.disabled = true
+            if (spec.isCustom) {
+              void saveCustomRoleUpdate(spec.key, r => ({ ...r, effort: { ...r.effort, mode: modeVal } }))
+            } else {
+              void saveBuiltinRoleEffort(spec.key, { mode: modeVal })
+            }
+          })
+          modeSeg.appendChild(modeBtn)
+        }
+        leftControls.appendChild(modeSeg)
+        if (spec.effort.mode === 'auto') {
+          for (const [boundField, boundLabel, curVal] of [
+            ['minEffort', t("下限"), spec.effort.minEffort],
+            ['maxEffort', t("上限"), spec.effort.maxEffort],
+          ]) {
+            const bPickerId = (boundField === 'minEffort' ? 'swarmEffortMin:' : 'swarmEffortMax:') + spec.key
+            const bWrap = el('span', 'effort-bound-wrap')
+            bWrap.appendChild(el('span', 'effort-bound-lbl', boundLabel))
+            const activeBound = effortBoundOpts.find(o => o.value === curVal) || effortBoundOpts[0]
+            const bTrig = el('button', 'btn btn-xs', activeBound.label)
+            bTrig.type = 'button'
+            bTrig.dataset.picker = bPickerId
+            bTrig.addEventListener('click', () => {
+              openTierPicker = openTierPicker === bPickerId ? '' : bPickerId
+              renderRoutingPanel(lastHybridData, lastCatalogData)
+            })
+            bWrap.appendChild(bTrig)
+            leftControls.appendChild(bWrap)
+          }
+        }
+      }
+      strip.appendChild(leftControls)
+
+      const escBtn = el('button', 'btn btn-xs' + (isEscOpen || escSummary ? ' active' : ''), t("跨模型升降档") + (escSummary ? ' · ' + escSummary : ''))
+      escBtn.type = 'button'
+      escBtn.dataset.action = 'toggleEscalation:' + spec.key
+      escBtn.addEventListener('click', () => {
+        openRoleEscalation[spec.key] = !openRoleEscalation[spec.key]
+        renderRoutingPanel(lastHybridData, lastCatalogData)
+      })
+      strip.appendChild(escBtn)
+      card.appendChild(strip)
+
+      if (hasConfiguredModel && spec.effort.mode === 'auto') {
+        for (const [boundField, curVal] of [['minEffort', spec.effort.minEffort], ['maxEffort', spec.effort.maxEffort]]) {
+          const bPickerId = (boundField === 'minEffort' ? 'swarmEffortMin:' : 'swarmEffortMax:') + spec.key
+          if (openTierPicker === bPickerId) {
+            const menu = el('div', 'tier-menu')
+            menu.dataset.menuFor = bPickerId
+            for (const opt of effortBoundOpts) {
+              const optBtn = el('button', 'tier-opt' + (opt.value === curVal ? ' active' : ''), opt.label)
+              optBtn.type = 'button'
+              optBtn.addEventListener('click', () => {
+                optBtn.disabled = true
+                openTierPicker = ''
+                if (spec.isCustom) {
+                  void saveCustomRoleUpdate(spec.key, r => {
+                    const ne = { ...r.effort, [boundField]: opt.value }
+                    if (ne.minEffort && ne.maxEffort && ALL_EFFORTS.indexOf(ne.minEffort) > ALL_EFFORTS.indexOf(ne.maxEffort)) {
+                      if (boundField === 'maxEffort') ne.minEffort = ne.maxEffort
+                      else ne.maxEffort = ne.minEffort
+                    }
+                    return { ...r, effort: ne }
+                  })
+                } else {
+                  void saveBuiltinRoleEffort(spec.key, { [boundField]: opt.value })
+                }
+              })
+              menu.appendChild(optBtn)
+            }
+            card.appendChild(menu)
+          }
+        }
+      }
+
+      if (isEscOpen) {
+        const escBox = el('div', 'esc-drawer')
+        const escEmpty = t("不切换（沿用主模型）")
+        for (const [escKey, escLabel] of [
+          ['lowModel', t("低复杂度降档 (low)")],
+          ['highModel', t("高复杂度 (high)")],
+          ['maxModel', t("极高复杂度升档 (max)")],
+        ]) {
+          const ePickerId = 'swarmEsc:' + spec.key + ':' + escKey
+          const curVal = String(spec.escalation[escKey] || '')
+          const eOpts = buildSwarmWorkerOptions(lastCatalogData, gw, curVal, 'custom', escEmpty)
+          const eActive = eOpts.find(o => o.value === curVal) || eOpts[0]
+          const eRow = el('div', 'tier-row')
+          eRow.appendChild(el('span', 'tier-label', escLabel))
+          const ePick = el('div', 'tier-picker')
+          const eTrig = el('button', 'btn btn-xs tier-trigger', eActive.label)
+          eTrig.type = 'button'
+          eTrig.dataset.picker = ePickerId
+          eTrig.addEventListener('click', () => {
+            openTierPicker = openTierPicker === ePickerId ? '' : ePickerId
+            renderRoutingPanel(lastHybridData, lastCatalogData)
+          })
+          ePick.appendChild(eTrig)
+          eRow.appendChild(ePick)
+          escBox.appendChild(eRow)
+          if (openTierPicker === ePickerId) {
+            const menu = el('div', 'tier-menu')
+            menu.dataset.menuFor = ePickerId
+            for (const opt of eOpts) {
+              const optBtn = el('button', 'tier-opt' + (opt.value === curVal ? ' active' : ''), opt.label)
+              optBtn.type = 'button'
+              optBtn.addEventListener('click', () => {
+                optBtn.disabled = true
+                openTierPicker = ''
+                if (spec.isCustom) {
+                  void saveCustomRoleUpdate(spec.key, r => ({ ...r, escalation: { ...r.escalation, [escKey]: opt.value } }))
+                } else {
+                  void saveConfigPatch({ swarmRoleEscalation: { [spec.key]: { [escKey]: opt.value } } })
+                }
+              })
+              menu.appendChild(optBtn)
+            }
+            escBox.appendChild(menu)
+          }
+        }
+        card.appendChild(escBox)
+      }
+      roleNodes.push(card)
     }
-    adv.appendChild(tierWrap)
-
-    const daemonActions = el('div', 'hybrid-actions')
-    const isInstalled = Boolean(launchd.installed || daemon.installed)
-    const daemonBtn = el('button', 'btn', isInstalled ? t("卸载后台守护 (LaunchAgent)") : t("安装后台守护 (LaunchAgent)"))
-    daemonBtn.type = 'button'
-    if (launchd.supported === false && daemon.supported === false) daemonBtn.disabled = true
-    daemonBtn.addEventListener('click', async () => {
-      daemonBtn.disabled = true
-      const note = document.getElementById('hybridNote')
-      note.textContent = t("正在处理后台守护…")
-      try {
-        const action = isInstalled ? 'uninstall' : 'install'
-        const res = await postApi('/api/hybrid/launchd', { action, configureShell: true })
-        if (res?.ok) {
-          note.textContent = action === 'install'
-            ? t("已安装并启动后台守护 (LaunchAgent)")
-            : t("已卸载后台守护 (LaunchAgent)")
-        } else {
-          note.textContent = t("守护进程操作失败：") + (res?.error || 'unknown')
-        }
-        await tick(true)
-      } catch (e) {
-        note.textContent = t("守护进程操作失败：") + e.message
-      } finally {
-        daemonBtn.disabled = false
-      }
-    })
-    daemonActions.appendChild(daemonBtn)
-
-    const refreshMetaBtn = el('button', 'btn', t("刷新公共元信息库"))
-    refreshMetaBtn.type = 'button'
-    refreshMetaBtn.addEventListener('click', async () => {
-      refreshMetaBtn.disabled = true
-      const note = document.getElementById('hybridNote')
-      note.textContent = t("刷新元信息中…")
-      try {
-        const res = await postApi('/api/hybrid/refresh-metadata', {})
-        if (res?.ok) {
-          note.textContent = t("已刷新公共元信息库（{0} 条）", Number(res.count || 0).toLocaleString())
-        } else {
-          note.textContent = t("刷新失败：") + (res?.error || 'unknown')
-        }
-        await tick(true)
-      } catch (e) {
-        note.textContent = t("刷新失败：") + e.message
-      } finally {
-        refreshMetaBtn.disabled = false
-      }
-    })
-    daemonActions.appendChild(refreshMetaBtn)
-
-    adv.appendChild(daemonActions)
-    nodes.push(adv)
+    roleNodes.push(el('div', 'muted', swarmHint))
+    rolesBox.replaceChildren(...roleNodes)
+    restoreMenuScroll(rolesBox, savedRolesScroll)
   }
 
-  box.replaceChildren(...nodes)
-  if (openTierPicker && prevMenuFor === openTierPicker && prevMenuScrollTop > 0 && typeof box.querySelector === 'function') {
-    const nextMenu = box.querySelector('.tier-menu')
-    if (nextMenu && nextMenu.dataset?.menuFor === openTierPicker) {
-      nextMenu.scrollTop = prevMenuScrollTop
+  if (classifierBox) {
+    const classifierCfg = (cfg.swarmRoleClassifier && typeof cfg.swarmRoleClassifier === 'object') ? cfg.swarmRoleClassifier : {}
+    const classifierEnabled = classifierCfg.enabled !== false
+    const overrideExplicit = Boolean(classifierCfg.overrideExplicitModel)
+    const classifierModelVal = String(classifierCfg.model || '')
+    const classifierHint = t("未指定时自动选择当前最快的健康第三方模型进行语义分类；模型不可用时自动回退本地启发式规则")
+    const nodes = []
+    const head = el('div', 'classifier-head')
+    head.append(
+      el('h2', '', t("智能角色语义评估")),
+      el('span', 'tag' + (classifierEnabled ? ' local' : ''), classifierEnabled ? t("已开启") : t("未开启")),
+    )
+    nodes.push(
+      head,
+      makeSwarmClassifierSwitch('enabled', t("启用第三方模型语义评估"), t("评估 worker 的 name + brief 以自动识别角色（模型不可用时自动回退本地启发式规则）"), classifierEnabled, classifierCfg),
+      makeSwarmClassifierSwitch('overrideExplicitModel', t("拦截并覆写已指定的模型"), t("开启后，即使调用方显式传入了 model 参数也会被拦截，并按分类得到的角色改写为对应路由模型"), overrideExplicit, classifierCfg),
+    )
+    const classifierOpts = buildClassifierModelOptions(catalog, classifierModelVal)
+    const activeOpt = classifierOpts.find(o => o.value === classifierModelVal) || classifierOpts[0]
+    const row = el('div', 'tier-row')
+    row.appendChild(el('span', 'tier-label', t("评估用模型")))
+    const picker = el('div', 'tier-picker')
+    const trig = el('button', 'btn tier-trigger', activeOpt.label)
+    trig.type = 'button'
+    trig.dataset.picker = 'swarmRoleClassifierModel'
+    trig.addEventListener('click', () => {
+      openTierPicker = openTierPicker === 'swarmRoleClassifierModel' ? '' : 'swarmRoleClassifierModel'
+      renderRoutingPanel(lastHybridData, lastCatalogData)
+    })
+    picker.appendChild(trig)
+    row.appendChild(picker)
+    nodes.push(row)
+    if (openTierPicker === 'swarmRoleClassifierModel') {
+      const menu = el('div', 'tier-menu')
+      menu.dataset.menuFor = 'swarmRoleClassifierModel'
+      for (const opt of classifierOpts) {
+        const b = el('button', 'tier-opt' + (opt.value === classifierModelVal ? ' active' : ''), opt.label)
+        b.type = 'button'
+        b.addEventListener('click', () => {
+          b.disabled = true
+          openTierPicker = ''
+          void saveConfigPatch({
+            swarmRoleClassifier: {
+              enabled: classifierCfg.enabled !== false,
+              model: opt.value,
+              timeoutMs: Number(classifierCfg.timeoutMs) || 4500,
+              overrideExplicitModel: Boolean(classifierCfg.overrideExplicitModel),
+            },
+          })
+        })
+        menu.appendChild(b)
+      }
+      nodes.push(menu)
+    }
+    nodes.push(el('div', 'muted', classifierHint))
+    classifierBox.replaceChildren(...nodes)
+    ensureBentoChrome(classifierBox, 'routing', 'classifier', 4)
+    restoreMenuScroll(classifierBox, savedClassifierScroll)
+  }
+
+  if (quotaBox) {
+    const qNodes = []
+    const qHead = el('div', 'classifier-head')
+    qHead.append(
+      el('h2', '', t("配额感知联动")),
+      el('span', 'tag' + (qf.enabled ? ' local' : ''), qf.enabled ? t("已开启") : t("未开启")),
+    )
+    qNodes.push(
+      qHead,
+      makeSwarmQuotaFallbackSwitch('enabled', t("配额感知联动与自动兜底"), t("当原生模型剩余配额低于软/硬阈值时，自动提前降档或切换第三方兜底模型"), qf.enabled, qf),
+    )
+
+    const softRow = el('div', 'tier-row')
+    softRow.appendChild(el('span', 'tier-label', t("软阈值（提前降档/降配）")))
+    const softSeg = el('div', 'seg seg-xs')
+    for (const sVal of SOFT_QUOTA_THRESHOLDS) {
+      const active = Math.abs(qf.softThreshold - sVal) < 0.001
+      const label = sVal === 0 ? t("关闭 0%") : Math.round(sVal * 100) + '%'
+      const b = el('button', 'seg-btn' + (active ? ' active' : ''), label)
+      b.type = 'button'
+      b.dataset.softThreshold = String(sVal)
+      b.addEventListener('click', () => {
+        b.disabled = true
+        void saveConfigPatch({ swarmQuotaFallback: { ...qf, softThreshold: sVal } })
+      })
+      softSeg.appendChild(b)
+    }
+    softRow.appendChild(softSeg)
+    qNodes.push(softRow)
+
+    const actRow = el('div', 'tier-row')
+    actRow.appendChild(el('span', 'tier-label', t("软阈值动作")))
+    const actSeg = el('div', 'seg seg-xs')
+    for (const [aVal, aLbl] of [
+      ['downshift_effort', t("自动降思考档")],
+      ['use_low_model', t("切角色低配模型")],
+      ['none', t("不处理")],
+    ]) {
+      const b = el('button', 'seg-btn' + (qf.softAction === aVal ? ' active' : ''), aLbl)
+      b.type = 'button'
+      b.dataset.softAction = aVal
+      b.addEventListener('click', () => {
+        b.disabled = true
+        void saveConfigPatch({ swarmQuotaFallback: { ...qf, softAction: aVal } })
+      })
+      actSeg.appendChild(b)
+    }
+    actRow.appendChild(actSeg)
+    qNodes.push(actRow)
+
+    const hardRow = el('div', 'tier-row')
+    hardRow.appendChild(el('span', 'tier-label', t("硬阈值（切换兜底模型）")))
+    const hardSeg = el('div', 'seg seg-xs')
+    for (const hVal of HARD_QUOTA_THRESHOLDS) {
+      const active = Math.abs(qf.threshold - hVal) < 0.001
+      const b = el('button', 'seg-btn' + (active ? ' active' : ''), Math.round(hVal * 100) + '%')
+      b.type = 'button'
+      b.dataset.quotaThreshold = String(hVal)
+      b.addEventListener('click', () => {
+        b.disabled = true
+        void saveConfigPatch({ swarmQuotaFallback: { ...qf, threshold: hVal } })
+      })
+      hardSeg.appendChild(b)
+    }
+    hardRow.appendChild(hardSeg)
+    qNodes.push(hardRow)
+
+    const fbOpts = buildQuotaFallbackModelOptions(catalog, gw, qf.fallbackModel)
+    const activeFb = fbOpts.find(o => o.value === qf.fallbackModel) || fbOpts[0]
+    const fbRow = el('div', 'tier-row')
+    fbRow.appendChild(el('span', 'tier-label', t("第三方兜底模型")))
+    const fbPicker = el('div', 'tier-picker')
+    const fbTrig = el('button', 'btn tier-trigger', activeFb.label)
+    fbTrig.type = 'button'
+    fbTrig.dataset.picker = 'swarmQuotaFallbackModel'
+    fbTrig.addEventListener('click', () => {
+      openTierPicker = openTierPicker === 'swarmQuotaFallbackModel' ? '' : 'swarmQuotaFallbackModel'
+      renderRoutingPanel(lastHybridData, lastCatalogData)
+    })
+    fbPicker.appendChild(fbTrig)
+    fbRow.appendChild(fbPicker)
+    qNodes.push(fbRow)
+    if (openTierPicker === 'swarmQuotaFallbackModel') {
+      const menu = el('div', 'tier-menu')
+      menu.dataset.menuFor = 'swarmQuotaFallbackModel'
+      for (const opt of fbOpts) {
+        const b = el('button', 'tier-opt' + (opt.value === qf.fallbackModel ? ' active' : ''), opt.label)
+        b.type = 'button'
+        b.addEventListener('click', () => {
+          b.disabled = true
+          openTierPicker = ''
+          void saveConfigPatch({ swarmQuotaFallback: { ...qf, fallbackModel: opt.value } })
+        })
+        menu.appendChild(b)
+      }
+      qNodes.push(menu)
+    }
+
+    const chainRow = el('div', 'field')
+    chainRow.appendChild(el('span', 'field-label', t("备用兜底链（按顺序顺延，最多 6 个）")))
+    const chainChips = el('div', 'chip-list')
+    for (const cm of qf.fallbackChain) {
+      const chip = el('span', 'chip')
+      chip.appendChild(el('span', 'chip-text', formatShortModel(cm) || cm))
+      chip.title = cm
+      const rm = el('button', 'chip-btn', '×')
+      rm.type = 'button'
+      rm.addEventListener('click', () => {
+        void saveConfigPatch({ swarmQuotaFallback: { ...qf, fallbackChain: qf.fallbackChain.filter(x => x !== cm) } })
+      })
+      chip.appendChild(rm)
+      chainChips.appendChild(chip)
+    }
+    if (qf.fallbackChain.length < 6) {
+      const addChainBtn = el('button', 'btn btn-xs', t("+ 添加备用"))
+      addChainBtn.type = 'button'
+      addChainBtn.addEventListener('click', () => {
+        openTierPicker = openTierPicker === 'swarmQuotaChainAdd' ? '' : 'swarmQuotaChainAdd'
+        renderRoutingPanel(lastHybridData, lastCatalogData)
+      })
+      chainChips.appendChild(addChainBtn)
+    }
+    chainRow.appendChild(chainChips)
+    qNodes.push(chainRow)
+    if (openTierPicker === 'swarmQuotaChainAdd') {
+      const chainOpts = buildQuotaFallbackModelOptions(catalog, gw, '', t("取消选择")).filter(o => o.value && !qf.fallbackChain.includes(o.value))
+      const menu = el('div', 'tier-menu')
+      menu.dataset.menuFor = 'swarmQuotaChainAdd'
+      for (const opt of chainOpts) {
+        const b = el('button', 'tier-opt', opt.label)
+        b.type = 'button'
+        b.addEventListener('click', () => {
+          b.disabled = true
+          openTierPicker = ''
+          void saveConfigPatch({ swarmQuotaFallback: { ...qf, fallbackChain: [...qf.fallbackChain, opt.value].slice(0, 6) } })
+        })
+        menu.appendChild(b)
+      }
+      qNodes.push(menu)
+    }
+
+    const fallbackRoles = [
+      ...BUILTIN_ROLES.map(key => ({ key, label: builtinRoleLabels[key], ownFallback: '' })),
+      ...customRoles.map(r => ({ key: r.id, label: r.label || r.id, ownFallback: String(r.fallbackModel || '') })),
+    ]
+    const overrideCount = fallbackRoles.filter(({ key }) => {
+      const fb = readRoleFallback(qf, key)
+      return fb.model || fb.effort.mode !== 'inherit'
+    }).length
+    const rfHead = el('div', 'classifier-head')
+    const rfToggle = el('button', 'btn btn-xs', (openRoleFallbacks ? '▾ ' : '▸ ') + t("分角色兜底（模型与档位）"))
+    rfToggle.type = 'button'
+    rfToggle.dataset.action = 'toggleRoleFallbacks'
+    rfToggle.addEventListener('click', () => {
+      openRoleFallbacks = !openRoleFallbacks
+      renderRoutingPanel(lastHybridData, lastCatalogData)
+    })
+    rfHead.append(rfToggle, el('span', 'tag' + (overrideCount ? ' accent' : ''), t("已配置 {0} 个", overrideCount)))
+    qNodes.push(rfHead)
+    if (openRoleFallbacks) {
+      qNodes.push(el('div', 'muted', t("触发兜底时优先使用角色自己的模型与档位；「沿用」跟随角色思考档位策略，「固定」保持所选变体")))
+      for (const role of fallbackRoles) {
+        const fb = readRoleFallback(qf, role.key)
+        const saveRoleFallback = next => saveConfigPatch({ swarmQuotaFallback: { roleFallbacks: { [role.key]: next } } })
+        const row = el('div', 'role-fb-row')
+        row.dataset.roleFallback = role.key
+        // The trigger goes into its host; an open menu is appended to the row, below the controls
+        const addPicker = (host, pickerId, opts, curVal, onPick) => {
+          const active = opts.find(o => o.value === curVal) || opts[0]
+          const trig = el('button', 'btn btn-xs tier-trigger', active.label)
+          trig.type = 'button'
+          trig.title = curVal || active.label
+          trig.dataset.picker = pickerId
+          trig.addEventListener('click', () => {
+            openTierPicker = openTierPicker === pickerId ? '' : pickerId
+            renderRoutingPanel(lastHybridData, lastCatalogData)
+          })
+          host.appendChild(trig)
+          if (openTierPicker !== pickerId) return null
+          const menu = el('div', 'tier-menu')
+          menu.dataset.menuFor = pickerId
+          for (const opt of opts) {
+            const b = el('button', 'tier-opt' + (opt.value === curVal ? ' active' : ''), opt.label)
+            b.type = 'button'
+            b.addEventListener('click', () => {
+              b.disabled = true
+              openTierPicker = ''
+              void onPick(opt.value)
+            })
+            menu.appendChild(b)
+          }
+          return menu
+        }
+
+        const modelRow = el('div', 'tier-row')
+        modelRow.appendChild(el('span', 'tier-label', role.label))
+        const modelPicker = el('div', 'tier-picker')
+        const emptyLabel = role.ownFallback ? t("角色专属兜底：{0}", formatShortModel(role.ownFallback)) : t("跟随全局兜底")
+        const menus = [addPicker(modelPicker, 'roleFb:' + role.key, buildSwarmWorkerOptions(catalog, gw, fb.model, 'custom', emptyLabel), fb.model, model => saveRoleFallback({ model }))]
+        modelRow.appendChild(modelPicker)
+
+        const effortRow = el('div', 'role-effort-bounds')
+        const modeSeg = el('div', 'seg seg-xs')
+        for (const [mode, label] of [['inherit', t("沿用")], ['auto', t("自动")], ['fixed', t("固定")]]) {
+          const b = el('button', 'seg-btn' + (fb.effort.mode === mode ? ' active' : ''), label)
+          b.type = 'button'
+          b.dataset.roleFallbackMode = role.key + ':' + mode
+          b.addEventListener('click', () => {
+            if (fb.effort.mode === mode) return
+            b.disabled = true
+            void saveRoleFallback({ effort: { mode } })
+          })
+          modeSeg.appendChild(b)
+        }
+        effortRow.appendChild(modeSeg)
+        if (fb.effort.mode === 'auto') {
+          for (const [field, other, label] of [['minEffort', 'maxEffort', t("下限")], ['maxEffort', 'minEffort', t("上限")]]) {
+            const bWrap = el('span', 'effort-bound-wrap')
+            bWrap.appendChild(el('span', 'effort-bound-lbl', label))
+            menus.push(addPicker(bWrap, 'roleFb:' + role.key + ':' + field, effortBoundOpts, fb.effort[field], value => {
+              const effort = { ...fb.effort, [field]: value }
+              // Crossing the other bound moves it along, so the value just picked always wins
+              if (effort.minEffort && effort.maxEffort && ALL_EFFORTS.indexOf(effort.minEffort) > ALL_EFFORTS.indexOf(effort.maxEffort)) effort[other] = value
+              return saveRoleFallback({ effort })
+            }))
+            effortRow.appendChild(bWrap)
+          }
+        }
+        row.append(modelRow, effortRow, ...menus.filter(Boolean))
+        qNodes.push(row)
+      }
+    }
+
+    qNodes.push(
+      makeSwarmQuotaFallbackSwitch('respectRoleEffort', t("兜底模型沿用角色自动思考档位"), t("触发配额兜底后，继续按当前角色的复杂度与上下限档位对齐第三方模型"), qf.respectRoleEffort, qf),
+    )
+
+    const lowSummary = buildLowQuotaSummary(nq, qf)
+    if (lowSummary) {
+      const byPool = Array.isArray(nq?.groups) && nq.groups.length > 0
+      const warnBox = el('div', 'quota-warn', byPool ? t("当前低配额：{0}", lowSummary) : t("当前低配额原生模型：{0}", lowSummary))
+      if (nq?.updatedAt) warnBox.title = String(nq.updatedAt)
+      qNodes.push(warnBox)
+    }
+    quotaBox.replaceChildren(...qNodes)
+    ensureBentoChrome(quotaBox, 'routing', 'quota-linkage', 4)
+    restoreMenuScroll(quotaBox, savedQuotaScroll)
+  }
+
+  ensureSimForm()
+  renderRoutingLog()
+}
+
+function renderHybrid(h, catalog) {
+  const box = document.getElementById('hybridBox')
+  const badge = document.getElementById('hybridBadge')
+  const portPill = document.getElementById('headerPortPill')
+  lastHybridData = h
+  lastCatalogData = catalog || []
+  if (box && badge) {
+    const savedScroll = captureMenuScroll(box)
+    if (!h) {
+      badge.className = 'conn'
+      badge.textContent = t("已停止（网关）")
+      box.replaceChildren(el('div', 'muted', t("网关模块尚未就绪")))
+    } else {
+      const cfg = h.hybridConfig || {}
+      const gw = h.gatewayStatus || {}
+      const pubMeta = h.publicMetadata || gw.publicMetadata || {}
+      const boot = h.bootstrap || null
+      const running = Boolean(h.running)
+      const port = Number(h.port || cfg.port || 50110)
+      const upstreamRaw = String(gw.activeUpstreamUrl || gw.upstreamUrl || cfg.upstreamUrl || '')
+      const upstreamMode = String(gw.upstreamMode || '')
+      const slotCount = Number(gw.slotCount ?? gw.activeSlots ?? (Array.isArray(gw.entries) ? gw.entries.length : (Array.isArray(gw.slots) ? gw.slots.length : 0)))
+      const metaCount = Number(pubMeta.count || 0)
+      const launchd = h.launchd || {}
+      const daemon = h.daemon || launchd
+      const zshrc = h.zshrc || {}
+
+      badge.className = 'conn ' + (running ? 'ok' : '')
+      badge.textContent = running ? t("运行中") : t("已停止（网关）")
+
+      const autoEnabled = cfg.enabled !== false && cfg.autoBootstrap !== false
+      let autoText = t("自动启动中或未就绪")
+      let autoDot = ''
+      if (!autoEnabled) {
+        autoText = t("已暂停自动托管（手动模式）")
+        autoDot = 'warn'
+      } else if (boot?.liveActivated) {
+        autoText = t("已自动启用 · 已热联动 Antigravity")
+        autoDot = 'ok'
+      } else if (running && h.mode === 'daemon') {
+        autoText = t("已自动启用 · 后台守护运行中")
+        autoDot = 'ok'
+      } else if (running) {
+        autoText = t("已自动启用 · 进程内运行")
+        autoDot = 'ok'
+      }
+      const daemonKindLabel = daemon.kind === 'systemd'
+        ? 'systemd'
+        : (daemon.kind === 'detached' ? t("运行中 (后台进程)") : 'LaunchAgent')
+      const modeSuffix = h.mode === 'daemon'
+        ? daemonKindLabel
+        : (h.mode === 'in-process' ? t("进程内回退") : t("已停止（网关）"))
+      if (portPill) portPill.textContent = String(port) + ' · ' + modeSuffix
+
+      const launchdText = daemon.kind === 'systemd'
+        ? (daemon.loaded ? t("运行中 (systemd)") : (daemon.installed ? t("已安装 (未运行)") : t("未安装")))
+        : (daemon.kind === 'detached'
+          ? (daemon.loaded ? t("运行中 (后台进程)") : t("未安装"))
+          : (launchd.supported === false
+            ? t("当前平台不支持")
+            : (launchd.loaded ? t("运行中 (LaunchAgent)") : (launchd.installed ? t("已安装 (未运行)") : t("未安装")))))
+      const launchdDot = (daemon.loaded || launchd.loaded) ? 'ok' : ((daemon.installed || launchd.installed) ? 'warn' : '')
+      const zshrcUrl = String(zshrc.url || '')
+      const zshrcText = zshrc.configured
+        ? (t("已配置") + (zshrcUrl ? ' · ' + zshrcUrl : ''))
+        : t("未配置")
+      const metaText = metaCount > 0 ? t("{0} 条", metaCount.toLocaleString()) : t("未缓存")
+      const metaDot = metaCount > 0 ? (pubMeta.stale ? 'warn' : 'ok') : ''
+
+      const makeKpi = (label, valueText, dotCls, title, extraEl) => {
+        const kpi = el('div', 'gw-kpi')
+        if (title) kpi.title = String(title)
+        kpi.appendChild(el('span', 'gw-kpi-lbl', label))
+        const valWrap = el('span', 'gw-kpi-val')
+        if (dotCls) valWrap.appendChild(el('span', 'dot ' + dotCls))
+        valWrap.appendChild(document.createTextNode(valueText))
+        if (extraEl) valWrap.appendChild(extraEl)
+        kpi.appendChild(valWrap)
+        return kpi
+      }
+
+      const portEditBtn = el('button', 'btn btn-xs', openPortEditor ? t("收起") : t("修改端口"))
+      portEditBtn.type = 'button'
+      portEditBtn.dataset.action = 'togglePortEditor'
+      portEditBtn.addEventListener('click', () => {
+        if (openPortEditor) {
+          openPortEditor = false
+          hybridPortDraft = ''
+          renderHybrid(lastHybridData, lastCatalogData)
+        } else {
+          openPortEditor = true
+          hybridPortDraft = String(port)
+          renderHybrid(lastHybridData, lastCatalogData)
+          const inp = document.getElementById('hybridPortInput')
+          if (inp) { inp.focus?.(); inp.select?.() }
+        }
+      })
+
+      const strip = el('div', 'gw-strip')
+      const kpis = el('div', 'gw-kpis')
+      kpis.append(
+        makeKpi(t("自动托管"), autoText, autoDot, (boot?.notes || []).join(', ')),
+        makeKpi(t("网关端口"), String(port) + ' · ' + modeSuffix, running ? 'ok' : '', '', portEditBtn),
+        makeKpi(t("上游链路"), formatHybridUpstream(upstreamRaw, upstreamMode), running ? 'ok' : '', upstreamRaw || 'Google'),
+        makeKpi(t("活跃槽位"), t("{0} 个 (M1500+)", slotCount), slotCount > 0 ? 'ok' : ''),
+        makeKpi(t("公共元信息库"), metaText, metaDot, pubMeta.updatedAt || ''),
+      )
+      const gwActions = el('div', 'gw-actions')
+      const advToggle = el('button', 'btn', openHybridAdvanced ? t("收起高级选项") : t("高级与手动管理"))
+      advToggle.type = 'button'
+      advToggle.addEventListener('click', () => {
+        openHybridAdvanced = !openHybridAdvanced
+        renderHybrid(lastHybridData, lastCatalogData)
+      })
+      gwActions.appendChild(advToggle)
+      strip.append(kpis, gwActions)
+
+      const nodes = [strip]
+      if (openPortEditor) {
+        const portWrap = el('div', 'port-editor')
+        const portFormRow = el('div', 'field-row')
+        const portInput = el('input', 'ws-input port-input')
+        portInput.id = 'hybridPortInput'
+        portInput.type = 'number'
+        portInput.min = '1024'
+        portInput.max = '65535'
+        portInput.step = '1'
+        portInput.inputMode = 'numeric'
+        portInput.placeholder = t("输入端口 (1024-65535)")
+        portInput.value = hybridPortDraft || String(port)
+        portInput.addEventListener('input', () => { hybridPortDraft = portInput.value })
+        const portApplyBtn = el('button', 'btn primary', t("应用"))
+        portApplyBtn.type = 'button'
+        const portCancelBtn = el('button', 'btn', t("取消"))
+        portCancelBtn.type = 'button'
+        const submitPort = async () => {
+          const nextPort = Number(String(portInput.value || '').trim())
+          if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) {
+            setHybridNote(t("端口号需在 1024–65535 之间"))
+            return
+          }
+          portApplyBtn.disabled = true
+          portCancelBtn.disabled = true
+          portInput.disabled = true
+          setHybridNote(t("切换中…"))
+          try {
+            const res = await postApi('/api/hybrid/config', { port: nextPort })
+            if (res && res.ok === false) setHybridNote(t("更新失败：") + (res.error || 'unknown'))
+            else if (res?.running || res?.hybridConfig?.enabled === false) {
+              openPortEditor = false
+              hybridPortDraft = ''
+              setHybridNote(t("已切换端口至 {0}", nextPort))
+            } else {
+              hybridPortDraft = String(nextPort)
+              setHybridNote(t("端口 {0} 启动失败：{1}", nextPort, res?.startError || 'unknown'))
+            }
+            await tick(true)
+          } catch (e) {
+            setHybridNote(t("更新失败：") + e.message)
+          } finally {
+            portApplyBtn.disabled = false
+            portCancelBtn.disabled = false
+            portInput.disabled = false
+          }
+        }
+        portInput.addEventListener('keydown', e => {
+          if (e.key === 'Enter') { e.preventDefault(); void submitPort() }
+          else if (e.key === 'Escape') {
+            e.preventDefault()
+            openPortEditor = false
+            hybridPortDraft = ''
+            renderHybrid(lastHybridData, lastCatalogData)
+          }
+        })
+        portApplyBtn.addEventListener('click', () => { void submitPort() })
+        portCancelBtn.addEventListener('click', () => {
+          openPortEditor = false
+          hybridPortDraft = ''
+          renderHybrid(lastHybridData, lastCatalogData)
+        })
+        portFormRow.append(portInput, portApplyBtn, portCancelBtn)
+        portWrap.append(portFormRow, el('div', 'muted', t("端口范围 1024–65535，保存后自动切换并热联动")))
+        nodes.push(portWrap)
+      }
+      if (!running && h.startError) nodes.push(el('div', 'err', t("网关启动失败：{0}", h.startError)))
+      if (h.available === false) nodes.push(el('div', 'muted', t("网关模块尚未就绪")))
+
+      if (openHybridAdvanced) {
+        const adv = el('div', 'hybrid-adv')
+        adv.append(
+          makeRow(t("后台守护"), launchdText, launchdDot, launchd.plistPath || daemon.unitPath || ''),
+          makeRow(t("Shell 环境变量"), zshrcText, zshrc.configured ? 'ok' : 'warn', zshrcUrl),
+          makeHybridSwitch('enabled', t("启用原生混合网关"), t("启动本地 CCPA 混合网关，原生 OAuth 与第三方模型共存于原生选择器"), Boolean(cfg.enabled)),
+          makeHybridSwitch('autoBootstrap', t("自动后台守护与热联动"), t("插件启动时自动拉起后台网关并热切换到 Antigravity，无需手动执行脚本"), cfg.autoBootstrap !== false),
+          makeHybridSwitch('exposeToSubagent', t("开放给子代理 (MODEL_PROVIDER_GOOGLE)"), t("允许子代理与蜂群通过原生协议调用已配置的第三方模型"), cfg.exposeToSubagent !== false),
+        )
+        const tiers = (cfg.tieredModelIds && typeof cfg.tieredModelIds === 'object') ? cfg.tieredModelIds : {}
+        const tierWrap = el('div', 'tier-list')
+        tierWrap.append(el('div', 'sw-title', t("子代理分层路由")), el('div', 'muted', t("为不同档位子代理指定第三方模型，留空则使用默认 Google")))
+        for (const [tierKey, tierLabel] of [['flashLite', 'flashLite'], ['flash', 'flash'], ['pro', 'pro']]) {
+          const currentVal = String(tiers[tierKey] || '')
+          const opts = buildTierOptions(catalog, currentVal)
+          const activeOpt = opts.find(o => o.value === currentVal) || opts[0]
+          const row = el('div', 'tier-row')
+          row.appendChild(el('span', 'tier-label', tierLabel))
+          const picker = el('div', 'tier-picker')
+          const trig = el('button', 'btn tier-trigger', activeOpt.label)
+          trig.type = 'button'
+          trig.dataset.tier = tierKey
+          trig.title = currentVal || t("默认 Google")
+          trig.addEventListener('click', () => {
+            openTierPicker = openTierPicker === tierKey ? '' : tierKey
+            renderHybrid(lastHybridData, lastCatalogData)
+          })
+          picker.appendChild(trig)
+          row.appendChild(picker)
+          tierWrap.appendChild(row)
+          if (openTierPicker === tierKey) {
+            const menu = el('div', 'tier-menu')
+            menu.dataset.menuFor = tierKey
+            for (const opt of opts) {
+              const optBtn = el('button', 'tier-opt' + (opt.value === currentVal ? ' active' : ''), opt.label)
+              optBtn.type = 'button'
+              optBtn.addEventListener('click', async () => {
+                optBtn.disabled = true
+                openTierPicker = ''
+                try {
+                  await postApi('/api/hybrid/config', {
+                    tieredModelIds: {
+                      flashLite: String(tiers.flashLite || ''),
+                      flash: String(tiers.flash || ''),
+                      pro: String(tiers.pro || ''),
+                      [tierKey]: opt.value,
+                    },
+                  })
+                  await tick(true)
+                } catch (e) {
+                  setHybridNote(t("更新失败：") + e.message)
+                }
+              })
+              menu.appendChild(optBtn)
+            }
+            tierWrap.appendChild(menu)
+          }
+        }
+        adv.appendChild(tierWrap)
+
+        const daemonActions = el('div', 'hybrid-actions')
+        const isInstalled = Boolean(launchd.installed || daemon.installed)
+        const daemonBtn = el('button', 'btn', isInstalled ? t("卸载后台守护 (LaunchAgent)") : t("安装后台守护 (LaunchAgent)"))
+        daemonBtn.type = 'button'
+        if (launchd.supported === false && daemon.supported === false) daemonBtn.disabled = true
+        daemonBtn.addEventListener('click', async () => {
+          daemonBtn.disabled = true
+          setHybridNote(t("正在处理后台守护…"))
+          try {
+            const action = isInstalled ? 'uninstall' : 'install'
+            const res = await postApi('/api/hybrid/launchd', { action, configureShell: true })
+            setHybridNote(res?.ok
+              ? (action === 'install' ? t("已安装并启动后台守护 (LaunchAgent)") : t("已卸载后台守护 (LaunchAgent)"))
+              : (t("守护进程操作失败：") + (res?.error || 'unknown')))
+            await tick(true)
+          } catch (e) {
+            setHybridNote(t("守护进程操作失败：") + e.message)
+          } finally {
+            daemonBtn.disabled = false
+          }
+        })
+        daemonActions.appendChild(daemonBtn)
+
+        const refreshMetaBtn = el('button', 'btn', t("刷新公共元信息库"))
+        refreshMetaBtn.type = 'button'
+        refreshMetaBtn.addEventListener('click', async () => {
+          refreshMetaBtn.disabled = true
+          setHybridNote(t("刷新元信息中…"))
+          try {
+            const res = await postApi('/api/hybrid/refresh-metadata', {})
+            setHybridNote(res?.ok
+              ? t("已刷新公共元信息库（{0} 条）", Number(res.count || 0).toLocaleString())
+              : (t("刷新失败：") + (res?.error || 'unknown')))
+            await tick(true)
+          } catch (e) {
+            setHybridNote(t("刷新失败：") + e.message)
+          } finally {
+            refreshMetaBtn.disabled = false
+          }
+        })
+        daemonActions.appendChild(refreshMetaBtn)
+        adv.appendChild(daemonActions)
+        nodes.push(adv)
+      }
+      box.replaceChildren(...nodes)
+      restoreMenuScroll(box, savedScroll)
     }
   }
+  renderQuotaPanel(h)
+  renderRoutingPanel(h, catalog)
 }
 
 async function fetchRoutingLog() {
   routingLogLoading = true
   routingLogError = ''
-  renderHybrid(lastHybridData, lastCatalogData)
+  renderRoutingLog()
   try {
     const res = await fetch('/api/hybrid/routing-log', { cache: 'no-store' })
     if (!res.ok) throw new Error('HTTP ' + res.status)
@@ -2337,9 +5605,10 @@ async function fetchRoutingLog() {
     if (!Array.isArray(routingLogEntries)) routingLogEntries = []
   } finally {
     routingLogLoading = false
-    renderHybrid(lastHybridData, lastCatalogData)
+    renderRoutingLog()
   }
 }
+
 function openProviderForm(existing = null) {
   const clonedMeta = {}
   if (existing?.modelMeta && typeof existing.modelMeta === 'object') {
@@ -2371,13 +5640,11 @@ function openProviderForm(existing = null) {
   }
   renderProviderForm()
 }
-
 function closeProviderForm() {
   providerForm = null
   const wrap = document.getElementById('providerFormWrap')
   if (wrap) wrap.replaceChildren()
 }
-
 function addModelsToForm(rawText) {
   if (!providerForm) return
   const parts = String(rawText || '').split(/[\\n,]/).map(s => s.trim()).filter(Boolean)
@@ -2391,28 +5658,21 @@ function addModelsToForm(rawText) {
   providerForm.modelInput = ''
   if (added) renderProviderForm()
 }
-
 function ensureFormModelMeta(model) {
   if (!providerForm.modelMeta[model]) providerForm.modelMeta[model] = {}
   return providerForm.modelMeta[model]
 }
-
 function renderProviderForm() {
   const wrap = document.getElementById('providerFormWrap')
   if (!wrap) return
-  if (!providerForm) {
-    wrap.replaceChildren()
-    return
-  }
+  if (!providerForm) { wrap.replaceChildren(); return }
   const f = providerForm
+  const prevDiscoverScrollTop = captureScrollTop(wrap, '.discover-grid')
   const box = el('div', 'drawer')
-
   const head = el('div', 'head')
-  const titleText = f.mode === 'add'
-    ? t("添加供应商")
-    : (f.mode === 'override' ? t("覆写共享供应商") : t("编辑供应商"))
+  const titleText = f.mode === 'add' ? t("添加供应商") : (f.mode === 'override' ? t("覆写共享供应商") : t("编辑供应商"))
   head.appendChild(el('div', 'sw-title', titleText))
-  const closeBtn = el('button', 'btn', t("关闭表单"))
+  const closeBtn = el('button', 'btn btn-xs', t("关闭表单"))
   closeBtn.type = 'button'
   closeBtn.addEventListener('click', closeProviderForm)
   head.appendChild(closeBtn)
@@ -2434,10 +5694,7 @@ function renderProviderForm() {
   for (const proto of ALL_PROTOCOLS) {
     const b = el('button', 'seg-btn' + (f.protocol === proto ? ' active' : ''), proto)
     b.type = 'button'
-    b.addEventListener('click', () => {
-      f.protocol = proto
-      renderProviderForm()
-    })
+    b.addEventListener('click', () => { f.protocol = proto; renderProviderForm() })
     protoSeg.appendChild(b)
   }
   protoField.appendChild(protoSeg)
@@ -2463,15 +5720,10 @@ function renderProviderForm() {
   keyInp.addEventListener('input', () => { f.apiKey = keyInp.value })
   const toggleKeyBtn = el('button', 'btn', f.showKey ? t("隐藏") : t("显示"))
   toggleKeyBtn.type = 'button'
-  toggleKeyBtn.addEventListener('click', () => {
-    f.showKey = !f.showKey
-    renderProviderForm()
-  })
+  toggleKeyBtn.addEventListener('click', () => { f.showKey = !f.showKey; renderProviderForm() })
   keyRow.append(keyInp, toggleKeyBtn)
   keyField.appendChild(keyRow)
-  if (f.hasExistingKey && f.apiKeyPreview) {
-    keyField.appendChild(el('div', 'muted', t("当前密钥：{0}", f.apiKeyPreview)))
-  }
+  if (f.hasExistingKey && f.apiKeyPreview) keyField.appendChild(el('div', 'muted', t("当前密钥：{0}", f.apiKeyPreview)))
   box.appendChild(keyField)
 
   const modelsField = el('div', 'field')
@@ -2483,15 +5735,11 @@ function renderProviderForm() {
   modelInp.placeholder = t("输入模型 ID（逗号分隔或回车添加）")
   modelInp.addEventListener('input', () => { f.modelInput = modelInp.value })
   modelInp.addEventListener('keydown', e => {
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      addModelsToForm(modelInp.value)
-    }
+    if (e.key === 'Enter') { e.preventDefault(); addModelsToForm(modelInp.value) }
   })
   const addModelBtn = el('button', 'btn', t("添加"))
   addModelBtn.type = 'button'
   addModelBtn.addEventListener('click', () => addModelsToForm(modelInp.value))
-
   const fetchModelsBtn = el('button', 'btn', t("拉取模型"))
   fetchModelsBtn.type = 'button'
   fetchModelsBtn.addEventListener('click', async () => {
@@ -2541,10 +5789,7 @@ function renderProviderForm() {
       filterInp.type = 'text'
       filterInp.value = f.discoverFilter
       filterInp.placeholder = t("筛选拉取到的模型…")
-      filterInp.addEventListener('input', () => {
-        f.discoverFilter = filterInp.value
-        renderProviderForm()
-      })
+      filterInp.addEventListener('input', () => { f.discoverFilter = filterInp.value; renderProviderForm() })
       discBox.appendChild(filterInp)
     }
     const grid = el('div', 'discover-grid')
@@ -2558,9 +5803,7 @@ function renderProviderForm() {
         if (f.models.includes(m)) {
           f.models = f.models.filter(x => x !== m)
           if (f.activeMetaModel === m) f.activeMetaModel = ''
-        } else {
-          f.models.push(m)
-        }
+        } else f.models.push(m)
         renderProviderForm()
       })
       grid.appendChild(pill)
@@ -2579,13 +5822,9 @@ function renderProviderForm() {
       if (meta.contextWindow) parts.push(formatCompactTokens(meta.contextWindow))
       if (Array.isArray(meta.reasoningEfforts) && meta.reasoningEfforts.length) parts.push(t("{0} 档", meta.reasoningEfforts.length))
       if (parts.length) chip.appendChild(el('span', 'chip-meta', parts.join('·')))
-
       const metaBtn = el('button', 'chip-btn' + (f.activeMetaModel === m ? ' active' : ''), t("配置"))
       metaBtn.type = 'button'
-      metaBtn.addEventListener('click', () => {
-        f.activeMetaModel = f.activeMetaModel === m ? '' : m
-        renderProviderForm()
-      })
+      metaBtn.addEventListener('click', () => { f.activeMetaModel = f.activeMetaModel === m ? '' : m; renderProviderForm() })
       const rmBtn = el('button', 'chip-btn', '×')
       rmBtn.type = 'button'
       rmBtn.addEventListener('click', () => {
@@ -2612,11 +5851,7 @@ function renderProviderForm() {
       autoBtn.disabled = true
       autoBtn.textContent = t("填充中…")
       try {
-        const res = await postApi('/api/providers/autofill-meta', {
-          model: targetModel,
-          protocol: f.protocol,
-          providerName: f.name,
-        })
+        const res = await postApi('/api/providers/autofill-meta', { model: targetModel, protocol: f.protocol, providerName: f.name })
         if (res?.ok && res.meta) {
           f.modelMeta[targetModel] = { ...meta, ...res.meta }
           f.formNote = t("已自动填充元信息（来源：{0}）", res.source || 'catalog')
@@ -2683,7 +5918,6 @@ function renderProviderForm() {
     imgCb.checked = Boolean(meta.supportsImages)
     imgCb.addEventListener('change', () => { meta.supportsImages = imgCb.checked })
     imgLbl.append(imgCb, document.createTextNode(t("支持图片")))
-
     const thinkLbl = el('label', 'check-label')
     const thinkCb = el('input')
     thinkCb.type = 'checkbox'
@@ -2714,10 +5948,7 @@ function renderProviderForm() {
   }
 
   box.appendChild(modelsField)
-
-  if (f.formNote) {
-    box.appendChild(el('div', f.formNoteIsErr ? 'err' : 'ok-note', f.formNote))
-  }
+  if (f.formNote) box.appendChild(el('div', f.formNoteIsErr ? 'err' : 'ok-note', f.formNote))
 
   const foot = el('div', 'btns')
   const testBtn = el('button', 'btn', t("测试连接"))
@@ -2750,13 +5981,8 @@ function renderProviderForm() {
         apiKey: f.apiKey.trim(),
         model: testModel,
       })
-      if (res?.ok) {
-        f.formNote = t("连接成功 · {0}ms", res.latencyMs || 0)
-        f.formNoteIsErr = false
-      } else {
-        f.formNote = t("连接失败：") + (res?.error || 'unknown')
-        f.formNoteIsErr = true
-      }
+      if (res?.ok) { f.formNote = t("连接成功 · {0}ms", res.latencyMs || 0); f.formNoteIsErr = false }
+      else { f.formNote = t("连接失败：") + (res?.error || 'unknown'); f.formNoteIsErr = true }
     } catch (e) {
       f.formNote = t("连接失败：") + e.message
       f.formNoteIsErr = true
@@ -2811,10 +6037,10 @@ function renderProviderForm() {
   const cancelBtn = el('button', 'btn', t("取消"))
   cancelBtn.type = 'button'
   cancelBtn.addEventListener('click', closeProviderForm)
-
   foot.append(testBtn, saveBtn, cancelBtn)
   box.appendChild(foot)
   wrap.replaceChildren(box)
+  restoreScrollTop(wrap, '.discover-grid', prevDiscoverScrollTop)
 }
 
 function renderProviders(providers) {
@@ -2833,16 +6059,11 @@ function renderProviders(providers) {
     titleWrap.appendChild(el('span', 'tag', p.protocol))
     const srcLabel = p.source === 'shared' ? t("共享") : (p.source === 'override' ? t("本地覆写") : t("本地"))
     titleWrap.appendChild(el('span', 'tag ' + (p.source || 'local'), srcLabel))
-
     const actions = el('div', 'btns')
-    const editBtn = el('button', 'btn', t("编辑"))
+    const editBtn = el('button', 'btn btn-xs', t("编辑"))
     editBtn.type = 'button'
-    editBtn.addEventListener('click', () => {
-      confirmDeleteId = ''
-      openProviderForm(p)
-    })
-
-    const testBtn = el('button', 'btn', t("测试"))
+    editBtn.addEventListener('click', () => { confirmDeleteId = ''; openProviderForm(p) })
+    const testBtn = el('button', 'btn btn-xs', t("测试"))
     testBtn.type = 'button'
     testBtn.addEventListener('click', async () => {
       const firstModel = p.models?.[0]
@@ -2863,12 +6084,11 @@ function renderProviders(providers) {
         testBtn.textContent = t("测试")
       }
     })
-
     const isConfirming = confirmDeleteId === p.id
     const delLabel = isConfirming
       ? t("确认删除?")
       : (p.source === 'override' ? t("还原默认") : (p.source === 'shared' ? t("隐藏共享") : t("删除")))
-    const delBtn = el('button', 'btn' + (isConfirming ? ' danger' : ''), delLabel)
+    const delBtn = el('button', 'btn btn-xs' + (isConfirming ? ' danger' : ''), delLabel)
     delBtn.type = 'button'
     delBtn.addEventListener('click', async () => {
       if (confirmDeleteId !== p.id) {
@@ -2895,16 +6115,39 @@ function renderProviders(providers) {
         delBtn.disabled = false
       }
     })
-
-    actions.append(editBtn, testBtn, delBtn)
+    const quotaEntry = getSupplierQuotaEntry(p.id)
+    actions.append(editBtn, testBtn)
+    if (quotaEntry) {
+      const quotaBtn = el('button', 'btn btn-xs', t("查额度"))
+      quotaBtn.type = 'button'
+      quotaBtn.dataset.action = 'refreshSupplierQuota:' + p.id
+      quotaBtn.addEventListener('click', async () => {
+        quotaBtn.disabled = true
+        quotaBtn.textContent = t("查询中…")
+        const note = document.getElementById('providerNote')
+        try {
+          const res = await postApi('/api/suppliers/quotas/refresh', { force: true })
+          const failure = res?.ok ? res.supplierQuotas?.providers?.[p.id]?.error : (res?.error || 'unknown')
+          note.textContent = p.name + ' · ' + (failure ? t("额度查询失败：") + failure : t("额度已刷新"))
+          await tick(true)
+        } catch (e) {
+          note.textContent = t("额度查询失败：") + e.message
+        } finally {
+          quotaBtn.disabled = false
+          quotaBtn.textContent = t("查额度")
+        }
+      })
+      actions.appendChild(quotaBtn)
+    }
+    actions.appendChild(delBtn)
     head.append(titleWrap, actions)
     card.appendChild(head)
-
     const urlInfo = (p.baseUrl || '') + ' · ' + (p.hasApiKey ? p.apiKeyPreview : t("无密钥"))
     const urlEl = el('div', 'prov-url', urlInfo)
     urlEl.title = p.baseUrl || ''
     card.appendChild(urlEl)
-
+    const quotaStrip = quotaEntry ? buildProviderQuotaStrip(quotaEntry) : null
+    if (quotaStrip) card.appendChild(quotaStrip)
     const chips = el('div', 'chip-list')
     for (const m of (p.models || [])) {
       const meta = p.modelMeta?.[m] || {}
@@ -2926,11 +6169,15 @@ function renderProviders(providers) {
 
 function renderHealth(d) {
   const box = document.getElementById('healthList')
+  if (!box) return
   const health = d.health || {}
   const now = Date.now()
-  const nodes = []
+  const groups = []
   for (const p of (d.catalog || [])) {
-    nodes.push(el('div', 'prov-title', p.name + ' [' + p.protocol + ']'))
+    const grp = el('div', 'health-group')
+    const pHead = el('div', 'prov-title')
+    pHead.append(el('span', '', p.name), el('span', 'tag', p.protocol))
+    grp.appendChild(pHead)
     for (const m of (p.models || [])) {
       const ref = p.id + '::' + m
       const h = health[ref]
@@ -2945,7 +6192,7 @@ function renderHealth(d) {
       if (h?.lastError) row.title = diagnostic(h.lastError)
       const right = el('div', 'btns')
       right.appendChild(el('span', 'badge' + (dotCls ? ' ' + dotCls : ''), statusText))
-      const pBtn = el('button', 'btn', t("测速"))
+      const pBtn = el('button', 'btn btn-xs', t("测速"))
       pBtn.type = 'button'
       pBtn.addEventListener('click', async () => {
         pBtn.disabled = true
@@ -2956,10 +6203,38 @@ function renderHealth(d) {
       })
       right.appendChild(pBtn)
       row.append(nameWrap, right)
-      nodes.push(row)
+      grp.appendChild(row)
     }
+    groups.push(grp)
   }
-  box.replaceChildren(...(nodes.length ? nodes : [el('div', 'muted', t("暂无外接模型"))]))
+  box.replaceChildren(...(groups.length ? groups : [el('div', 'muted', t("暂无外接模型"))]))
+}
+
+function pickFields(src, keys) {
+  return keys.map(k => src?.[k] ?? null)
+}
+// Lists only what the panels display. Hashing the raw gateway status would rebuild the DOM on
+// every poll, because uptimeMs and the request counters never stop changing.
+function buildHybridSig(h) {
+  if (!h) return null
+  const gw = h.gatewayStatus || {}
+  return [
+    pickFields(h, ['running', 'mode', 'port', 'available', 'startError', 'hybridConfig', 'publicMetadata']),
+    pickFields(h.launchd, ['supported', 'installed', 'loaded', 'plistPath']),
+    pickFields(h.daemon, ['kind', 'supported', 'installed', 'loaded', 'unitPath']),
+    pickFields(h.zshrc, ['configured', 'url']),
+    pickFields(h.bootstrap, ['liveActivated', 'notes']),
+    pickFields(gw, ['upstreamMode', 'activeUpstreamUrl', 'upstreamUrl', 'slotCount', 'activeSlots', 'publicMetadata']),
+    (Array.isArray(gw.entries) ? gw.entries : []).map(e => pickFields(e, ['modelId', 'baseModelId', 'ref', 'providerId', 'providerName', 'model', 'effort'])),
+    Array.isArray(gw.slots) ? gw.slots.length : 0,
+    getEffectiveNativeQuota(h),
+  ]
+}
+function buildHealthSig(d) {
+  return [
+    d.catalog,
+    Object.entries(d.health || {}).map(([ref, h]) => [ref, ...pickFields(h, ['status', 'ewmaMs', 'cooldownUntil', 'lastError'])]),
+  ]
 }
 
 async function tick(force = false) {
@@ -2970,16 +6245,34 @@ async function tick(force = false) {
       fetch('/api/hybrid/status', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null),
       fetch('/api/providers', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null),
     ])
+    // Rebuilding cards mid-gesture would detach the one being dragged or resized; the next poll catches up
+    if (bentoDragState || bentoResizing) {
+      if (force) bentoForceTickPending = true
+      return
+    }
+    if (bentoForceTickPending) {
+      bentoForceTickPending = false
+      force = true
+    }
+    hydrateBentoLayout(d.consoleLayout)
     const nowMin = Math.floor(Date.now() / 60000)
     const providers = Array.isArray(provData?.providers) ? provData.providers : []
-    const provSig = JSON.stringify([providers, confirmDeleteId])
+    lastSupplierQuotas = d.supplierQuotas || null
+    lastHybridData = hybridData
+    const supplierQuotaSig = lastSupplierQuotas?.providers || null
+    const provSig = JSON.stringify([providers, confirmDeleteId, supplierQuotaSig, hybridData?.hybridConfig?.swarmQuotaFallback, nowMin])
     if (force || provSig !== lastProvidersSig) {
       lastProvidersSig = provSig
       renderProviders(providers)
     }
-
-    const sig = JSON.stringify([d.version, d.catalog, d.health, hybridData, openTierPicker, openHybridAdvanced, openPortEditor, nowMin])
-    if (!force && (sig === lastSig || openPortEditor)) return
+    if (!force && openPortEditor) return
+    const healthSig = JSON.stringify([buildHealthSig(d), nowMin])
+    if (force || healthSig !== lastHealthSig) {
+      lastHealthSig = healthSig
+      renderHealth(d)
+    }
+    const sig = JSON.stringify([d.version, d.catalog, buildHybridSig(hybridData), supplierQuotaSig, openTierPicker, openHybridAdvanced, openPortEditor, openQuotaBuckets, openAllQuotaModels, openPerModelQuota, openOtherSupplierQuotas, openRoleEscalation, openRoleFallbacks, nowMin])
+    if (!force && sig === lastSig) return
     lastSig = sig
 
     if (!force && openTierPicker) {
@@ -2995,15 +6288,52 @@ async function tick(force = false) {
     connDot.className = 'dot ' + (running ? 'ok' : 'warn')
     connBadge.className = 'conn ' + (running ? 'ok' : 'warn')
     connBadge.textContent = running ? t("运行中") : t("已停止（网关）")
-
-    renderHealth(d)
   } catch (e) {
+    lastSig = ''
     document.getElementById('connDot').className = 'dot bad'
     document.getElementById('connBadge').className = 'conn bad'
     document.getElementById('connBadge').textContent = t("错误")
     document.getElementById('hybridBox').replaceChildren(el('div', 'err', t("状态读取失败：") + (e?.message || e)))
   }
 }
+
+for (const btnId of ['tabBtnOverview', 'tabBtnRouting', 'tabBtnProviders']) {
+  const b = document.getElementById(btnId)
+  if (b) b.addEventListener('click', () => switchTab(b.dataset.tab))
+}
+const resetLayoutBtn = document.getElementById('resetLayoutBtn')
+if (resetLayoutBtn) {
+  resetLayoutBtn.addEventListener('click', () => {
+    const tName = activeTab === 'routing' ? 'routing' : 'overview'
+    resetBentoLayout(tName)
+  })
+}
+for (const [elId, tab, cardId, defCols] of [
+  ['hybridSec', 'overview', 'gateway', 8],
+  ['healthSec', 'overview', 'health', 8],
+  ['rolesCard', 'routing', 'roles', 8],
+  ['swarmClassifierBox', 'routing', 'classifier', 4],
+  ['swarmQuotaFallbackBox', 'routing', 'quota-linkage', 4],
+  ['routingLogCard', 'routing', 'routing-log', 4],
+  ['routingSimCard', 'routing', 'simulator', 4],
+]) {
+  wireBentoCard(document.getElementById(elId), tab, cardId, defCols)
+}
+wireBentoGrid('overview')
+wireBentoGrid('routing')
+wireBentoWindowGuards()
+applyBentoLayout('overview')
+applyBentoLayout('routing')
+document.getElementById('headerRefreshBtn').addEventListener('click', () => {
+  void triggerHotRefresh(document.getElementById('headerRefreshBtn'), activeTab === 'routing' ? setRoutingNote : setHybridNote)
+})
+document.getElementById('quotaRefreshBtn').addEventListener('click', () => {
+  void triggerHotRefresh(document.getElementById('quotaRefreshBtn'), setHybridNote)
+})
+document.getElementById('addCustomRoleBtn').addEventListener('click', () => {
+  confirmDeleteRoleId = ''
+  openCustomRoleEditor(null)
+})
 document.getElementById('addProviderBtn').addEventListener('click', () => {
   confirmDeleteId = ''
   openProviderForm(null)
@@ -3062,6 +6392,13 @@ if (isMain) {
   })
   console.log('[agy-supplier] sidecar started')
 
+  const supplierQuotaService = createSupplierQuotaService()
+  // Saving a provider can change its endpoint and which channels count as configured.
+  const refreshSupplierQuotasInBackground = () => {
+    supplierQuotaService.refresh({ force: true }).catch(err => {
+      console.error('[agy-supplier] supplier quota refresh failed:', err?.message || err)
+    })
+  }
   const status = () => {
     const providers = loadCatalog()
     const pub = publicCatalog(providers)
@@ -3086,10 +6423,9 @@ if (isMain) {
       const { SidecarApp } = await import('sidecar_sdk')
       const app = new SidecarApp()
       app.page('/', () => renderSidePanel(preferredLocale))
-      app.api('/api/status', status, 'GET')
+      registerConsoleStateRoutes(app, { status, supplierQuotaService, hybridController })
       app.api('/api/hybrid/status', () => hybridController.getStatus(), 'GET')
       app.api('/api/hybrid/config', data => hybridController.updateConfig(data), 'POST')
-      app.api('/api/hybrid/refresh-models', () => hybridController.refreshModels(), 'POST')
       app.api('/api/hybrid/refresh-metadata', () => hybridController.refreshPublicMetadata(), 'POST')
       app.api('/api/hybrid/launchd', data => hybridController.manageLaunchd(data), 'POST')
       app.api('/api/hybrid/routing-log', () => readHybridRoutingLog(), 'GET')
@@ -3101,6 +6437,7 @@ if (isMain) {
       app.api('/api/providers', async data => {
         const res = saveLocalProvider(data)
         if (res.ok) {
+          refreshSupplierQuotasInBackground()
           const refresh = await hybridController.refreshModels().catch(() => ({ ok: false }))
           return { ...res, refresh }
         }

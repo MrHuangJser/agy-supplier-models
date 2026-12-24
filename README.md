@@ -94,7 +94,7 @@
 - **零手工自动托管（`autoBootstrap`）**：插件 sidecar（`main.mjs`）启动即自动托管后台网关（macOS `LaunchAgent` / Linux `systemd --user` / 跨平台后台进程，失败时自动回退进程内运行），幂等维护 `CLOUD_CODE_URL`，并通过原生 `SetCloudCodeURL` + `GetUserStatus` 实时热联动当前 Antigravity 实例。
 - **独立 Node.js 守护与重启零中断**：后台守护安装时优先从 `PATH` 选取独立 `node >= 20` 运行（规避 Electron / Antigravity 重启竞态）；仅当回退到 Electron Helper 时才自动注入 `ELECTRON_RUN_AS_NODE=1`，避免 LaunchAgent 退出状态 13。点击 **热刷新原生模型** 也会重新应用 `SetCloudCodeURL`，无需重启客户端即可生效。
 - **4 层 `v1internal` Proto 契约防御与 Fail-Safe 原样透传熔断**：
-  - 通过 `ccpa_proto_guard.mjs` 与 `test/fixtures/ccpa_v1internal_schema.json` 对 `/v1internal:fetchAvailableModels`、`/v1internal:listExperiments`、`/v1internal:getQuotaSummary` 注入前的 protojson 结构进行严格校验与规范化。
+  - 通过 `ccpa_proto_guard.mjs` 与 `test/fixtures/ccpa_v1internal_schema.json` 对 `/v1internal:fetchAvailableModels`、`/v1internal:listExperiments`、`/v1internal:retrieveUserQuotaSummary` 注入前的 protojson 结构进行严格校验与规范化。
   - **`tieredModelIds` 数组规范化**：将历史字符串或列表配置统一归一化为非空去重字符串数组（`flashLite` / `flash` / `pro`），匹配 `repeated string` protojson 契约。
   - **`ListExperimentsResponse` `oneof` 安全**：改写 `enable-subagent-dropdown-models` 等 Flag 前自动清理其它 `oneof` 变体字段（`floatValue` / `intValue` / `stringValue` / `int32ListValue` / `stringListValue`），确保单个 Flag 仅存在一个合法 `oneof` 值。
   - **Fail-Safe 原样透传熔断**：若任一响应改写校验失败或抛出异常，网关自动回退返回未修改的 Google 上游原始响应字节，并在 `/__supplier_hybrid_status` 中记录 `stats.mutationErrors` 与 `lastMutationError`（端点、时间、错误列表），保证原生 Google OAuth 模型永不被第三方注入故障拖垮。
@@ -103,10 +103,14 @@
 - **原生模型下拉菜单与家族图标**：第三方模型自动分配稳定 `M1500+` 槽位（带家族 SVG 图标），原生显示在模型选择器中，选用时不消耗 Google 原生额度。
 - **原生可展开思考深度档位**：支持 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 多档位分组折叠展示，**默认自动选中当前模型支持的最高思考档位**（优先级：`max > xhigh > high > medium > low > minimal > off`，也可按单模型覆盖）。
 - **原生 Subagent 与 `/swarm` 调度**：开启 **开放给子代理 (`MODEL_PROVIDER_GOOGLE`)** 后，子代理与 `/swarm` 可原生调用第三方模型，并支持按 `flashLite` / `flash` / `pro` 档位指定默认路由。
-- **智能分角色模型路由（4 级流水线 + LLM 语义评估 + 可选显式拦截）**：通过原生 `PreToolUse` Hook（`hooks.json` 超时 10 秒）按角色（`worker` / `verifier` / `researcher` / `monitor` / `narrator`）为 `/swarm` 成员自动路由至第三方全档位或原生模型（`gemini-4-*`、`gemini-helium-*`、`claude-opus-5-5-*`、`claude-sonnet-5-5-*`）：
-  - **4 级分类流水线**：`Stage 0` 精确匹配 `monitor` / `narrator` 角色名，且当各角色目标未分化时直接 `uniform-skip` 跳过 → `Stage 1` 查询 5 分钟本地 `sha256` 缓存 → `Stage 2` 调用第三方 LLM 语义分类（`reasoning: 'off'`，默认 `4500ms` 超时并钳位在 `1000–8000ms`，未指定模型时自动选取最快健康第三方模型） → `Stage 3` 中英文加权启发式规则兜底。任何异常均以 `exit 0` 安全放行（allow），不阻塞 `/swarm`。
+- **智能分角色模型路由（4 级流水线 + 2D 复杂度自适应思考档位 + 跨模型升降档 + 两阶段配额联动）**：通过原生 `PreToolUse` Hook（`hooks.json` 超时 10 秒）按 5 个内置角色（`worker` / `verifier` / `researcher` / `monitor` / `narrator`）与最多 20 个自定义角色（`swarmCustomRoles`）为 `/swarm` 成员自动路由至第三方全档位或原生模型（`gemini-4-*`、`gemini-helium-*`、`claude-opus-5-5-*`、`claude-sonnet-5-5-*`）：
+  - **4 级分类流水线**：`Stage 0` 精确匹配 `monitor` / `narrator` 角色名，且当各角色目标未分化时直接 `uniform-skip` 跳过 → `Stage 1` 查询 5 分钟本地 `sha256` 缓存 → `Stage 2` 调用第三方 LLM 单次完成 **2D `{ role, complexity }` 语义评估**（`reasoning: 'off'`，默认 `4500ms` 超时并钳位在 `1000–8000ms`，未指定模型时自动选取最快健康第三方模型） → `Stage 3` 中英文加权启发式规则兜底。任何异常均以 `exit 0` 安全放行（allow），不阻塞 `/swarm`。
+  - **按角色自动思考档位（支持配置下限/上限）**：每个已配置角色均可独立切换 **`自动` (`auto`) / `固定` (`fixed`)** 模式（默认 `worker`/`verifier`/`researcher` 为 `auto`，`monitor`/`narrator` 为 `fixed`），并在 `auto` 模式下设置 **下限 / 上限** 思考档位（`off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`）。路由决策基于单次 2D `{ role, complexity }` 评估执行 **Effort Snapping**，同时覆盖原生模型与第三方模型，并自动钳位保证 `minEffort <= maxEffort`。
+  - **跨模型升降档（`swarmRoleEscalation`）**：每个角色可按复杂度改用不同模型——低复杂度降档到 `lowModel`，高 / 极高复杂度升档到 `highModel` / `maxModel`，切换后仍按该角色的思考档位策略对齐。
+  - **两阶段配额联动（`swarmQuotaFallback`）**：低于软阈值（`softThreshold`，默认 `35%`）时按 `softAction` 先降思考档或切低配模型；低于硬阈值（`threshold`，默认 `20%`）时依次尝试角色专属兜底（`roleFallbacks`）、全局兜底模型、备用兜底链（`fallbackChain`）与最佳健康第三方模型。原生与第三方主模型均适用，详见「三、控制台使用指南」。
+  - **双窗口原生额度与第三方额度**：网关对账 `retrieveUserQuotaSummary` 与 `fetchAvailableModels`，按 Google OAuth 额度池合并 **每周（`weekly`）** 与 **5 小时（`5h`）** 两个窗口，以剩余更少的窗口为准，写入 `native-quota-cache.json`（摘要见 `/__supplier_hybrid_status` 的 `nativeQuota`）；第三方额度由 `GET /v1/magpie/quotas` 自动探测，写入 `supplier-quota-cache.json`。
   - **路由控制**：支持 `__follow_main__`（跟随主会话，不覆写模型）哨兵值；默认保留显式指定的 `args.model`，开启 **拦截并覆写已指定的模型**（`overrideExplicitModel`）后连显式模型也可按角色覆写。
-  - **可观测与预览**：提供 `GET /api/hybrid/routing-log`、`POST /api/hybrid/test-role-classify` 接口，控制台支持折叠查看 **最近路由记录**（`workerName → role → resolvedModel · method · latencyMs` + `reason` 提示）。
+  - **可观测与预览**：提供 `GET /api/hybrid/routing-log`、`POST /api/hybrid/test-role-classify` 接口，控制台提供 **路由模拟测试** 与 **路由记录** 卡片（展示 `role · complexity`、`snappedEffort` 档位、`method · latencyMs`、触发配额兜底时的 **`配额兜底`** 徽章及原定模型剩余配额提示，记录落盘于 `swarm-routing-log.json`）。
   - **实测验证**：自定义语义命名的 worker 无需改 code，即可由第三方 LLM 语义评估准确归类并路由（如 `diff-gatekeeper` → `verifier`、`arch-cartographer` → `researcher`、`feature-smith` → `worker`，单次评估约 `1.0–1.5s`）。
 - **完整原生工作流兼容**：100% 保留原生 Cascade SQLite 轨迹存储、原生工具调用、MCP、Skills、Diff Review、审批流与多模态图片输入。
 
@@ -123,21 +127,34 @@
 
 ## 三、控制台使用指南
 
-启用插件后，在 Antigravity 打开 **概览 → 插件 → 供应商模型直连**（右侧 **供应商模型控制台**）：
+启用插件后，在 Antigravity 打开 **概览 → 插件 → 供应商模型直连**（右侧或独立编辑器 Tab 中的 **供应商模型控制台**）。控制台分为 3 个 Tab，切换 Tab 与 3 秒轮询不会丢失展开菜单、滚动位置或未保存草稿。
 
-1. **原生混合网关**
-   - 查看自动托管状态、网关端口（默认 `50110`）、上游链路（`agarmor:50100` 或 `直连 Google`）、`M1500+` 活跃槽位数与公共元信息库缓存条数。
-   - **UI 端口编辑与绑定错误诊断**：点击网关端口右侧的 **修改端口** 按钮可直接内联编辑端口（合法范围 `1024–65535`，`Enter` 保存 / `Escape` 取消）。应用后自动保存配置并重启后台守护进程（或进程内网关）、重写 shell `CLOUD_CODE_URL` 并重新触发 `SetCloudCodeURL` 热激活；若端口被占用或无权绑定，控制台会直接展示 `EACCES` / `EADDRINUSE` 等原始启动错误，便于快速改选空闲端口。
-   - 直接在 **蜂群分角色模型路由** 中为 `worker` / `verifier` / `researcher` / `monitor` / `narrator` 指定默认路由模型（支持第三方全档位、原生模型与 `__follow_main__` 跟随主会话），并在 **智能角色语义评估** 子面板中配置语义评估开关、**拦截并覆写已指定的模型** 开关、**评估用模型**（默认自动选择最快健康第三方模型）以及展开查看 **最近路由记录**。
-   - 点击 **热刷新原生模型** 立即同步最新目录并重新应用 `SetCloudCodeURL`；展开 **高级与手动管理** 可配置 Subagent 分层路由（`flashLite` / `flash` / `pro`）、切换自动托管模式、管理后台守护与刷新公共元信息库。
-2. **供应商与模型管理**
-   - 点击 **「+ 添加供应商」**，选择协议（`openai-responses` / `openai` / `anthropic` / `gemini`），填写名称、Base URL 与 API Key。
-   - 点击 **拉取模型** 一键勾选上游模型，或手动输入模型 ID。
-   - 展开单模型 **配置** 面板，点击 **自动填充元信息** 自动补全上下文窗口、最大输出 Token、支持图片、支持思考及思考深度档位。
-   - 点击 **测试连接** 验证可用性，再点击 **保存并刷新 AGY**。
-   - 回到对话窗口，在原生模型选择器点击刷新（`↻`）即可立即使用。
-3. **模型状态**
-   - 支持 **全部测速**、单模型 **测速** 与 **重置状态**，实时显示 EWMA 延迟与 429/503 冷却状态。
+**概览与额度**、**蜂群智能路由** 两个 Tab 采用 12 列 Bento 瀑布流网格（中等宽度 6 列、窄侧栏单列），布局可自由调整：
+
+- **排序**：拖拽卡片到其他卡片或空白处即可调整顺序。
+- **尺寸**：拖动卡片右下角同时调整宽度与高度，双击右下角还原该卡片尺寸；点击 `⤢` / `⤡` 在 `4` / `6` / `8` / `12` 列之间切换宽度（窄侧栏单列时不可调整尺寸）。
+- **保存与还原**：布局自动保存到 `console-layout.json`，点击 **重置布局** 恢复默认。
+
+各 Tab 功能如下：
+
+1. **概览与额度（`overview`）**
+   - **原生混合网关**：查看自动托管状态、网关端口（默认 `50110`，支持点击 **修改端口** 内联编辑 `1024–65535` 并自动热切换，绑定失败时直接展示 `EACCES` / `EADDRINUSE` 诊断）、上游链路（`agarmor:50100` 或 `直连 Google`）、`M1500+` 活跃槽位数与公共元信息库缓存条数；点击 **热刷新原生模型** 立即同步最新目录并重新应用 `SetCloudCodeURL`；展开 **高级与手动管理** 可配置 Subagent 分层路由（`flashLite` / `flash` / `pro`）、切换自动托管模式、管理后台守护与刷新公共元信息库。
+   - **原生模型额度监控**：按 Google OAuth 额度池（Gemini、Claude/GPT）展示每周与 5 小时双窗口，以及 `nativeQuota.models` 各模型家族的剩余配额进度条（按软/硬阈值自动绿/黄/红着色并标注阈值刻度线）、可用状态（`正常` / `高负载` / `拥堵`）、重置倒计时（过期自动显示 `已重置 100%`）以及可折叠的 **配额桶明细**（`buckets`）。即使后台守护重启中，Sidecar 也会直接回退读取 `native-quota-cache.json` 保证额度立即可见。
+   - **第三方供应商额度**：自动探测各供应商的 `GET {origin}/v1/magpie/quotas`（Magpie 及兼容实现，携带该供应商自身的 API Key），按渠道展示多账号的 5 小时 / 7 天 / 月度窗口、Credits 余额与重置倒计时（账号邮箱脱敏显示），未配置模型的渠道默认折叠；不支持该接口的供应商 30 分钟内不再重复探测。点击 **刷新额度** 会同时刷新原生与第三方额度；角色卡片与供应商卡片也会显示对应的实时额度徽章，供应商卡片可点击 **查额度** 单独刷新。
+   - **模型状态与测速**：以卡片展示第三方模型 EWMA 延迟与 429/503 冷却状态，支持 **全部测速**、单模型 **测速** 与 **重置状态**。
+2. **蜂群智能路由（`routing`）**
+   - **分角色模型路由与自定义角色（`swarmCustomRoles`）**：内置 5 个角色（`worker` / `verifier` / `researcher` / `monitor` / `narrator`）均展示主模型实时额度徽章与思考档位范围；点击 **「+ 添加自定义角色」**（内置 `architect 架构师`、`chore 文档/轻改`、`security 安全审计` 一键预设，上限 20 个，slug 校验并防内置/保留词冲突）即可配置专属职责描述、关键词、主模型、思考档位上下限、升降档模型与专属兜底模型。
+   - **跨模型升降档（`swarmRoleEscalation`）**：任意内置或自定义角色均可展开 **跨模型升降档**，分别指定低复杂度降档（`lowModel`）、高复杂度（`highModel`）与极高复杂度升档（`maxModel`）目标模型，角色卡片会以紧凑摘要徽章回显（如 `低→deepseek · 极高→neon`）。
+   - **两阶段配额感知联动（`swarmQuotaFallback`）**：
+     - **软阈值（`softThreshold`，默认 `35%`，可选 `关闭 0%` / `25%` / `35%` / `50%`）**：低于软阈值时按 `softAction` 提前执行 **自动降思考档**（`downshift_effort`）或 **切角色低配模型**（`use_low_model`）；
+     - **硬阈值（`threshold`，默认 `20%`，可选 `10%` / `20%` / `30%`）**：低于硬阈值或不可用时按 **角色专属兜底 → 全局兜底模型 → 备用兜底链（`fallbackChain`，最多 6 个）→ 最佳健康第三方模型** 顺延切换，并可控制是否沿用角色自动思考档位（`respectRoleEffort`）。
+     - **分角色兜底（`roleFallbacks`）**：可为每个内置或自定义角色单独指定兜底模型与档位策略，优先于全局兜底模型。档位支持 `沿用`（`inherit`，跟随角色思考档位与 `respectRoleEffort`）、`自动`（`auto`，按复杂度在独立上下限内对齐）与 `固定`（`fixed`，保持所选变体）；未配置时沿用自定义角色的 `fallbackModel` 与全局策略。
+     - **第三方模型同样适用**：供应商额度缓存在 6 分钟内有效时，软/硬阈值对第三方主模型同样生效，兜底时跳过已耗尽的渠道；仍有 Credits 余额的渠道视为可用。额度缓存由控制台轮询刷新，控制台长时间未打开时缓存过期，路由会忽略第三方额度。
+   - **智能角色语义评估、路由模拟测试与路由记录**：支持开关语义评估与 `overrideExplicitModel`；内置 **路由模拟测试**（调用 `POST /api/hybrid/test-role-classify` 预览角色识别、复杂度、升降档、思考档位与配额联动决策）；**路由记录** 卡片默认展开，刷新时保持滚动位置，展示 `升档` / `降档` / `配额降档` / `配额降配` / `配额兜底` 等徽章与原定模型剩余配额提示。
+3. **供应商管理（`providers`）**
+   - 响应式双列供应商卡片，点击 **「+ 添加供应商」**，选择协议（`openai-responses` / `openai` / `anthropic` / `gemini`），填写名称、Base URL 与 API Key。
+   - 点击 **拉取模型** 一键勾选上游模型，或手动输入模型 ID；展开单模型 **配置** 面板可点击 **自动填充元信息**。
+   - 点击 **测试连接** 验证可用性，再点击 **保存并刷新 AGY**；回到对话窗口在原生模型选择器点击刷新（`↻`）即可使用。
 
 ---
 
@@ -227,8 +244,11 @@ Remove-Item -Recurse -Force $pluginDir
 | `~/.gemini/config/plugins/agy-supplier-models/` | 插件安装目录（Windows 为 `%USERPROFILE%\.gemini\config\plugins\agy-supplier-models\`） |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json` | 本地供应商、模型元信息与语言配置 |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/hybrid-config.json` | 混合网关端口、上游链路、蜂群分角色模型路由与智能角色语义评估、子代理分层路由与自动托管配置 |
+| `~/.gemini/antigravity/plugin_data/agy-supplier-models/console-layout.json` | 控制台卡片布局（顺序、列宽与高度），Sidecar 重启后自动恢复 |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/model-slots.json` | 持久化 `M1500+` 模型槽位映射 |
-| `~/.gemini/antigravity/plugin_data/agy-supplier-models/swarm-routing-log.json` | 最近 `/swarm` 分角色路由记录（滚动保留最近 20 条） |
+| `~/.gemini/antigravity/plugin_data/agy-supplier-models/swarm-routing-log.json` | 最近 `/swarm` 分角色路由记录（滚动保留最近 20 条，含 `complexity`、`snappedEffort`、`quotaFallback` 审计字段） |
+| `~/.gemini/antigravity/plugin_data/agy-supplier-models/native-quota-cache.json` | 原生模型剩余配额快照缓存（供低配额自动切第三方兜底与控制台告警徽章使用） |
+| `~/.gemini/antigravity/plugin_data/agy-supplier-models/supplier-quota-cache.json` | 第三方供应商额度缓存（Magpie `/v1/magpie/quotas`，TTL 2 分钟，账号邮箱已脱敏） |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/swarm-role-classifier-cache.json` | LLM 角色语义分类缓存（`sha256` 键，TTL 5 分钟，上限 64 条） |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/public-model-catalog-cache.json` | 公共模型元信息本地缓存（`models.dev` → OpenRouter → LiteLLM，TTL 24 小时） |
 | `~/.gemini/antigravity/plugin_data/agy-supplier-models/model-health.json` | 模型健康状态（EWMA 延迟与 429/503 冷却状态；可通过 `AGY_SUPPLIER_HEALTH_STORE` 覆盖路径） |
@@ -274,7 +294,7 @@ cd sidecars/supplier_models
 npm test
 ```
 
-当前测试套件共 **110/110** 个用例、覆盖 **15** 个测试套件，包括 `ccpa_proto_contract.test.mjs`（`v1internal` schema fixture、防呆校验与 Fail-Safe 熔断）、`swarm_default_worker.test.mjs`（`/swarm` 分角色路由、LLM 语义分类与兜底）、`model_metadata_catalog.test.mjs`、`i18n.test.mjs`、`health_and_console.test.mjs`、`ccpa_codec.test.mjs`、`ccpa_hybrid_server.test.mjs` 及 `provider.test.mjs`。
+当前共 **154/154** 个用例通过，覆盖 **9** 个测试文件，包括 `ccpa_proto_contract.test.mjs`（`v1internal` schema fixture、防呆校验与 Fail-Safe 熔断）、`swarm_default_worker.test.mjs`（`/swarm` 分角色路由、自定义角色、升降档与配额联动）、`supplier_quota.test.mjs`（第三方额度探测、多账号与 Credits、邮箱脱敏）、`model_metadata_catalog.test.mjs`、`i18n.test.mjs`、`health_and_console.test.mjs`、`ccpa_codec.test.mjs`、`ccpa_hybrid_server.test.mjs` 及 `provider.test.mjs`。
 
 ### 致谢
 

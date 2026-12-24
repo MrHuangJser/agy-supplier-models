@@ -1454,4 +1454,584 @@ describe('ccpa_hybrid_server', () => {
     }
     assert.equal(fetchHits, 2)
   })
+
+  it('normalizes, clamps, merges, and persists swarmRoleEffort and swarmQuotaFallback', () => {
+    const dir = makeTmpDir()
+    const cfgPath = join(dir, 'hybrid-config.json')
+    const defaults = loadHybridConfig(cfgPath)
+    assert.deepEqual(defaults.swarmRoleEffort, {
+      worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+      verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+      researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+      monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+      narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+    })
+    assert.deepEqual(defaults.swarmQuotaFallback, {
+      enabled: true,
+      softThreshold: 0.35,
+      softAction: 'downshift_effort',
+      threshold: 0.2,
+      fallbackModel: '',
+      fallbackChain: [],
+      respectRoleEffort: true,
+      roleFallbacks: {},
+    })
+
+    // Inverted min > max clamps maxEffort = minEffort; invalid mode/effort fallback cleanly; threshold clamps 0..0.95
+    const saved = saveHybridConfig({
+      swarmRoleEffort: {
+        worker: { mode: 'auto', minEffort: 'high', maxEffort: 'low' },
+        verifier: { mode: 'bogus', minEffort: 'invalid', maxEffort: 'xhigh' },
+        monitor: { mode: 'auto', minEffort: 'minimal', maxEffort: 'medium' },
+      },
+      swarmQuotaFallback: {
+        enabled: false,
+        threshold: 1.5,
+        fallbackModel: '  soul::deepseek-v4.1-flash-1214  ',
+        respectRoleEffort: false,
+      },
+    }, cfgPath)
+    assert.deepEqual(saved.swarmRoleEffort.worker, { mode: 'auto', minEffort: 'high', maxEffort: 'high' })
+    assert.deepEqual(saved.swarmRoleEffort.verifier, { mode: 'auto', minEffort: '', maxEffort: 'xhigh' })
+    assert.deepEqual(saved.swarmRoleEffort.monitor, { mode: 'auto', minEffort: 'minimal', maxEffort: 'medium' })
+    assert.deepEqual(saved.swarmRoleEffort.narrator, { mode: 'fixed', minEffort: '', maxEffort: '' })
+    assert.deepEqual(saved.swarmQuotaFallback, {
+      enabled: false,
+      softThreshold: 0.95,
+      softAction: 'downshift_effort',
+      threshold: 0.95,
+      fallbackModel: 'soul::deepseek-v4.1-flash-1214',
+      fallbackChain: [],
+      respectRoleEffort: false,
+      roleFallbacks: {},
+    })
+
+    // Partial merge preserves untouched role keys and clamps negative threshold to 0
+    const merged = saveHybridConfig({
+      swarmRoleEffort: {
+        worker: { maxEffort: 'max' },
+      },
+      swarmQuotaFallback: {
+        threshold: -0.5,
+      },
+    }, cfgPath)
+    assert.deepEqual(merged.swarmRoleEffort.worker, { mode: 'auto', minEffort: 'high', maxEffort: 'max' })
+    assert.deepEqual(merged.swarmRoleEffort.monitor, { mode: 'auto', minEffort: 'minimal', maxEffort: 'medium' })
+    assert.equal(merged.swarmQuotaFallback.threshold, 0)
+    assert.equal(merged.swarmQuotaFallback.fallbackModel, 'soul::deepseek-v4.1-flash-1214')
+    assert.equal(merged.swarmQuotaFallback.enabled, false)
+    assert.deepEqual(loadHybridConfig(cfgPath).swarmRoleEffort, merged.swarmRoleEffort)
+    assert.deepEqual(loadHybridConfig(cfgPath).swarmQuotaFallback, merged.swarmQuotaFallback)
+  })
+
+  it('persists native-quota-cache.json from fetchAvailableModels and retrieveUserQuotaSummary and exposes nativeQuota on status', async () => {
+    const dir = makeTmpDir()
+    const cfgPath = join(dir, 'hybrid-config.json')
+    const nativeCachePath = join(dir, 'native-quota-cache.json')
+    const futureReset = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString()
+    const pastReset = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+
+    saveHybridConfig({
+      swarmQuotaFallback: {
+        enabled: true,
+        threshold: 0.2,
+        fallbackModel: 'soul::deepseek-v4.1-flash-1214',
+        respectRoleEffort: true,
+      },
+    }, cfgPath)
+
+    const mockUpstream = await startMockHttpServer((req, res) => {
+      if (req.url === '/v1internal:fetchAvailableModels') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          models: {
+            'gemini-4-neon-high': {
+              model: 1030,
+              displayName: 'Gemini 4 Neon High',
+              quotaInfo: { remainingFraction: 0.12, resetTime: futureReset },
+            },
+            'gemini-4-carbon-high': {
+              model: 1031,
+              displayName: 'Gemini 4 Carbon High',
+              quotaInfo: { remainingFraction: 0.85, resetTime: futureReset },
+            },
+            'gemini-4-helium-high': {
+              model: 1032,
+              displayName: 'Gemini 4 Helium High',
+              quotaInfo: { remainingFraction: 0.05, resetTime: pastReset },
+            },
+            'supplier::stale/ignored': {
+              model: 'MODEL_PLACEHOLDER_M1599',
+              displayName: 'Stale',
+              quotaInfo: { remainingFraction: 0.01, resetTime: futureReset },
+            },
+          },
+          groupedModels: {
+            'gemini-4-neon': {
+              displayName: 'Gemini 4 Neon',
+              supportedThinkingLevels: [
+                { thinkingSuffix: 'low', thinkingDisplayName: 'Low' },
+                { thinkingSuffix: 'medium', thinkingDisplayName: 'Medium' },
+                { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
+                { thinkingSuffix: 'xhigh', thinkingDisplayName: 'Extra High' },
+              ],
+              defaultThinkingSuffix: 'high',
+            },
+          },
+        }))
+        return
+      }
+      if (req.url === '/v1internal:retrieveUserQuotaSummary') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          modelAvailabilities: {
+            'gemini-4-neon-high': { state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL', explanation: '' },
+            'gemini-4-carbon-high': { state: 'MODEL_AVAILABILITY_STATE_CONGESTED', explanation: 'congested' },
+          },
+          buckets: [
+            { modelId: 'gemini-4-neon-high', remainingFraction: 0.15, resetTime: futureReset },
+          ],
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const hybrid = createCcpaHybridServer({
+      port: 0,
+      upstreamUrl: mockUpstream.url,
+      slotsPath: join(dir, 'slots.json'),
+      healthStorePath: join(dir, 'health.json'),
+      configPath: cfgPath,
+      providersLoader: () => SAMPLE_PROVIDERS,
+      codec: createMockCodec(),
+    })
+    await hybrid.start()
+    cleanups.push(() => hybrid.stop())
+
+    const fetched = await httpRequest(`${hybrid.url}/v1internal:fetchAvailableModels`, { method: 'POST', body: {} })
+    assert.equal(fetched.status, 200)
+
+    const cacheAfterFetch = JSON.parse(readFileSync(nativeCachePath, 'utf8'))
+    assert.equal(cacheAfterFetch.models['gemini-4-neon-high'].remainingFraction, 0.12)
+    assert.equal(cacheAfterFetch.models['gemini-4-neon-high'].resetTime, futureReset)
+    assert.equal(cacheAfterFetch.models['gemini-4-neon-high'].disabled, false)
+    assert.deepEqual(cacheAfterFetch.groupedModels['gemini-4-neon'], {
+      displayName: 'Gemini 4 Neon',
+      supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+      defaultThinkingSuffix: 'high',
+    })
+    // Third-party and stale supplier:: models must NEVER leak into native-quota-cache.json
+    assert.equal('supplier::stale/ignored' in cacheAfterFetch.models, false)
+    assert.equal('deepseek-v4.1-flash-1214-max' in cacheAfterFetch.models, false)
+
+    const quotaRes = await httpRequest(`${hybrid.url}/v1internal:retrieveUserQuotaSummary`, { method: 'POST', body: {} })
+    assert.equal(quotaRes.status, 200)
+    assert.equal(quotaRes.json.modelAvailabilities['deepseek-v4.1-flash-1214-max'].state, 'MODEL_AVAILABILITY_STATE_OPERATIONAL')
+
+    const cacheAfterSummary = JSON.parse(readFileSync(nativeCachePath, 'utf8'))
+    assert.equal(cacheAfterSummary.models['gemini-4-neon-high'].available, true)
+    assert.equal(cacheAfterSummary.models['gemini-4-neon-high'].remainingFraction, 0.15)
+    assert.equal(cacheAfterSummary.models['gemini-4-carbon-high'].available, false)
+    assert.equal('deepseek-v4.1-flash-1214-max' in cacheAfterSummary.models, false)
+
+    const st = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
+    assert.equal(st.status, 200)
+    assert.equal(st.json.stats.mutationErrors, 0)
+    assert.equal(st.json.config.swarmQuotaFallback.threshold, 0.2)
+    assert.equal(st.json.config.swarmRoleEffort.worker.mode, 'auto')
+    assert.equal(st.json.nativeQuota.modelCount, 3)
+    assert.ok(typeof st.json.nativeQuota.updatedAt === 'string')
+    const lowIds = st.json.nativeQuota.lowQuotaModels.map(m => m.modelId)
+    // neon (0.15 <= 0.2) and carbon (available: false) are included; helium (expired resetTime) is excluded
+    assert.deepEqual(lowIds.sort(), ['gemini-4-carbon-high', 'gemini-4-neon-high'])
+    assert.equal(st.json.nativeQuota.stale, false)
+    assert.ok(Array.isArray(st.json.nativeQuota.models))
+    assert.ok(Array.isArray(st.json.nativeQuota.buckets))
+    assert.ok(st.json.nativeQuota.byModelId && typeof st.json.nativeQuota.byModelId === 'object')
+    assert.equal(st.json.nativeQuota.byModelId['gemini-4-neon-high'].displayName, 'Gemini 4 Neon High')
+    assert.equal(st.json.nativeQuota.byModelId['gemini-4-carbon-high'].state, 'MODEL_AVAILABILITY_STATE_CONGESTED')
+  })
+
+  it('normalizes, clamps, merges, and persists swarmCustomRoles, swarmRoleEscalation, and upgraded swarmQuotaFallback', async () => {
+    const dir = makeTmpDir()
+    const cfgPath = join(dir, 'hybrid-config.json')
+    const defaults = loadHybridConfig(cfgPath)
+    assert.deepEqual(defaults.swarmCustomRoles, [])
+    assert.deepEqual(defaults.swarmRoleEscalation, {
+      worker: { lowModel: '', highModel: '', maxModel: '' },
+      verifier: { lowModel: '', highModel: '', maxModel: '' },
+      researcher: { lowModel: '', highModel: '', maxModel: '' },
+      monitor: { lowModel: '', highModel: '', maxModel: '' },
+      narrator: { lowModel: '', highModel: '', maxModel: '' },
+    })
+
+    const saved = saveHybridConfig({
+      swarmCustomRoles: [
+        { id: 'worker', label: 'Reserved Built-in' }, // rejected: reserved
+        { id: 'all', label: 'Reserved All' }, // rejected: reserved
+        { id: 'coordinator', label: 'Reserved Coord' }, // rejected: reserved
+        { id: 'Bad Slug!', label: 'Invalid' }, // rejected: bad slug
+        {
+          id: '  Sec-Audit  ',
+          label: '  Security Auditor  '.padEnd(60, 'X'),
+          description: '  Audits auth & crypto  ',
+          keywords: ['security', 'auth', 'SECURITY', '', 'cve', ...Array.from({ length: 30 }, (_, i) => `kw${i}`)],
+          model: '  gemini-4-neon-high  ',
+          effort: { mode: 'auto', minEffort: 'high', maxEffort: 'low' },
+          escalation: { lowModel: '  gemini-4-hydrogen-low  ', highModel: '', maxModel: '  claude-opus-4-6-high  ' },
+          fallbackModel: '  soul::deepseek-v4.1-flash-1214  ',
+        },
+        { id: 'sec-audit', label: 'Duplicate' }, // rejected: duplicate
+        { id: 'docs_writer', label: '' }, // label falls back to id
+      ],
+      swarmRoleEscalation: {
+        worker: { lowModel: ' gemini-4-hydrogen-low ', highModel: ' gemini-4-neon-high ', maxModel: ' claude-opus-4-6-high ' },
+        researcher: { maxModel: ' gemini-4-neon-xhigh ' },
+      },
+      swarmQuotaFallback: {
+        enabled: true,
+        softThreshold: 0.15, // < threshold 0.3 -> clamps to 0.3
+        softAction: 'use_low_model',
+        threshold: 0.3,
+        fallbackModel: 'soul::deepseek-v4.1-flash-1214',
+        fallbackChain: [' m1 ', 'm2', 'm1', '', 'm3', 'm4', 'm5', 'm6', 'm7'],
+        respectRoleEffort: true,
+      },
+    }, cfgPath)
+
+    assert.equal(saved.swarmCustomRoles.length, 2)
+    assert.equal(saved.swarmCustomRoles[0].id, 'sec-audit')
+    assert.equal(saved.swarmCustomRoles[0].label.length, 40)
+    assert.equal(saved.swarmCustomRoles[0].description, 'Audits auth & crypto')
+    assert.equal(saved.swarmCustomRoles[0].keywords.length, 24)
+    assert.equal(saved.swarmCustomRoles[0].keywords[0], 'security')
+    assert.equal(saved.swarmCustomRoles[0].model, 'gemini-4-neon-high')
+    assert.deepEqual(saved.swarmCustomRoles[0].effort, { mode: 'auto', minEffort: 'high', maxEffort: 'high' })
+    assert.deepEqual(saved.swarmCustomRoles[0].escalation, {
+      lowModel: 'gemini-4-hydrogen-low',
+      highModel: '',
+      maxModel: 'claude-opus-4-6-high',
+    })
+    assert.equal(saved.swarmCustomRoles[0].fallbackModel, 'soul::deepseek-v4.1-flash-1214')
+    assert.equal(saved.swarmCustomRoles[1].label, 'docs_writer')
+
+    assert.deepEqual(saved.swarmRoleEscalation.worker, {
+      lowModel: 'gemini-4-hydrogen-low',
+      highModel: 'gemini-4-neon-high',
+      maxModel: 'claude-opus-4-6-high',
+    })
+    assert.deepEqual(saved.swarmRoleEscalation.researcher, {
+      lowModel: '',
+      highModel: '',
+      maxModel: 'gemini-4-neon-xhigh',
+    })
+    assert.deepEqual(saved.swarmQuotaFallback, {
+      enabled: true,
+      softThreshold: 0.3,
+      softAction: 'use_low_model',
+      threshold: 0.3,
+      fallbackModel: 'soul::deepseek-v4.1-flash-1214',
+      fallbackChain: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'],
+      respectRoleEffort: true,
+      roleFallbacks: {},
+    })
+
+    // softThreshold: 0 disables soft stage; invalid softAction falls back; partial escalation merge preserves untouched roles
+    const merged = saveHybridConfig({
+      swarmRoleEscalation: { verifier: { highModel: 'gemini-4-carbon-high' } },
+      swarmQuotaFallback: { softThreshold: 0, softAction: 'invalid_action' },
+    }, cfgPath)
+    assert.equal(merged.swarmQuotaFallback.softThreshold, 0)
+    assert.equal(merged.swarmQuotaFallback.softAction, 'downshift_effort')
+    assert.equal(merged.swarmRoleEscalation.worker.maxModel, 'claude-opus-4-6-high')
+    assert.equal(merged.swarmRoleEscalation.verifier.highModel, 'gemini-4-carbon-high')
+
+    // Exposed via /__supplier_hybrid_status config snapshot
+    const hybrid = createCcpaHybridServer({
+      port: 0,
+      upstreamUrl: 'http://127.0.0.1:9',
+      slotsPath: join(dir, 'slots.json'),
+      healthStorePath: join(dir, 'health.json'),
+      configPath: cfgPath,
+      providersLoader: () => SAMPLE_PROVIDERS,
+      codec: createMockCodec(),
+    })
+    await hybrid.start()
+    cleanups.push(() => hybrid.stop())
+    const st = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
+    assert.equal(st.status, 200)
+    assert.equal(st.json.config.swarmCustomRoles.length, 2)
+    assert.equal(st.json.config.swarmRoleEscalation.verifier.highModel, 'gemini-4-carbon-high')
+    assert.equal(st.json.config.swarmQuotaFallback.fallbackChain.length, 6)
+  })
+
+  it('captures RetrieveUserQuotaSummaryResponse groups/buckets and exposes grouped models[] and byModelId in nativeQuota', async () => {
+    const dir = makeTmpDir()
+    const cfgPath = join(dir, 'hybrid-config.json')
+    const futureSoon = new Date(Date.now() + 30 * 60 * 1000).toISOString()
+    const futureLater = new Date(Date.now() + 4 * 60 * 60 * 1000).toISOString()
+    const pastReset = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+
+    const mockUpstream = await startMockHttpServer((req, res) => {
+      if (req.url === '/v1internal:fetchAvailableModels') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          models: {
+            'gemini-4-neon-low': {
+              model: 1030,
+              displayName: 'Gemini Neon (Low)',
+              quotaInfo: { remainingFraction: 0.6, resetTime: futureLater },
+              disabled: false,
+            },
+            'gemini-4-neon-high': {
+              model: 1031,
+              displayName: 'Gemini Neon (High)',
+              quotaInfo: { remainingFraction: 0.28, resetTime: futureSoon },
+              disabled: false,
+            },
+            'gemini-4-neon-xhigh': {
+              model: 1032,
+              displayName: 'Gemini Neon (Extra High)',
+              quotaInfo: { remainingFraction: 0.05, resetTime: futureSoon },
+              disabled: true, // disabled variant should not drag down active remainingFraction
+            },
+            'gemini-4-helium-high': {
+              model: 1033,
+              displayName: 'Gemini Helium (High)',
+              quotaInfo: { remainingFraction: 0.02, resetTime: pastReset },
+              disabled: false,
+            },
+          },
+          groupedModels: {
+            'gemini-4-neon': {
+              displayName: 'Gemini Neon',
+              supportedThinkingLevels: [
+                { thinkingSuffix: 'low', thinkingDisplayName: 'Low' },
+                { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
+                { thinkingSuffix: 'xhigh', thinkingDisplayName: 'Extra High' },
+              ],
+              defaultThinkingSuffix: 'high',
+            },
+          },
+        }))
+        return
+      }
+      if (req.url === '/v1internal:retrieveUserQuotaSummary') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          modelAvailabilities: {
+            'gemini-4-neon-low': { state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL', explanation: '' },
+            'gemini-4-neon-high': { state: 'MODEL_AVAILABILITY_STATE_HIGH_TRAFFIC', explanation: 'busy' },
+            'gemini-4-neon-xhigh': { state: 'MODEL_AVAILABILITY_STATE_CONGESTED', explanation: 'very busy' },
+          },
+          groups: [
+            {
+              displayName: 'Gemini Pro Pool',
+              buckets: [
+                { bucketId: 'b-5h', displayName: '5h Window', window: '5h', remainingFraction: 0.3, remainingAmount: 15, resetTime: futureSoon },
+                { bucketId: 'b-5h', displayName: '5h Window', window: '5h', remainingFraction: 0.3, resetTime: futureSoon }, // duplicate
+                { bucketId: 'b-day', displayName: 'Daily', window: '24h', remainingFraction: 0.0, resetTime: pastReset }, // expired, still returned with resetPassed: true
+              ],
+            },
+          ],
+          buckets: [
+            { bucketId: 'b-top', modelId: 'gemini-4-helium-high', displayName: 'Helium Bucket', remainingFraction: 0.45, resetTime: futureLater },
+          ],
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const hybrid = createCcpaHybridServer({
+      port: 0,
+      upstreamUrl: mockUpstream.url,
+      slotsPath: join(dir, 'slots.json'),
+      healthStorePath: join(dir, 'health.json'),
+      configPath: cfgPath,
+      providersLoader: () => SAMPLE_PROVIDERS,
+      codec: createMockCodec(),
+    })
+    await hybrid.start()
+    cleanups.push(() => hybrid.stop())
+
+    await httpRequest(`${hybrid.url}/v1internal:fetchAvailableModels`, { method: 'POST', body: {} })
+    await httpRequest(`${hybrid.url}/v1internal:retrieveUserQuotaSummary`, { method: 'POST', body: {} })
+
+    const st = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
+    const nq = st.json.nativeQuota
+    assert.equal(nq.stale, false)
+    assert.equal(nq.modelCount, 4)
+
+    // Deduplicated buckets from groups[] + top-level buckets[], preserving expired buckets with resetPassed: true
+    assert.equal(nq.buckets.length, 3)
+    const b5h = nq.buckets.find(b => b.bucketId === 'b-5h')
+    assert.equal(b5h.groupName, 'Gemini Pro Pool')
+    assert.equal(b5h.window, '5h')
+    assert.equal(b5h.remainingFraction, 0.3)
+    assert.equal(b5h.remainingAmount, 15)
+    assert.equal(b5h.resetPassed, false)
+
+    const bDay = nq.buckets.find(b => b.bucketId === 'b-day')
+    assert.equal(bDay.resetPassed, true)
+
+    const bTop = nq.buckets.find(b => b.bucketId === 'b-top')
+    assert.equal(bTop.displayName, 'Helium Bucket')
+    assert.equal(bTop.resetPassed, false)
+
+    // Grouped models[] excludes injected supplier models and aggregates correctly
+    assert.equal(nq.models.length, 2)
+    const neon = nq.models.find(m => m.baseModelId === 'gemini-4-neon')
+    assert.equal(neon.displayName, 'Gemini Neon')
+    assert.deepEqual(neon.modelIds, ['gemini-4-neon-high', 'gemini-4-neon-low', 'gemini-4-neon-xhigh'])
+    assert.deepEqual(neon.supportedEfforts, ['low', 'high', 'xhigh'])
+    assert.equal(neon.remainingFraction, 0.28) // lowest among non-disabled variants
+    assert.equal(neon.resetTime, futureSoon)
+    assert.equal(neon.resetPassed, false)
+    assert.equal(neon.available, false)
+    assert.equal(neon.state, 'MODEL_AVAILABILITY_STATE_CONGESTED') // worst state
+    assert.equal(neon.disabled, false)
+
+    const helium = nq.models.find(m => m.baseModelId === 'gemini-4-helium')
+    assert.equal(helium.displayName, 'Gemini Helium') // stripped '(High)' suffix
+    assert.equal(helium.remainingFraction, 0.3) // reconciled with active Gemini Pro Pool b-5h (0.3 < 0.45)
+    assert.equal(helium.resetPassed, false)
+
+    // byModelId lookup
+    assert.equal(nq.byModelId['gemini-4-neon-high'].displayName, 'Gemini Neon (High)')
+    assert.equal(nq.byModelId['gemini-4-neon-high'].remainingFraction, 0.28)
+    assert.equal(nq.byModelId['gemini-4-neon-high'].state, 'MODEL_AVAILABILITY_STATE_HIGH_TRAFFIC')
+    assert.equal(nq.byModelId['deepseek-v4.1-flash-1214-max'], undefined)
+  })
+
+  it('reconciles dual-window pool buckets (gemini/3p weekly + 5h) with model quotas and exposes groups[]', async () => {
+    const dir = makeTmpDir()
+    const cfgPath = join(dir, 'hybrid-config.json')
+    const future2d = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString()
+    const future3h = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString()
+    const future4d = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString()
+    const pastReset = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    let expiredMode = false
+
+    const mockUpstream = await startMockHttpServer((req, res) => {
+      if (req.url === '/v1internal:fetchAvailableModels') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          models: {
+            'gemini-4-neon-high': {
+              model: 1040,
+              displayName: 'Gemini Neon (High)',
+              modelProvider: 'MODEL_PROVIDER_GOOGLE',
+              quotaInfo: { remainingFraction: 0.9445, resetTime: future3h },
+              disabled: false,
+            },
+            'claude-opus-5-5-high': {
+              model: 1041,
+              displayName: 'Claude Opus 5.5 (High)',
+              modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+              quotaInfo: { remainingFraction: 1, resetTime: future3h },
+              disabled: false,
+            },
+            'claude-sonnet-5-5-high': {
+              model: 1042,
+              displayName: 'Claude Sonnet 5.5 (High)',
+              modelProvider: 'MODEL_PROVIDER_ANTHROPIC',
+              quotaInfo: { remainingFraction: 1, resetTime: future3h },
+              disabled: false,
+            },
+          },
+          agentModelSorts: [
+            {
+              displayName: 'Recommended',
+              groups: [{ modelIds: ['gemini-4-neon-high', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high'] }],
+            },
+          ],
+        }))
+        return
+      }
+      if (req.url === '/v1internal:retrieveUserQuotaSummary') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          groups: [
+            {
+              displayName: 'Claude and GPT models',
+              buckets: [
+                { bucketId: '3p-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 1, resetTime: '', disabled: true },
+                { bucketId: '3p-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0, resetTime: expiredMode ? pastReset : future4d, disabled: false },
+              ],
+            },
+            {
+              displayName: 'Gemini Models',
+              buckets: [
+                { bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 0.9445, resetTime: future3h, disabled: false },
+                { bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.1137, resetTime: future2d, disabled: false },
+              ],
+            },
+          ],
+        }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const hybrid = createCcpaHybridServer({
+      port: 0,
+      upstreamUrl: mockUpstream.url,
+      slotsPath: join(dir, 'slots.json'),
+      healthStorePath: join(dir, 'health.json'),
+      configPath: cfgPath,
+      providersLoader: () => SAMPLE_PROVIDERS,
+      codec: createMockCodec(),
+    })
+    await hybrid.start()
+    cleanups.push(() => hybrid.stop())
+
+    await httpRequest(`${hybrid.url}/v1internal:fetchAvailableModels`, { method: 'POST', body: {} })
+    await httpRequest(`${hybrid.url}/v1internal:retrieveUserQuotaSummary`, { method: 'POST', body: {} })
+
+    const st = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
+    const nq = st.json.nativeQuota
+
+    // groups[] ordered gemini first, 3p second; buckets ordered weekly before 5h
+    assert.equal(nq.groups.length, 2)
+    assert.equal(nq.groups[0].pool, 'gemini')
+    assert.equal(nq.groups[0].groupName, 'Gemini Models')
+    assert.equal(nq.groups[0].effectiveRemaining, 0.1137)
+    assert.deepEqual(nq.groups[0].buckets.map(b => b.bucketId), ['gemini-weekly', 'gemini-5h'])
+    assert.deepEqual(nq.groups[0].modelNames, ['Gemini Neon'])
+
+    assert.equal(nq.groups[1].pool, '3p')
+    assert.equal(nq.groups[1].groupName, 'Claude and GPT models')
+    assert.equal(nq.groups[1].effectiveRemaining, 0)
+    assert.deepEqual(nq.groups[1].buckets.map(b => b.bucketId), ['3p-weekly', '3p-5h'])
+    assert.deepEqual(nq.groups[1].modelNames, ['Claude Opus 5.5', 'Claude Sonnet 5.5'])
+
+    // Models & byModelId reconciled against active pool buckets
+    assert.equal(nq.byModelId['claude-opus-5-5-high'].remainingFraction, 0)
+    assert.equal(nq.byModelId['claude-opus-5-5-high'].bindingWindow, 'weekly')
+    assert.equal(nq.byModelId['claude-opus-5-5-high'].pool, '3p')
+    assert.equal(nq.byModelId['claude-opus-5-5-high'].resetTime, future4d)
+    assert.equal(nq.byModelId['gemini-4-neon-high'].remainingFraction, 0.1137)
+    assert.equal(nq.byModelId['gemini-4-neon-high'].bindingWindow, 'weekly')
+
+    const claudeOpus = nq.models.find(m => m.baseModelId === 'claude-opus-5-5')
+    assert.equal(claudeOpus.remainingFraction, 0)
+    assert.equal(claudeOpus.bindingWindow, 'weekly')
+
+    const lowIds = nq.lowQuotaModels.map(m => m.modelId)
+    assert.ok(lowIds.includes('claude-opus-5-5-high'))
+    assert.ok(lowIds.includes('claude-sonnet-5-5-high'))
+    assert.ok(lowIds.includes('gemini-4-neon-high'))
+
+    // Expired 0% weekly bucket must NOT falsely lock Claude
+    expiredMode = true
+    await httpRequest(`${hybrid.url}/v1internal:retrieveUserQuotaSummary`, { method: 'POST', body: {} })
+    const stExpired = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
+    assert.equal(stExpired.json.nativeQuota.byModelId['claude-opus-5-5-high'].remainingFraction, 1)
+    assert.ok(!stExpired.json.nativeQuota.lowQuotaModels.some(m => m.modelId === 'claude-opus-5-5-high'))
+  })
 })

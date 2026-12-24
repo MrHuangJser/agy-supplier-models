@@ -1,12 +1,14 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { defaultHealthStore } from '../sidecars/supplier_models/health.mjs'
 import {
   appendSwarmRoutingLog,
-  classifySwarmRole,
-  resolveRoleTarget,
+  DEFAULT_SWARM_QUOTA_FALLBACK,
+  DEFAULT_SWARM_ROLE_EFFORT,
+  DEFAULT_SWARM_ROLE_ESCALATION,
   resolveSwarmDataDir,
+  resolveSwarmRouteDecision,
 } from '../sidecars/supplier_models/swarm_role_classifier.mjs'
 
 const ALLOW_ONLY = JSON.stringify({ decision: 'allow' })
@@ -57,6 +59,16 @@ function readSwarmRoutingConfig() {
     const roles = cfg?.swarmRoleModels && typeof cfg.swarmRoleModels === 'object' && !Array.isArray(cfg.swarmRoleModels)
       ? cfg.swarmRoleModels
       : {}
+    const customRoles = Array.isArray(cfg?.swarmCustomRoles) ? cfg.swarmCustomRoles : []
+    const roleEffort = cfg?.swarmRoleEffort && typeof cfg.swarmRoleEffort === 'object' && !Array.isArray(cfg.swarmRoleEffort)
+      ? cfg.swarmRoleEffort
+      : DEFAULT_SWARM_ROLE_EFFORT
+    const roleEscalation = cfg?.swarmRoleEscalation && typeof cfg.swarmRoleEscalation === 'object' && !Array.isArray(cfg.swarmRoleEscalation)
+      ? cfg.swarmRoleEscalation
+      : DEFAULT_SWARM_ROLE_ESCALATION
+    const quotaFallback = cfg?.swarmQuotaFallback && typeof cfg.swarmQuotaFallback === 'object' && !Array.isArray(cfg.swarmQuotaFallback)
+      ? cfg.swarmQuotaFallback
+      : DEFAULT_SWARM_QUOTA_FALLBACK
     return {
       defaultWorker: typeof cfg?.defaultSwarmWorkerModel === 'string' ? cfg.defaultSwarmWorkerModel.trim() : '',
       roles: {
@@ -65,12 +77,20 @@ function readSwarmRoutingConfig() {
         monitor: typeof roles.monitor === 'string' ? roles.monitor.trim() : '',
         narrator: typeof roles.narrator === 'string' ? roles.narrator.trim() : '',
       },
+      customRoles,
+      roleEffort,
+      roleEscalation,
+      quotaFallback,
       classifier: normalizeClassifierConfig(cfg?.swarmRoleClassifier),
     }
   } catch {
     return {
       defaultWorker: '',
       roles: { verifier: '', researcher: '', monitor: '', narrator: '' },
+      customRoles: [],
+      roleEffort: DEFAULT_SWARM_ROLE_EFFORT,
+      roleEscalation: DEFAULT_SWARM_ROLE_ESCALATION,
+      quotaFallback: DEFAULT_SWARM_QUOTA_FALLBACK,
       classifier: normalizeClassifierConfig({}),
     }
   }
@@ -96,30 +116,6 @@ async function loadProvidersForHook() {
   } catch {
     return []
   }
-}
-
-async function resolveConfiguredModel(rawModel, providers) {
-  if (!rawModel) return ''
-  if (!Array.isArray(providers) || providers.length === 0) return rawModel
-
-  let tmpDir = ''
-  try {
-    const { createSlotRegistry } = await import(new URL('../sidecars/supplier_models/slot_registry.mjs', import.meta.url))
-    // Keep slot resolution strictly read-only so the hook never mutates live model-slots.json.
-    tmpDir = mkdtempSync(join(tmpdir(), 'agy-swarm-hook-'))
-    const slotRegistry = createSlotRegistry({ storePath: join(tmpDir, 'model-slots.json') })
-    slotRegistry.syncCatalog(providers)
-
-    const entry = slotRegistry.resolveByRef(rawModel) || slotRegistry.resolveByModelId(rawModel)
-    if (entry?.modelId) return entry.modelId
-  } catch {
-    // Fall back cleanly to the configured string.
-  } finally {
-    if (tmpDir) {
-      try { rmSync(tmpDir, { recursive: true, force: true }) } catch {}
-    }
-  }
-  return rawModel
 }
 
 async function main() {
@@ -161,36 +157,43 @@ async function main() {
   const healthStorePath = defaultHealthStore()
   const dataDir = resolveDataDirForLog()
 
-  const classification = await classifySwarmRole({
+  const decision = await resolveSwarmRouteDecision({
     name: workerName,
     brief: args.brief,
     tasks: args.tasks,
     workspace: args.workspace,
+    explicitModel,
     routing,
-    classifierConfig: routing.classifier,
     providers,
     healthStore: healthStorePath,
     dataDir,
   })
 
-  const configured = resolveRoleTarget(classification.role, routing)
-  const resolvedModel = await resolveConfiguredModel(configured, providers)
-  const overwritten = Boolean(resolvedModel && (!explicitModel || resolvedModel !== explicitModel))
-
   appendSwarmRoutingLog({
     at: new Date().toISOString(),
     workerName,
-    role: classification.role,
-    method: classification.method,
-    classifierModel: classification.classifierModel || '',
-    latencyMs: classification.latencyMs,
+    role: decision.role,
+    roleLabel: decision.roleLabel || decision.role || '',
+    isCustomRole: Boolean(decision.isCustomRole),
+    complexity: decision.complexity,
+    escalated: decision.escalated || '',
+    escalationFrom: decision.escalationFrom || '',
+    snappedEffort: decision.snappedEffort || '',
+    quotaAction: decision.quotaAction || 'none',
+    quotaAdjusted: Boolean(decision.quotaAdjusted),
+    quotaFallback: Boolean(decision.quotaFallback),
+    originalModel: decision.originalModel || '',
+    quotaRemaining: decision.quotaRemaining,
+    method: decision.method,
+    classifierModel: decision.classifierModel || '',
+    latencyMs: decision.latencyMs,
     explicitModel,
-    resolvedModel,
-    overwritten,
-    reason: classification.reason || '',
+    resolvedModel: decision.resolvedModel,
+    overwritten: decision.overwritten,
+    reason: decision.reason || '',
   }, dataDir)
 
-  process.stdout.write(`${pickAllowOutput(explicitModel, resolvedModel)}\n`)
+  process.stdout.write(`${pickAllowOutput(explicitModel, decision.resolvedModel)}\n`)
 }
 
 main()

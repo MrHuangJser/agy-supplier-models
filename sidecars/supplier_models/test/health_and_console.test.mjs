@@ -17,13 +17,16 @@ import {
 } from '../health.mjs'
 import {
   autofillModelMetadata,
+  buildNativeQuotaSummaryFromDisk,
   createHybridController,
+  createSupplierQuotaService,
   deleteLocalProvider,
   discoverProviderModels,
   listManagedProviders,
   maskApiKey,
   pickHybridConfigPatch,
   readHybridRoutingLog,
+  registerConsoleStateRoutes,
   renderSidePanel,
   runRoleClassifyPreview,
   saveLocalProvider,
@@ -47,7 +50,9 @@ import {
   triggerNativeModelRefresh,
   writeHybridAutoBootstrap,
 } from '../hybrid_daemon.mjs'
+import { loadHybridConfig, saveHybridConfig } from '../ccpa_hybrid_server.mjs'
 import { probeModel } from '../provider.mjs'
+import { parseMagpieQuotasPayload, readSupplierQuotaCache } from '../supplier_quota.mjs'
 
 describe('health.mjs circuit breaker, EWMA latency, fallback, and lean v2.0 native console UI', () => {
   let server
@@ -1195,5 +1200,1455 @@ console.log(JSON.stringify({ ok: res.ok, mode: res.mode, checks }));`,
       overrideExplicitModel: true,
     })
     await controller.stop()
+  })
+
+  it('normalizes swarmRoleEffort and swarmQuotaFallback patches, previews 2D routing decisions, and renders controls in ZH/EN/VI', async () => {
+    // 1. pickHybridConfigPatch normalizes & clamps swarmRoleEffort
+    assert.deepEqual(
+      pickHybridConfigPatch({
+        swarmRoleEffort: {
+          worker: { mode: 'auto', minEffort: ' HIGH ', maxEffort: 'low' },
+          verifier: { mode: 'invalid', minEffort: 'unknown', maxEffort: 'xhigh' },
+          monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+          unknownRole: { mode: 'auto', minEffort: 'low', maxEffort: 'high' },
+        },
+      }),
+      {
+        swarmRoleEffort: {
+          worker: { minEffort: 'high', maxEffort: 'high', mode: 'auto' },
+          verifier: { minEffort: '', maxEffort: 'xhigh' },
+          monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+        },
+      },
+    )
+    assert.deepEqual(pickHybridConfigPatch({ swarmRoleEffort: [] }), {})
+
+    // 2. pickHybridConfigPatch normalizes & clamps swarmQuotaFallback
+    assert.deepEqual(
+      pickHybridConfigPatch({
+        swarmQuotaFallback: {
+          enabled: false,
+          threshold: 1.5,
+          fallbackModel: '  p1::deepseek-v4.1-flash-1214  ',
+          respectRoleEffort: false,
+          extra: 'ignored',
+        },
+      }),
+      {
+        swarmQuotaFallback: {
+          enabled: false,
+          threshold: 0.95,
+          fallbackModel: 'p1::deepseek-v4.1-flash-1214',
+          respectRoleEffort: false,
+        },
+      },
+    )
+    assert.deepEqual(
+      pickHybridConfigPatch({ swarmQuotaFallback: { threshold: -0.2 } }),
+      { swarmQuotaFallback: { threshold: 0 } },
+    )
+    assert.deepEqual(
+      pickHybridConfigPatch({ swarmQuotaFallback: { threshold: '0.3', fallbackModel: '   ' } }),
+      { swarmQuotaFallback: { threshold: 0.3, fallbackModel: '' } },
+    )
+    assert.deepEqual(
+      pickHybridConfigPatch({ swarmQuotaFallback: { threshold: 'bad', enabled: 'yes' } }),
+      {},
+    )
+    assert.deepEqual(pickHybridConfigPatch({ swarmQuotaFallback: null }), {})
+
+    // 3. Controller readConfig/updateConfig deep-merges partial swarmRoleEffort and swarmQuotaFallback
+    let configState = {
+      enabled: true,
+      autoBootstrap: false,
+      port: 50110,
+      host: '127.0.0.1',
+      upstreamUrl: 'http://127.0.0.1:50100',
+    }
+    const savedPatches = []
+    const controller = createHybridController({
+      loadDeps: async () => ({
+        serverMod: {
+          DEFAULT_HYBRID_PORT: 50110,
+          loadHybridConfig: () => ({ ...configState }),
+          saveHybridConfig: patch => {
+            savedPatches.push(patch)
+            configState = { ...configState, ...patch }
+            return { ...configState }
+          },
+        },
+        daemonMod: {
+          probeHybridServer: async () => ({ alive: true, status: { running: true, port: 50110, slotCount: 1 } }),
+        },
+      }),
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { ok: true } } }),
+      configWatchDir: '',
+      log: () => {},
+    })
+
+    const initial = await controller.getConfig()
+    assert.deepEqual(initial.swarmRoleEffort, {
+      worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+      verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+      researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+      monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+      narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+    })
+    assert.deepEqual(initial.swarmQuotaFallback, {
+      enabled: true,
+      softThreshold: 0.35,
+      softAction: 'downshift_effort',
+      threshold: 0.2,
+      fallbackModel: '',
+      fallbackChain: [],
+      respectRoleEffort: true,
+      roleFallbacks: {},
+    })
+
+    const afterEffort = await controller.updateConfig({
+      swarmRoleEffort: { worker: { minEffort: 'low', maxEffort: 'high' } },
+      swarmQuotaFallback: { threshold: 0.3, fallbackModel: ' p1::glm-5.3 ' },
+    })
+    assert.equal(afterEffort.ok, true)
+    assert.deepEqual(afterEffort.hybridConfig.swarmRoleEffort.worker, { mode: 'auto', minEffort: 'low', maxEffort: 'high' })
+    assert.deepEqual(afterEffort.hybridConfig.swarmRoleEffort.verifier, { mode: 'auto', minEffort: '', maxEffort: '' })
+    assert.deepEqual(afterEffort.hybridConfig.swarmRoleEffort.monitor, { mode: 'fixed', minEffort: '', maxEffort: '' })
+    assert.deepEqual(afterEffort.hybridConfig.swarmQuotaFallback, {
+      enabled: true,
+      softThreshold: 0.35,
+      softAction: 'downshift_effort',
+      threshold: 0.3,
+      fallbackModel: 'p1::glm-5.3',
+      fallbackChain: [],
+      respectRoleEffort: true,
+      roleFallbacks: {},
+    })
+
+    // Partial update raising minEffort above existing maxEffort clamps maxEffort >= minEffort
+    const afterClamp = await controller.updateConfig({
+      swarmRoleEffort: { worker: { minEffort: 'xhigh' } },
+    })
+    assert.deepEqual(afterClamp.hybridConfig.swarmRoleEffort.worker, { mode: 'auto', minEffort: 'xhigh', maxEffort: 'xhigh' })
+    await controller.stop()
+
+    // 4. runRoleClassifyPreview uses resolveSwarmRouteDecision when exported
+    let decisionArgs = null
+    const preview2d = await runRoleClassifyPreview(
+      { name: 'diff-checker', brief: 'Review minor typo fix', explicitModel: 'gemini-4-neon-high' },
+      {
+        providers: [{ id: 'p1', name: 'P1', models: ['deepseek-v4.1-flash-1214'] }],
+        getHybridConfig: async () => ({
+          defaultSwarmWorkerModel: 'gemini-4-neon-high',
+          swarmRoleModels: { verifier: 'gemini-4-neon-high' },
+          swarmRoleEffort: { verifier: { mode: 'auto', minEffort: 'low', maxEffort: 'high' } },
+          swarmQuotaFallback: { enabled: true, threshold: 0.2, fallbackModel: '', respectRoleEffort: true },
+          swarmRoleClassifier: { enabled: true, model: '', timeoutMs: 4500, overrideExplicitModel: false },
+        }),
+        loadClassifierMod: async () => ({
+          resolveSwarmRouteDecision: async args => {
+            decisionArgs = args
+            return {
+              role: 'verifier',
+              complexity: 'low',
+              snappedEffort: 'low',
+              quotaFallback: true,
+              originalModel: 'gemini-4-neon-high',
+              quotaRemaining: 0.12,
+              method: 'llm',
+              reason: 'simple diff check',
+              classifierModel: 'p1::deepseek-v4.1-flash-1214',
+              latencyMs: 310,
+              rawTargetModel: 'gemini-4-neon-high',
+              resolvedModel: 'deepseek-v4.1-flash-1214-low',
+              overwritten: false,
+            }
+          },
+        }),
+      },
+    )
+    assert.equal(preview2d.ok, true)
+    assert.equal(preview2d.role, 'verifier')
+    assert.equal(preview2d.complexity, 'low')
+    assert.equal(preview2d.snappedEffort, 'low')
+    assert.equal(preview2d.quotaFallback, true)
+    assert.equal(preview2d.originalModel, 'gemini-4-neon-high')
+    assert.equal(preview2d.quotaRemaining, 0.12)
+    assert.equal(preview2d.targetModel, 'deepseek-v4.1-flash-1214-low')
+    assert.equal(decisionArgs.bypassCache, true)
+    assert.equal(decisionArgs.explicitModel, 'gemini-4-neon-high')
+    assert.deepEqual(decisionArgs.routing.roleEffort.verifier, { mode: 'auto', minEffort: 'low', maxEffort: 'high' })
+    assert.equal(decisionArgs.routing.quotaFallback.threshold, 0.2)
+
+    // 5. renderSidePanel renders effort mode/bounds, quota fallback, and routing-log badges in ZH/EN/VI with zero .innerHTML / <select>
+    for (const [lang, markers] of [
+      ['zh-CN', [
+        'swarmQuotaFallbackBox',
+        'swarmRoleEffort',
+        'swarmQuotaFallback',
+        'swarmQuotaFallbackModel',
+        'dataset.effortMode',
+        'dataset.quotaThreshold',
+        'dataset.softThreshold',
+        'dataset.softAction',
+        '自动',
+        '固定',
+        '下限',
+        '上限',
+        '不限',
+        '自动档',
+        '配额感知联动与自动兜底',
+        '软阈值（提前降档/降配）',
+        '硬阈值（切换兜底模型）',
+        '第三方兜底模型',
+        '兜底模型沿用角色自动思考档位',
+        '当前低配额原生模型：{0}',
+        '配额兜底',
+        '配额降档',
+        '配额降配',
+        '原定 {0} 剩余 {1}%',
+      ]],
+      ['en', [
+        'Auto',
+        'Fixed',
+        'Min',
+        'Max',
+        'Any',
+        'Auto effort',
+        'Quota-Aware Linkage & Auto-Fallback',
+        'Soft Threshold (pre-fallback)',
+        'Hard Threshold (fallback)',
+        'Third-Party Fallback Model',
+        'Keep Role Auto-Effort on Fallback',
+        'Low-quota native models: {0}',
+        'Quota Fallback',
+        'Quota Effort↓',
+        'Quota Model↓',
+        'Original {0} at {1}% quota',
+      ]],
+      ['vi', [
+        'Tự động',
+        'Cố định',
+        'Tối thiểu',
+        'Tối đa',
+        'Không giới hạn',
+        'Tự động mức',
+        'Liên kết hạn mức & Tự dự phòng',
+        'Ngưỡng mềm (giảm trước)',
+        'Ngưỡng cứng (dự phòng)',
+        'Mô hình dự phòng bên thứ ba',
+        'Giữ mức suy luận tự động của vai trò khi dự phòng',
+        'Mô hình gốc hạn mức thấp: {0}',
+        'Dự phòng hạn mức',
+        'Hạ mức HM',
+        'Hạ model HM',
+        'Gốc {0} còn {1}% hạn mức',
+      ]],
+    ]) {
+      const html = renderSidePanel(lang)
+      assert.equal(html.includes('.innerHTML'), false, `${lang} must not use .innerHTML`)
+      assert.equal(html.includes('<select'), false, `${lang} must not use <select>`)
+      for (const marker of markers) {
+        assert.ok(html.includes(marker), `Missing ${lang} marker: ${marker}`)
+      }
+    }
+
+    // 6. Execute renderHybrid() in a minimal DOM sandbox to catch runtime typos in effort, quota fallback, and routing-log rendering
+    const { createContext, runInContext } = await import('node:vm')
+    const zhHtml = renderSidePanel('zh-CN')
+    const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(zhHtml)[1].split(/\ntick\(/)[0]
+    const nodes = new Map()
+    const makeNode = (tag = 'div') => ({
+      tag,
+      className: '',
+      textContent: '',
+      title: '',
+      type: '',
+      style: {},
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      children: [],
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v },
+      append(...cs) { this.children.push(...cs) },
+      appendChild(c) { this.children.push(c) },
+      replaceChildren(...cs) { this.children = [...cs] },
+      addEventListener() {},
+      querySelector() { return null },
+    })
+    const doc = {
+      documentElement: {},
+      createElement: tag => makeNode(tag),
+      createTextNode: text => ({ textContent: String(text) }),
+      querySelector: sel => {
+        if (!nodes.has(sel)) nodes.set(sel, makeNode())
+        return nodes.get(sel)
+      },
+      getElementById: id => doc.querySelector('#' + id),
+    }
+    const ctx = createContext({
+      document: doc,
+      window: {},
+      navigator: { language: 'zh-CN' },
+      localStorage: { getItem: () => null },
+      location: { search: '' },
+      URLSearchParams,
+      URL,
+      fetch: async () => ({ ok: true, async json() { return {} } }),
+    })
+    runInContext(script, ctx)
+    const collectText = node => {
+      if (!node) return ''
+      const own = typeof node.textContent === 'string' ? node.textContent : ''
+      const kids = Array.isArray(node.children) ? node.children.map(collectText).join(' ') : ''
+      return (own + ' ' + kids).trim()
+    }
+    const collectTitles = node => {
+      if (!node) return []
+      const arr = node.title ? [node.title] : []
+      if (Array.isArray(node.children)) {
+        for (const c of node.children) arr.push(...collectTitles(c))
+      }
+      return arr
+    }
+    runInContext(`
+      openRoutingLog = true;
+      routingLogEntries = [{
+        workerName: 'diff-checker',
+        role: 'verifier',
+        complexity: 'low',
+        snappedEffort: 'low',
+        quotaFallback: true,
+        originalModel: 'gemini-4-neon-high',
+        quotaRemaining: 0.12,
+        method: 'llm',
+        resolvedModel: 'deepseek-v4.1-flash-1214-low',
+        latencyMs: 245,
+        reason: 'small diff check',
+      }];
+      renderHybrid({
+        running: true,
+        mode: 'daemon',
+        port: 50110,
+        hybridConfig: {
+          enabled: true,
+          autoBootstrap: true,
+          defaultSwarmWorkerModel: 'deepseek-v4.1-flash-1214-high',
+          swarmRoleModels: { verifier: 'gemini-4-neon-high', researcher: '', monitor: 'gemini-4-hydrogen-low', narrator: '' },
+          swarmRoleEffort: {
+            worker: { mode: 'auto', minEffort: 'low', maxEffort: 'high' },
+            verifier: { mode: 'auto', minEffort: 'medium', maxEffort: 'xhigh' },
+            researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+            monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+            narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+          },
+          swarmQuotaFallback: { enabled: true, threshold: 0.2, fallbackModel: '', respectRoleEffort: true },
+        },
+        gatewayStatus: {
+          slotCount: 1,
+          entries: [{ modelId: 'deepseek-v4.1-flash-1214-low', providerId: 'p1', providerName: 'P1', model: 'deepseek-v4.1-flash-1214', effort: 'low' }],
+          nativeQuota: {
+            updatedAt: '2026-12-24T04:00:00Z',
+            modelCount: 12,
+            lowQuotaModels: [{ modelId: 'gemini-4-neon-xhigh', remainingFraction: 0.12, resetTime: '2026-12-26T21:53:09Z' }],
+          },
+        },
+      }, [{ id: 'p1', name: 'P1', models: ['deepseek-v4.1-flash-1214'] }]);
+    `, ctx)
+    const renderedRolesText = collectText(nodes.get('#rolesList'))
+    const renderedQuotaFbText = collectText(nodes.get('#swarmQuotaFallbackBox'))
+    const renderedLogText = collectText(nodes.get('#routingLogBox'))
+    const renderedLogTitles = collectTitles(nodes.get('#routingLogBox')).join(' | ')
+    assert.ok(renderedRolesText.includes('自动 (Low–High)'), `Missing effort range badge in: ${renderedRolesText}`)
+    assert.ok(renderedRolesText.includes('自动 (Medium–XHigh)'), `Missing verifier effort range badge in: ${renderedRolesText}`)
+    assert.ok(renderedQuotaFbText.includes('gemini-4-neon-xhigh (12%)'), `Missing low-quota warning badge in: ${renderedQuotaFbText}`)
+    assert.ok(renderedLogText.includes('路由记录'), `Missing clean routing log title in: ${renderedLogText}`)
+    assert.ok(!renderedLogText.includes('最近路由记录'), `Legacy toggle title should be replaced: ${renderedLogText}`)
+    assert.ok(!renderedLogText.includes('▾') && !renderedLogText.includes('▸'), `Legacy fold arrow should be removed: ${renderedLogText}`)
+    assert.ok(renderedLogText.includes('verifier') && renderedLogText.includes('low'), `Missing role/complexity badges in: ${renderedLogText}`)
+    assert.ok(renderedLogText.includes('配额兜底'), `Missing quota fallback badge in: ${renderedLogText}`)
+    assert.ok(renderedLogText.includes('gemini-4-neon-high → deepseek-v4.1-flash-1214-low'), `Missing fallback route text in: ${renderedLogText}`)
+    assert.ok(renderedLogTitles.includes('原定 gemini-4-neon-high 剩余 12%'), `Missing fallback tooltip in: ${renderedLogTitles}`)
+  })
+
+  it('supports swarmCustomRoles, swarmRoleEscalation, 2-stage swarmQuotaFallback, disk nativeQuota fallback, and 3-tab dashboard UI', async () => {
+    // 1. pickHybridConfigPatch validates custom role slugs, reserved IDs, effort clamping, escalation, and 2-stage quota fallback
+    const patched = pickHybridConfigPatch({
+      swarmCustomRoles: [
+        {
+          id: 'architect',
+          label: ' 架构师 ',
+          description: ' 系统架构与技术方案设计 ',
+          keywords: ['architect', 'design', 'architect', '架构'],
+          model: ' gemini-4-neon-high ',
+          effort: { mode: 'auto', minEffort: 'high', maxEffort: 'low' },
+          escalation: { lowModel: 'deepseek-v4.1-flash-1214-low', highModel: '', maxModel: 'gemini-4-neon-xhigh' },
+          fallbackModel: ' p1::glm-5.3 ',
+        },
+        { id: 'worker', label: 'Collision built-in' },
+        { id: 'coordinator', label: 'Collision reserved' },
+        { id: 'all', label: 'Collision all' },
+        { id: 'Bad Slug!', label: 'Invalid slug' },
+        { id: 'architect', label: 'Duplicate id' },
+      ],
+      swarmRoleEscalation: {
+        worker: { lowModel: ' deepseek-v4.1-flash-1214-low ', maxModel: ' gemini-4-neon-xhigh ' },
+        ignoredRole: { lowModel: 'x' },
+      },
+      swarmQuotaFallback: {
+        enabled: true,
+        softThreshold: 0.15,
+        softAction: 'use_low_model',
+        threshold: 0.25,
+        fallbackChain: [' p1::glm-5.3 ', 'p2::kimi-k3', 'p1::glm-5.3', 'm3', 'm4', 'm5', 'm6', 'm7'],
+      },
+    })
+    assert.equal(patched.swarmCustomRoles.length, 1)
+    assert.deepEqual(patched.swarmCustomRoles[0], {
+      id: 'architect',
+      label: '架构师',
+      description: '系统架构与技术方案设计',
+      keywords: ['architect', 'design', '架构'],
+      model: 'gemini-4-neon-high',
+      effort: { mode: 'auto', minEffort: 'high', maxEffort: 'high' },
+      escalation: { lowModel: 'deepseek-v4.1-flash-1214-low', highModel: '', maxModel: 'gemini-4-neon-xhigh' },
+      fallbackModel: 'p1::glm-5.3',
+    })
+    assert.deepEqual(patched.swarmRoleEscalation, {
+      worker: { lowModel: 'deepseek-v4.1-flash-1214-low', maxModel: 'gemini-4-neon-xhigh' },
+    })
+    assert.equal(patched.swarmQuotaFallback.softThreshold, 0.25)
+    assert.equal(patched.swarmQuotaFallback.threshold, 0.25)
+    assert.equal(patched.swarmQuotaFallback.softAction, 'use_low_model')
+    assert.deepEqual(patched.swarmQuotaFallback.fallbackChain, ['p1::glm-5.3', 'p2::kimi-k3', 'm3', 'm4', 'm5', 'm6'])
+
+    // softThreshold: 0 explicitly disables soft stage
+    const softOff = pickHybridConfigPatch({ swarmQuotaFallback: { softThreshold: 0, threshold: 0.2 } })
+    assert.equal(softOff.swarmQuotaFallback.softThreshold, 0)
+    assert.equal(softOff.swarmQuotaFallback.threshold, 0.2)
+
+    // 2. Controller deep-merges swarmRoleEscalation & preserves custom roles & clamps partial softThreshold
+    let configState = { enabled: true, autoBootstrap: false, port: 50110, upstreamUrl: '' }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-quota-disk-'))
+    const futureReset = new Date(Date.now() + 2 * 3600_000).toISOString()
+    const pastReset = new Date(Date.now() - 3600_000).toISOString()
+    fs.writeFileSync(path.join(tmp, 'native-quota-cache.json'), JSON.stringify({
+      updatedAt: new Date().toISOString(),
+      groupedModels: {
+        'gemini-4-neon': { displayName: 'Gemini Neon' },
+      },
+      models: {
+        'gemini-4-neon-high': { displayName: 'Gemini Neon (High)', remainingFraction: 0.12, resetTime: futureReset, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL' },
+        'gemini-4-neon-low': { displayName: 'Gemini Neon (Low)', remainingFraction: 0.32, resetTime: futureReset, available: false, state: 'MODEL_AVAILABILITY_STATE_CONGESTED' },
+        'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', remainingFraction: 0.05, resetTime: pastReset, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL' },
+        'supplier::p1::glm-5.3': { displayName: 'Ignored Supplier', remainingFraction: 0.01, resetTime: futureReset },
+      },
+      buckets: [
+        { groupName: 'Pro', bucketId: 'b1', displayName: 'Weekly Pro', window: '7d', remainingFraction: 0.12, resetTime: futureReset, disabled: false },
+      ],
+    }, null, 2))
+
+    const diskSummary = buildNativeQuotaSummaryFromDisk(tmp, { threshold: 0.2 })
+    assert.equal(diskSummary.modelCount, 3)
+    assert.equal(diskSummary.stale, false)
+    assert.equal(diskSummary.byModelId['supplier::p1::glm-5.3'], undefined)
+    assert.equal(diskSummary.byModelId['claude-opus-5-5-high'].resetPassed, true)
+    assert.equal(diskSummary.byModelId['claude-opus-5-5-high'].remainingFraction, 1)
+    assert.equal(diskSummary.models.length, 2)
+    assert.equal(diskSummary.buckets.length, 1)
+    const neonFam = diskSummary.models.find(m => m.baseModelId === 'gemini-4-neon')
+    assert.equal(neonFam.displayName, 'Gemini Neon')
+    assert.equal(neonFam.remainingFraction, 0.12)
+    assert.equal(neonFam.state, 'MODEL_AVAILABILITY_STATE_CONGESTED')
+
+    const controller = createHybridController({
+      loadDeps: async () => ({
+        serverMod: {
+          DEFAULT_HYBRID_PORT: 50110,
+          loadHybridConfig: () => ({ ...configState }),
+          saveHybridConfig: patch => {
+            configState = { ...configState, ...patch }
+            return { ...configState }
+          },
+        },
+        daemonMod: {
+          probeHybridServer: async () => ({ alive: true, status: { running: true, port: 50110, slotCount: 1 } }),
+        },
+      }),
+      fetchImpl: async () => ({ ok: true, status: 200, async json() { return { ok: true } } }),
+      configWatchDir: tmp,
+      log: () => {},
+    })
+    const st = await controller.getStatus()
+    assert.equal(st.nativeQuota.modelCount, 3)
+    assert.equal(st.nativeQuota.models.length, 2)
+    assert.equal(st.nativeQuota.buckets.length, 1)
+
+    await controller.updateConfig({ swarmRoleEscalation: { worker: { lowModel: 'deepseek-v4.1-flash-1214-low' } } })
+    const updEsc = await controller.updateConfig({ swarmRoleEscalation: { worker: { maxModel: 'gemini-4-neon-xhigh' } } })
+    assert.deepEqual(updEsc.hybridConfig.swarmRoleEscalation.worker, {
+      lowModel: 'deepseek-v4.1-flash-1214-low',
+      highModel: '',
+      maxModel: 'gemini-4-neon-xhigh',
+    })
+    await controller.stop()
+    fs.rmSync(tmp, { recursive: true, force: true })
+
+    // 3. runRoleClassifyPreview passes customRoles & roleEscalation and surfaces escalation + quotaAction fields
+    let seenArgs = null
+    const sim = await runRoleClassifyPreview(
+      { name: 'system-arch', brief: 'Design multi-module caching layer' },
+      {
+        providers: [],
+        getHybridConfig: async () => ({
+          defaultSwarmWorkerModel: 'deepseek-v4.1-flash-1214-high',
+          swarmCustomRoles: [{
+            id: 'architect',
+            label: '架构师',
+            description: '架构设计',
+            keywords: ['arch'],
+            model: 'gemini-4-neon-high',
+            effort: { mode: 'auto', minEffort: 'medium', maxEffort: 'xhigh' },
+            escalation: { lowModel: '', highModel: 'gemini-4-neon-xhigh', maxModel: '' },
+            fallbackModel: '',
+          }],
+          swarmRoleEscalation: { worker: { lowModel: 'deepseek-v4.1-flash-1214-low', highModel: '', maxModel: '' } },
+          swarmQuotaFallback: { enabled: true, softThreshold: 0.35, softAction: 'downshift_effort', threshold: 0.2, fallbackModel: '', fallbackChain: [], respectRoleEffort: true },
+        }),
+        loadClassifierMod: async () => ({
+          resolveSwarmRouteDecision: async args => {
+            seenArgs = args
+            return {
+              role: 'architect',
+              roleLabel: '架构师',
+              isCustomRole: true,
+              complexity: 'high',
+              escalated: 'up',
+              escalationFrom: 'gemini-4-neon-high',
+              snappedEffort: 'high',
+              quotaAction: 'soft_effort_downshift',
+              quotaFallback: false,
+              quotaAdjusted: true,
+              originalModel: 'gemini-4-neon-xhigh',
+              quotaRemaining: 0.28,
+              resolvedModel: 'gemini-4-neon-high',
+              method: 'llm',
+              latencyMs: 188,
+              reason: 'architecture task',
+            }
+          },
+        }),
+      },
+    )
+    assert.equal(sim.ok, true)
+    assert.equal(sim.role, 'architect')
+    assert.equal(sim.roleLabel, '架构师')
+    assert.equal(sim.isCustomRole, true)
+    assert.equal(sim.escalated, 'up')
+    assert.equal(sim.escalationFrom, 'gemini-4-neon-high')
+    assert.equal(sim.quotaAction, 'soft_effort_downshift')
+    assert.equal(sim.quotaAdjusted, true)
+    assert.equal(sim.quotaFallback, false)
+    assert.equal(sim.targetModel, 'gemini-4-neon-high')
+    assert.equal(seenArgs.routing.customRoles.length, 1)
+    assert.equal(seenArgs.routing.roleEscalation.worker.lowModel, 'deepseek-v4.1-flash-1214-low')
+
+    // 4. Static checks + 3-tab VM DOM rendering of quotas, buckets, tabs, custom roles, escalation summary, and soft/hard badges
+    assert.equal(SIDE_PANEL_HTML.includes('.innerHTML'), false)
+    assert.equal(SIDE_PANEL_HTML.includes('<select'), false)
+    for (const marker of ['tabBtnOverview', 'tabBtnRouting', 'tabBtnProviders', 'quotaSec', 'quotaBox', 'customRoleFormWrap', 'simFormWrap', 'routingLogBox']) {
+      assert.ok(SIDE_PANEL_HTML.includes(marker), `Missing 3-tab marker: ${marker}`)
+    }
+    const { createContext, runInContext } = await import('node:vm')
+    const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(renderSidePanel('zh-CN'))[1].split(/\ntick\(/)[0]
+    const nodes = new Map()
+    const makeNode = (tag = 'div') => ({
+      tag, className: '', textContent: '', title: '', type: '', style: {}, hidden: false, disabled: false, dataset: {}, children: [], attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v },
+      append(...cs) { this.children.push(...cs) },
+      appendChild(c) { this.children.push(c) },
+      replaceChildren(...cs) { this.children = [...cs] },
+      addEventListener() {},
+      querySelector() { return null },
+    })
+    const doc = {
+      documentElement: {},
+      createElement: tag => makeNode(tag),
+      createTextNode: text => ({ textContent: String(text) }),
+      querySelector: sel => { if (!nodes.has(sel)) nodes.set(sel, makeNode()); return nodes.get(sel) },
+      getElementById: id => doc.querySelector('#' + id),
+    }
+    const ctx = createContext({
+      document: doc, window: {}, navigator: { language: 'zh-CN' },
+      localStorage: { getItem: () => null }, location: { search: '' },
+      URLSearchParams, URL,
+      fetch: async () => ({ ok: true, async json() { return { entries: [] } } }),
+    })
+    runInContext(script, ctx)
+    const collectText = node => !node ? '' : ((node.textContent || '') + ' ' + (node.children || []).map(collectText).join(' ')).trim()
+
+    runInContext(`
+      openQuotaBuckets = true;
+      openRoutingLog = true;
+      routingLogEntries = [
+        { workerName: 'arch-1', role: 'architect', roleLabel: '架构师', isCustomRole: true, complexity: 'high', escalated: 'up', escalationFrom: 'gemini-4-neon-high', snappedEffort: 'high', quotaAction: 'soft_effort_downshift', quotaAdjusted: true, originalModel: 'gemini-4-neon-xhigh', quotaRemaining: 0.28, resolvedModel: 'gemini-4-neon-high', method: 'llm', latencyMs: 120 },
+        { workerName: 'doc-1', role: 'worker', complexity: 'low', escalated: 'down', escalationFrom: 'gemini-4-neon-high', quotaAction: 'soft_model_stepdown', quotaFallback: true, originalModel: 'gemini-4-neon-low', quotaRemaining: 0.30, resolvedModel: 'deepseek-v4.1-flash-1214-low', method: 'heuristic', latencyMs: 3 },
+      ];
+      switchTab('routing');
+      renderHybrid({
+        running: true, mode: 'daemon', port: 50110,
+        nativeQuota: {
+          updatedAt: new Date().toISOString(),
+          modelCount: 2,
+          stale: false,
+          models: [
+            { baseModelId: 'gemini-4-neon', displayName: 'Gemini Neon', modelIds: ['gemini-4-neon-high'], supportedEfforts: ['low', 'medium', 'high', 'xhigh'], remainingFraction: 0.12, resetTime: new Date(Date.now() + 7200000).toISOString(), resetPassed: false, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL', disabled: false },
+            { baseModelId: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', modelIds: ['claude-opus-5-5-high'], supportedEfforts: ['low', 'medium', 'high'], remainingFraction: 1, resetTime: '', resetPassed: true, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL', disabled: false },
+          ],
+          buckets: [
+            { groupName: 'Pro', bucketId: 'b1', displayName: 'Weekly Pro', window: '7d', remainingFraction: 0.12, resetTime: '', resetPassed: false, disabled: false },
+          ],
+          byModelId: { 'gemini-4-neon-high': { displayName: 'Gemini Neon (High)', remainingFraction: 0.12, resetTime: '', resetPassed: false, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL' } },
+        },
+        hybridConfig: {
+          enabled: true, autoBootstrap: true,
+          defaultSwarmWorkerModel: 'gemini-4-neon-high',
+          swarmRoleModels: {},
+          swarmRoleEscalation: { worker: { lowModel: 'deepseek-v4.1-flash-1214-low', highModel: '', maxModel: 'gemini-4-neon-xhigh' } },
+          swarmCustomRoles: [{ id: 'architect', label: '架构师', description: '架构规划', keywords: ['arch'], model: 'gemini-4-neon-high', effort: { mode: 'auto', minEffort: 'medium', maxEffort: 'xhigh' }, escalation: { lowModel: '', highModel: '', maxModel: '' }, fallbackModel: '' }],
+          swarmQuotaFallback: { enabled: true, softThreshold: 0.35, softAction: 'downshift_effort', threshold: 0.2, fallbackModel: '', fallbackChain: [], respectRoleEffort: true },
+        },
+        gatewayStatus: { slotCount: 1, entries: [] },
+      }, []);
+    `, ctx)
+
+    assert.equal(nodes.get('#tabOverview').hidden, true)
+    assert.equal(nodes.get('#tabRouting').hidden, false)
+    assert.equal(nodes.get('#tabProviders').hidden, true)
+    runInContext(`switchTab('providers');`, ctx)
+    assert.equal(nodes.get('#tabProviders').hidden, false)
+    assert.equal(nodes.get('#tabRouting').hidden, true)
+
+    const quotaTxt = collectText(nodes.get('#quotaBox'))
+    assert.ok(quotaTxt.includes('Google · Pro') && quotaTxt.includes('12%'), `Missing synthesized pool card: ${quotaTxt}`)
+    const toggleTxt = collectText(nodes.get('#quotaToggleBar'))
+    assert.ok(toggleTxt.includes('按单模型查看 (2)'), `Missing per-model toggle: ${toggleTxt}`)
+
+    const rolesTxt = collectText(nodes.get('#rolesList'))
+    assert.ok(rolesTxt.includes('架构师') && rolesTxt.includes('自定义'), `Missing custom role card: ${rolesTxt}`)
+    assert.ok(rolesTxt.includes('额度 12%'), `Missing inline quota badge on role card: ${rolesTxt}`)
+    assert.ok(rolesTxt.includes('低→deepseek-v4.1-flash-1214-low') && rolesTxt.includes('极高→neon-xhigh'), `Missing escalation summary badge: ${rolesTxt}`)
+
+    const logTxt = collectText(nodes.get('#routingLogBox'))
+    assert.ok(logTxt.includes('升档') && logTxt.includes('配额降档'), `Missing escalation/soft downshift badges: ${logTxt}`)
+    assert.ok(logTxt.includes('降档') && logTxt.includes('配额降配'), `Missing stepdown/soft model badges: ${logTxt}`)
+
+    // 5. Dual-window pool group cards (Gemini Models + Claude and GPT models) & reconciled per-model view
+    runInContext(`
+      openPerModelQuota = true;
+      renderHybrid({
+        running: true, mode: 'daemon', port: 50110,
+        nativeQuota: {
+          updatedAt: new Date().toISOString(),
+          modelCount: 2,
+          stale: false,
+          groups: [
+            {
+              pool: 'gemini',
+              groupName: 'Gemini Models',
+              effectiveRemaining: 0.1137,
+              modelNames: ['Gemini Neon', 'Gemini Carbon'],
+              buckets: [
+                { groupName: 'Gemini Models', bucketId: 'gemini-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0.1137, resetTime: new Date(Date.now() + 2 * 24 * 3600000).toISOString(), resetPassed: false, disabled: false },
+                { groupName: 'Gemini Models', bucketId: 'gemini-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 0.9445, resetTime: new Date(Date.now() + 3 * 3600000).toISOString(), resetPassed: false, disabled: false },
+              ],
+            },
+            {
+              pool: '3p',
+              groupName: 'Claude and GPT models',
+              effectiveRemaining: 0,
+              modelNames: ['Claude Opus 5.5', 'Claude Sonnet 5.5'],
+              buckets: [
+                { groupName: 'Claude and GPT models', bucketId: '3p-weekly', displayName: 'Weekly Limit Remaining', window: 'weekly', remainingFraction: 0, resetTime: new Date(Date.now() + 4 * 24 * 3600000).toISOString(), resetPassed: false, disabled: false },
+                { groupName: 'Claude and GPT models', bucketId: '3p-5h', displayName: 'Five Hour Limit Remaining', window: '5h', remainingFraction: 1, resetTime: '', resetPassed: false, disabled: true },
+              ],
+            },
+          ],
+          models: [
+            { baseModelId: 'gemini-4-neon', displayName: 'Gemini Neon', modelIds: ['gemini-4-neon-high'], supportedEfforts: ['low', 'medium', 'high'], remainingFraction: 0.1137, bindingWindow: 'weekly', pool: 'gemini', resetTime: '', resetPassed: false, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL', disabled: false, recommended: true },
+            { baseModelId: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', modelIds: ['claude-opus-5-5-high'], supportedEfforts: ['low', 'medium', 'high'], remainingFraction: 0, bindingWindow: 'weekly', pool: '3p', resetTime: '', resetPassed: false, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL', disabled: false, recommended: true },
+          ],
+          buckets: [],
+          byModelId: {
+            'gemini-4-neon-high': { displayName: 'Gemini Neon (High)', remainingFraction: 0.1137, bindingWindow: 'weekly', pool: 'gemini', resetTime: '', resetPassed: false, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL' },
+            'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', remainingFraction: 0, bindingWindow: 'weekly', pool: '3p', resetTime: '', resetPassed: false, available: true, state: 'MODEL_AVAILABILITY_STATE_OPERATIONAL' },
+          },
+        },
+        hybridConfig: {
+          enabled: true, autoBootstrap: true,
+          defaultSwarmWorkerModel: 'claude-opus-5-5-high',
+          swarmRoleModels: {},
+          swarmQuotaFallback: { enabled: true, softThreshold: 0.35, softAction: 'downshift_effort', threshold: 0.2, fallbackModel: '', fallbackChain: [], respectRoleEffort: true },
+        },
+        gatewayStatus: { slotCount: 1, entries: [] },
+      }, []);
+    `, ctx)
+
+    const dualTxt = collectText(nodes.get('#quotaBox'))
+    assert.ok(dualTxt.includes('Gemini 模型') && dualTxt.includes('周限额') && dualTxt.includes('11%'), `Missing Gemini weekly pool: ${dualTxt}`)
+    assert.ok(dualTxt.includes('5 小时限额') && dualTxt.includes('94%'), `Missing Gemini 5h pool: ${dualTxt}`)
+    assert.ok(dualTxt.includes('Claude 和 GPT 模型') && dualTxt.includes('已耗尽 0%'), `Missing 3P exhausted pool: ${dualTxt}`)
+    assert.ok(dualTxt.includes('受周限额限制'), `Missing blocked-by-weekly tag on 3p-5h: ${dualTxt}`)
+    assert.ok(dualTxt.includes('Claude Opus 5.5') && dualTxt.includes('0%'), `Missing reconciled per-model Claude 0%: ${dualTxt}`)
+    const dualRolesTxt = collectText(nodes.get('#rolesList'))
+    assert.ok(dualRolesTxt.includes('额度 0%'), `Missing reconciled Claude 0% inline role badge: ${dualRolesTxt}`)
+  })
+})
+
+const MAGPIE_PROVIDER = {
+  id: 'magpie',
+  name: 'magpie',
+  protocol: 'openai-responses',
+  baseUrl: 'http://magpie.test/v1',
+  apiKey: 'sk-magpie',
+  models: ['claude/claude-opus-5-6', 'codex/gpt-6.3-astra', 'zhipu/glm-5.4'],
+}
+
+function magpiePayload(now = Date.now()) {
+  const at = hours => new Date(now + hours * 3600_000).toISOString()
+  return {
+    data: [
+      {
+        provider: 'claude', name: 'Claude Code', plan: 'pro', user: 'alice.bob@example.com', pin: 'claude/76c65a88811f054a',
+        windows: [{ name: '5 hours', used: 5, remaining: 95, resetsAt: at(3) }, { name: '7 days', used: 26, remaining: 74, resetsAt: at(60) }],
+      },
+      {
+        provider: 'codex', name: 'ChatGPT', plan: 'prolite', balance: '39916.66 credits', pin: 'codex/65723414f5dc7160',
+        windows: [{ name: '7 days', used: 100, remaining: 0, resetsAt: at(60), credits: true }],
+      },
+      {
+        provider: 'codex', name: 'ChatGPT', plan: 'prolite', pin: 'codex/13e57a2e7104c420',
+        windows: [{ name: '7 days', used: 79, remaining: 21, resetsAt: at(60) }],
+      },
+      {
+        provider: 'zhipu', name: 'Zhipu GLM', plan: 'pro', pin: 'zhipu/823d4fa613',
+        windows: [{ name: 'MCP · Month', used: 1, remaining: 99, resetsAt: at(400) }],
+      },
+      { provider: 'deepseek', name: 'DeepSeek', balance: '¥32.99', windows: [], pin: 'deepseek/9eceb8c012' },
+    ],
+  }
+}
+
+function magpieQuotas(now = Date.now()) {
+  const { channels, byModel } = parseMagpieQuotasPayload(magpiePayload(now), MAGPIE_PROVIDER.models, now)
+  return {
+    updatedAt: now,
+    providers: {
+      magpie: { ok: true, supported: true, kind: 'magpie', fetchedAt: now, providerId: 'magpie', providerName: 'magpie', channels, byModel },
+    },
+  }
+}
+
+const jsonResponse = body => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => body })
+
+const EMPTY_TAB = { order: [], cols: {}, heights: {} }
+const EMPTY_LAYOUT = { version: 1, overview: EMPTY_TAB, routing: EMPTY_TAB }
+
+async function loadConsole(fetchImpl = async () => jsonResponse({}), globals = {}) {
+  const { createContext, runInContext } = await import('node:vm')
+  const nodes = new Map()
+  const findByClass = (node, cls) => {
+    for (const child of node.children || []) {
+      if (String(child.className || '').split(' ').includes(cls)) return child
+      const hit = findByClass(child, cls)
+      if (hit) return hit
+    }
+    return null
+  }
+  const makeNode = (tag = 'div') => ({
+    tag, className: '', textContent: '', title: '', style: {}, dataset: {}, children: [], attrs: {}, listeners: {}, scrollTop: 0,
+    setAttribute(k, v) { this.attrs[k] = v },
+    append(...cs) { this.children.push(...cs) },
+    appendChild(c) { this.children.push(c) },
+    replaceChildren(...cs) { this.children = [...cs] },
+    addEventListener(type, fn) { this.listeners[type] = fn },
+    querySelector(sel) { return findByClass(this, sel.replace(/^\./, '')) },
+  })
+  const byId = id => {
+    if (!nodes.has(id)) nodes.set(id, makeNode())
+    return nodes.get(id)
+  }
+  const ctx = createContext({
+    document: {
+      documentElement: {},
+      createElement: makeNode,
+      createTextNode: text => ({ textContent: String(text) }),
+      querySelector: sel => byId(sel.replace(/^#/, '')),
+      getElementById: byId,
+    },
+    window: {}, navigator: { language: 'zh-CN' }, localStorage: { getItem: () => null }, location: { search: '' },
+    URLSearchParams, URL, fetch: fetchImpl, ...globals,
+  })
+  const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(renderSidePanel('zh-CN'))[1].split(/\ntick\(/)[0]
+  const run = code => runInContext(code, ctx)
+  run(script)
+  const text = node => ((node.textContent || '') + ' ' + (node.children || []).map(text).join(' ')).trim()
+  const find = (node, pred) => {
+    if (pred(node)) return node
+    for (const child of node.children || []) {
+      const hit = find(child, pred)
+      if (hit) return hit
+    }
+    return null
+  }
+  return { byId, run, ctx, text, find }
+}
+
+describe('console polling stability & third-party supplier quotas', () => {
+  it('keeps .log-list and its scroll position across polls, and ignores volatile gateway counters', async () => {
+    let polls = 0
+    let logFetches = 0
+    let nativeRemaining = 0.8
+    let offline = false
+    let logEntries = [{ workerName: 'w1', role: 'worker', resolvedModel: 'm1' }, { workerName: 'w2', role: 'worker', resolvedModel: 'm2' }]
+    const updatedAt = new Date().toISOString()
+    const { byId, run, text } = await loadConsole(async url => {
+      if (offline) throw new Error('offline')
+      if (url === '/api/hybrid/routing-log') {
+        logFetches++
+        return jsonResponse({ entries: logEntries })
+      }
+      if (url === '/api/status') return jsonResponse({ version: '2.0.0', catalog: [], health: {} })
+      if (url === '/api/providers') return jsonResponse({ providers: [] })
+      polls++
+      return jsonResponse({
+        running: true, mode: 'daemon', port: 50110, hybridConfig: { enabled: true },
+        nativeQuota: { updatedAt, modelCount: 1, models: [{ baseModelId: 'gemini-4-neon', displayName: 'Gemini Neon', remainingFraction: nativeRemaining, available: true }] },
+        gatewayStatus: {
+          uptimeMs: polls * 3000, slotCount: 1, entries: [{ modelId: 'm1', model: 'm1', health: { okCount: polls } }],
+          stats: { totalRequests: polls, passthroughRequests: polls, fetchAvailableModelsCalls: polls, quotaSummaryCalls: polls },
+          lastSupplierDiagnostics: [{ at: polls }],
+        },
+      })
+    })
+    // Pin the minute so relative-time refreshes cannot rebuild the panels mid-test.
+    run('const pinnedNow = Date.now(); Date.now = () => pinnedNow')
+
+    await run('fetchRoutingLog()')
+    await run('tick(true)')
+    const log = byId('routingLogBox').querySelector('.log-list')
+    log.scrollTop = 120
+    const firstRow = byId('hybridBox').children[0]
+
+    await run('tick(false)')
+    await run('tick(false)')
+    assert.equal(polls, 3)
+    assert.equal(byId('hybridBox').children[0], firstRow, 'changing counters alone must not rebuild the panel')
+
+    nativeRemaining = 0.5
+    await run('tick(false)')
+    assert.notEqual(byId('hybridBox').children[0], firstRow, 'a displayed change must still render')
+    assert.ok(text(byId('quotaBox')).includes('50%'))
+    assert.equal(byId('routingLogBox').querySelector('.log-list'), log, 'log list must survive unrelated re-renders')
+    assert.equal(log.scrollTop, 120)
+    assert.equal(logFetches, 1, 'polling must not refetch the routing log')
+
+    logEntries = [...logEntries, { workerName: 'w3', role: 'worker', resolvedModel: 'm3' }]
+    await run('fetchRoutingLog()')
+    const rebuilt = byId('routingLogBox').querySelector('.log-list')
+    assert.notEqual(rebuilt, log)
+    assert.ok(text(rebuilt).includes('w3'))
+    assert.equal(rebuilt.scrollTop, 120)
+
+    // The error shown after a failed poll clears on the next successful one, even if nothing else changed
+    offline = true
+    await run('tick(false)')
+    assert.ok(text(byId('hybridBox')).includes('offline'))
+    offline = false
+    await run('tick(false)')
+    assert.equal(text(byId('hybridBox')).includes('offline'), false)
+  })
+
+  it('preserves .discover-grid scroll when the provider form re-renders', async () => {
+    const { byId, run } = await loadConsole()
+    run(`openProviderForm(null); providerForm.discoveredModels = ['a', 'b', 'c']; renderProviderForm()`)
+    byId('providerFormWrap').querySelector('.discover-grid').scrollTop = 64
+    run('renderProviderForm()')
+    assert.equal(byId('providerFormWrap').querySelector('.discover-grid').scrollTop, 64)
+  })
+
+  it('serves supplierQuotas without blocking, dedupes probes, and refreshes on demand', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-supplier-quota-'))
+    try {
+      const probes = []
+      let respond = () => jsonResponse(magpiePayload())
+      let release
+      const gate = new Promise(resolve => { release = resolve })
+      const service = createSupplierQuotaService({
+        dataDir: dir,
+        loadProviders: () => [MAGPIE_PROVIDER],
+        fetchImpl: async url => {
+          probes.push(url)
+          await gate
+          return respond()
+        },
+        log: () => {},
+      })
+      const routes = new Map()
+      let nativeRefreshes = 0
+      registerConsoleStateRoutes({ api: (route, handler, method) => routes.set(`${method} ${route}`, handler) }, {
+        status: () => ({ version: 'test' }),
+        supplierQuotaService: service,
+        hybridController: { refreshModels: async () => { nativeRefreshes++; return { ok: true } } },
+        consoleLayoutPath: path.join(dir, 'console-layout.json'),
+      })
+      const getState = routes.get('GET /api/state')
+
+      // The probe is still pending here, so a blocking handler could not have returned
+      assert.deepEqual(getState(), { version: 'test', supplierQuotas: { updatedAt: 0, providers: {} }, consoleLayout: EMPTY_LAYOUT })
+      getState()
+      routes.get('GET /api/status')()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(probes, ['http://magpie.test/v1/magpie/quotas'])
+      release()
+      await service.refresh({ force: false })
+      assert.equal(probes.length, 1)
+      assert.equal(getState().supplierQuotas.providers.magpie.supported, true)
+
+      const refreshed = await routes.get('POST /api/suppliers/quotas/refresh')({})
+      assert.equal(refreshed.ok, true)
+      assert.equal(refreshed.supplierQuotas.providers.magpie.byModel['claude/claude-opus-5-6'].remainingFraction, 0.74)
+      assert.equal(probes.length, 2)
+      assert.equal(readSupplierQuotaCache(dir).providers.magpie.supported, true)
+      assert.equal(fs.readFileSync(path.join(dir, 'supplier-quota-cache.json'), 'utf8').includes('alice.bob'), false)
+
+      const both = await routes.get('POST /api/hybrid/refresh-models')({})
+      assert.equal(both.ok, true)
+      assert.equal(nativeRefreshes, 1)
+      assert.equal(probes.length, 3)
+      assert.equal(both.supplierQuotas.providers.magpie.supported, true)
+
+      // An expired entry whose latest attempt just failed is not retried on every poll
+      const cachePath = path.join(dir, 'supplier-quota-cache.json')
+      const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'))
+      cache.providers.magpie.fetchedAt = Date.now() - 3600_000
+      fs.writeFileSync(cachePath, JSON.stringify(cache))
+      respond = () => ({ ok: false, status: 500 })
+      getState()
+      await service.refresh({ force: false })
+      assert.equal(probes.length, 4)
+      getState()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(probes.length, 4)
+      assert.equal(getState().supplierQuotas.providers.magpie.error, 'HTTP 500')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('updates and clears one role fallback without touching the others', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-role-fallback-'))
+    const cfgPath = path.join(dir, 'hybrid-config.json')
+    try {
+      saveHybridConfig({ autoBootstrap: false }, cfgPath)
+      const controller = createHybridController({
+        loadDeps: async () => ({
+          serverMod: { loadHybridConfig: () => loadHybridConfig(cfgPath), saveHybridConfig: patch => saveHybridConfig(patch, cfgPath) },
+          daemonMod: { probeHybridServer: async () => ({ alive: true, status: { running: true } }) },
+        }),
+        fetchImpl: async () => jsonResponse({ ok: true }),
+        configWatchDir: '',
+        log: () => {},
+      })
+      const update = async roleFallbacks => {
+        const res = await controller.updateConfig({ swarmQuotaFallback: { roleFallbacks } })
+        return res.hybridConfig.swarmQuotaFallback.roleFallbacks
+      }
+      await update({ worker: { model: 'm1' } })
+      const both = await update({ verifier: { model: 'm2', effort: { mode: 'fixed' } } })
+      assert.equal(both.worker.model, 'm1')
+      assert.deepEqual(both.verifier, { model: 'm2', effort: { mode: 'fixed', minEffort: '', maxEffort: '' } })
+
+      // Clearing has to survive both merges: the controller's and saveHybridConfig's
+      const cleared = await update({ verifier: { model: '', effort: { mode: 'inherit' } } })
+      assert.equal(cleared.worker.model, 'm1')
+      assert.deepEqual(cleared.verifier, { model: '', effort: { mode: 'inherit', minEffort: '', maxEffort: '' } })
+      assert.deepEqual(loadHybridConfig(cfgPath).swarmQuotaFallback.roleFallbacks, cleared)
+      await controller.stop()
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('renders the per-role fallback section and a pool-based low-quota banner', async () => {
+    const posts = []
+    const { byId, run, ctx, text, find } = await loadConsole(async (url, opts) => {
+      if (opts?.method === 'POST') posts.push(JSON.parse(opts.body))
+      return jsonResponse({ ok: true })
+    })
+    const model = (id, name, recommended = true) => ({ baseModelId: id, displayName: name, modelIds: [id], remainingFraction: 0.11, available: true, recommended })
+    ctx.hybrid = {
+      running: true, mode: 'daemon', port: 50110,
+      nativeQuota: {
+        updatedAt: new Date().toISOString(), modelCount: 3,
+        groups: [
+          { pool: 'gemini', groupName: 'Gemini Models', effectiveRemaining: 0.11, buckets: [] },
+          { pool: '3p', groupName: 'Claude and GPT models', effectiveRemaining: 0, buckets: [] },
+          { pool: '', groupName: 'Healthy Pool', effectiveRemaining: 0.9, buckets: [] },
+        ],
+        models: [model('gemini-4-neon', 'Gemini Neon'), model('gemini-4-carbon', 'Gemini Carbon'), model('tab_flash', 'Internal Tab', false)],
+      },
+      hybridConfig: {
+        swarmCustomRoles: [{ id: 'architect', label: '架构师', fallbackModel: 'magpie::zhipu/glm-5.4' }],
+        swarmQuotaFallback: {
+          enabled: true, threshold: 0.2, softThreshold: 0.35,
+          roleFallbacks: {
+            worker: { model: 'magpie::claude/claude-opus-5-6', effort: { mode: 'auto', minEffort: 'low', maxEffort: 'high' } },
+            verifier: { model: '', effort: { mode: 'fixed', minEffort: '', maxEffort: '' } },
+            narrator: { model: '', effort: { mode: 'inherit', minEffort: '', maxEffort: '' } },
+          },
+        },
+      },
+      gatewayStatus: { entries: [] },
+    }
+    ctx.catalog = [MAGPIE_PROVIDER]
+    const render = () => run('renderHybrid(hybrid, catalog)')
+    render()
+    const box = byId('swarmQuotaFallbackBox')
+    const byData = (key, value) => find(box, n => n.dataset?.[key] === value)
+
+    assert.ok(text(box).includes('已配置 2 个'), text(box))
+    assert.equal(byData('roleFallback', 'worker'), null, 'collapsed by default')
+    byData('action', 'toggleRoleFallbacks').listeners.click()
+    for (const role of ['worker', 'verifier', 'researcher', 'monitor', 'narrator', 'architect']) {
+      assert.ok(byData('roleFallback', role), `Missing fallback row: ${role}`)
+    }
+    const pickerLabel = id => byData('picker', id)?.textContent
+    assert.equal(pickerLabel('roleFb:worker'), 'magpie::claude/claude-opus-5-6')
+    assert.equal(pickerLabel('roleFb:worker:minEffort'), 'Low')
+    assert.equal(pickerLabel('roleFb:worker:maxEffort'), 'High')
+    assert.equal(pickerLabel('roleFb:researcher'), '跟随全局兜底')
+    assert.equal(pickerLabel('roleFb:architect'), '角色专属兜底：zhipu/glm-5.4')
+    assert.equal(byData('picker', 'roleFb:verifier:minEffort'), null, 'bounds only show in auto mode')
+    assert.equal(byData('roleFallbackMode', 'verifier:fixed').className, 'seg-btn active')
+    assert.equal(byData('roleFallbackMode', 'monitor:inherit').className, 'seg-btn active')
+
+    byData('roleFallbackMode', 'monitor:auto').listeners.click()
+    byData('picker', 'roleFb:monitor').listeners.click()
+    find(byData('menuFor', 'roleFb:monitor'), n => n.textContent === 'magpie / zhipu/glm-5.4').listeners.click()
+    byData('picker', 'roleFb:worker:minEffort').listeners.click()
+    find(byData('menuFor', 'roleFb:worker:minEffort'), n => n.textContent === 'Max').listeners.click()
+    assert.deepEqual(posts.map(p => p.swarmQuotaFallback.roleFallbacks), [
+      { monitor: { effort: { mode: 'auto' } } },
+      { monitor: { model: 'zhipu/glm-5.4' } },
+      { worker: { effort: { mode: 'auto', minEffort: 'max', maxEffort: 'max' } } },
+    ])
+
+    const banner = () => text(box.querySelector('.quota-warn'))
+    assert.equal(banner(), '当前低配额：Claude 和 GPT 模型 (0%)、Gemini 模型 (11%)')
+    ctx.hybrid.nativeQuota.groups = []
+    render()
+    assert.equal(banner(), '当前低配额原生模型：Gemini Neon (11%)、Gemini Carbon (11%)')
+    ctx.hybrid.nativeQuota.models = []
+    ctx.hybrid.nativeQuota.lowQuotaModels = [{ modelId: 'tab_flash', remainingFraction: 0 }, { modelId: 'gemini-4-neon-high', remainingFraction: 0.1 }]
+    render()
+    assert.equal(banner(), '当前低配额原生模型：gemini-4-neon-high (10%)')
+  })
+
+  it('renders Magpie channels, provider-card quota pills, and live role quota badges', async () => {
+    const { byId, run, ctx, text, find } = await loadConsole()
+    ctx.quotas = magpieQuotas()
+    ctx.provider = { ...MAGPIE_PROVIDER, source: 'local' }
+    run(`
+      lastSupplierQuotas = quotas
+      const hybrid = {
+        running: true, mode: 'daemon', port: 50110, gatewayStatus: { entries: [] },
+        hybridConfig: {
+          defaultSwarmWorkerModel: 'claude/claude-opus-5-6',
+          swarmRoleModels: { verifier: 'magpie::codex/gpt-6.3-astra', researcher: 'zhipu/glm-5.4-high' },
+        },
+      }
+      renderHybrid(hybrid, [provider])
+      renderProviders([provider])
+    `)
+
+    const quotaText = () => text(byId('quotaBox'))
+    const extrasText = () => text(byId('quotaToggleBar')) + ' ' + text(byId('quotaExtrasBox'))
+    // Supplier quotas show as independent Bento cards even while no native quota has been captured
+    for (const expected of ['暂无原生模型额度缓存', 'Magpie · Claude Code', '74%', '5 小时', '7 天', 'pro · #76c6', '2 个账号', '21% · Credits', '39916.66 credits', 'Magpie · Zhipu GLM', 'MCP · 月度']) {
+      assert.ok(quotaText().includes(expected), `Missing "${expected}" in: ${quotaText()}`)
+    }
+    assert.ok(extrasText().includes('显示其他渠道 (+1)'), `Missing other channels toggle in: ${extrasText()}`)
+    assert.equal(quotaText().includes('DeepSeek'), false)
+    assert.equal(quotaText().includes('@'), false, 'account emails must not be shown')
+    find(byId('quotaToggleBar'), n => n.dataset?.action === 'toggleOtherSupplierQuotas:magpie').listeners.click()
+    assert.ok(extrasText().includes('DeepSeek') && extrasText().includes('¥32.99') && extrasText().includes('收起其他渠道'))
+    const cardIds = byId('quotaBox').children.map(c => c.dataset?.cardId).filter(Boolean)
+    assert.ok(cardIds.includes('sq:magpie:claude') && cardIds.includes('sq:magpie:codex') && cardIds.includes('sq:magpie:zhipu'), `Missing Magpie bento cardIds: ${cardIds.join(',')}`)
+    run(`toggleBentoSpan('overview', 'sq:magpie:claude', '4'); reorderBentoCard('overview', 'sq:magpie:zhipu', 'sq:magpie:claude');`)
+    assert.equal(byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:claude').style['--bento-cols'], '6', 'span toggle should cycle 4 -> 6 cols')
+    run(`bentoLayout.overview.cols['sq:magpie:claude'] = 8; bentoLayout.overview.heights['sq:magpie:claude'] = 260; applyBentoLayout('overview');`)
+    const resizedClaude = byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:claude')
+    assert.equal(resizedClaude.style['--bento-cols'], '8')
+    assert.equal(resizedClaude.style.height, '260px')
+    assert.ok(resizedClaude.className.includes('has-custom-height'))
+    run(`resetBentoLayout('overview');`)
+    assert.equal(byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:claude').style['--bento-cols'], '4', 'resetBentoLayout should restore default 4 cols')
+    assert.equal(byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:claude').style.height, '', 'resetBentoLayout should clear custom height')
+    assert.ok(!byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:claude').className.includes('has-custom-height'))
+    run('renderHybrid(hybrid, [provider])')
+    assert.ok(extrasText().includes('DeepSeek'), 'expanded channels must stay open across re-renders')
+
+    const roleTag = (role, label) => {
+      const card = byId('rolesList').children.find(c => c.dataset.role === role)
+      const tag = find(card, n => n.textContent === label)
+      assert.ok(tag, `Missing "${label}" on ${role}: ${text(card)}`)
+      return tag.className
+    }
+    assert.equal(roleTag('worker', '额度 74%'), 'tag ok')
+    assert.equal(roleTag('verifier', '额度 21% · 余额'), 'tag warn')
+    assert.equal(roleTag('researcher', '额度 99%'), 'tag ok')
+
+    const strip = byId('providerList').querySelector('.prov-quota-strip')
+    assert.deepEqual(strip.children.map(c => c.textContent), ['claude 74%', 'codex 21% · credits', 'zhipu 99%'])
+    assert.ok(text(byId('providerList')).includes('查额度'))
+
+    // An exhausted channel is red; an outdated one no longer claims a live figure
+    ctx.quotas.providers.magpie.byModel['claude/claude-opus-5-6'] = { upstreamProvider: 'claude', remainingFraction: 0, exhausted: true, hasCreditBalance: false }
+    run('renderHybrid(hybrid, [provider])')
+    assert.equal(roleTag('worker', '额度 0%'), 'tag bad')
+    ctx.quotas.providers.magpie.fetchedAt = Date.now() - 3600_000
+    run('renderHybrid(hybrid, [provider])')
+    assert.equal(roleTag('worker', '第三方'), 'tag')
+    assert.ok(quotaText().includes('缓存过期'))
+  })
+
+  it('bento CSS keeps .quota-bar flex:none and all 5 Tab 2 cards expose drag/width/resize chrome', async () => {
+    const mainSrc = fs.readFileSync(new URL('../main.mjs', import.meta.url), 'utf8')
+    assert.match(mainSrc, /\.quota-bar\{[^}]*flex:none[^}]*height:6px/, '.quota-bar must use flex:none and explicit height so flex-column never collapses it to 0px')
+    assert.match(mainSrc, /\.bento-grid\{[^}]*repeat\(12,minmax\(0,1fr\)\)/, '.bento-grid must use 12-column responsive grid')
+    assert.match(mainSrc, /\.bento-resize-handle\{/, 'CSS must define .bento-resize-handle')
+    for (const id of ['rolesCard', 'swarmClassifierBox', 'swarmQuotaFallbackBox', 'routingSimCard', 'routingLogCard']) {
+      assert.ok(mainSrc.includes(`id="${id}"`), `Missing Tab 2 card #${id}`)
+    }
+    assert.ok(mainSrc.includes(`ensureBentoChrome(classifierBox, 'routing', 'classifier', 4)`))
+    assert.ok(mainSrc.includes(`ensureBentoChrome(quotaBox, 'routing', 'quota-linkage', 4)`))
+    assert.ok(mainSrc.includes(`ensureBentoChrome(document.getElementById('routingSimCard'), 'routing', 'simulator', 4)`))
+    assert.ok(mainSrc.includes(`ensureBentoChrome(document.getElementById('routingLogCard'), 'routing', 'routing-log', 4)`))
+  })
+
+  const ROUTING_CARDS = { roles: 'rolesCard', classifier: 'swarmClassifierBox', 'quota-linkage': 'swarmQuotaFallbackBox', simulator: 'routingSimCard', 'routing-log': 'routingLogCard' }
+  const loadRoutingBento = async (fetchImpl, globals) => {
+    const page = await loadConsole(fetchImpl, globals)
+    const cards = Object.fromEntries(Object.entries(ROUTING_CARDS).map(([id, elId]) => [id, page.byId(elId)]))
+    for (const card of Object.values(cards)) card.className = 'card bento-card'
+    page.byId('routingGrid').children = Object.values(cards)
+    return { ...page, cards, grid: page.byId('routingGrid') }
+  }
+
+  it('serves a browser script that parses and has no regex escapes eaten by the template literal', async () => {
+    const { Script } = await import('node:vm')
+    for (const lang of ['zh-CN', 'en', 'vi']) {
+      const html = renderSidePanel(lang)
+      const script = /<script>\n([\s\S]*?)\n<\/script>/.exec(html)[1]
+      assert.doesNotThrow(() => new Script(script))
+      assert.equal(script.includes('\b'), false, 'an unescaped \\b reaches the browser as a backspace character')
+      assert.equal(html.includes('.innerHTML'), false)
+      assert.equal(html.includes('<select'), false)
+    }
+  })
+
+  it('bento CSS packs cards on fine 8px rows and lets the gateway KPIs wrap without clipping', () => {
+    const css = /<style>([\s\S]*?)<\/style>/.exec(renderSidePanel('zh-CN'))[1]
+    const grid = /\n\.bento-grid\{([^}]*)\}/.exec(css)[1]
+    for (const decl of ['grid-auto-rows:8px', 'grid-auto-flow:dense', 'column-gap:12px', 'row-gap:0', 'align-items:start']) {
+      assert.ok(grid.split(';').includes(decl), `.bento-grid must declare ${decl}`)
+    }
+    const card = /\n\.bento-card\{([^}]*)\}/.exec(css)[1].split(';')
+    assert.ok(card.includes('align-self:start') && card.includes('margin-bottom:12px'))
+    const narrow = /@media \(max-width: 639px\)\{([\s\S]*?)\n\}/.exec(css)[1]
+    assert.match(narrow, /\.bento-grid\{[^}]*grid-auto-rows:auto;row-gap:12px/)
+    assert.match(narrow, /\.bento-card\{[^}]*grid-row-end:auto!important;margin-bottom:0/)
+    assert.match(css, /\.gw-strip\{[^}]*flex-wrap:wrap[^}]*gap:8px 14px/)
+    assert.match(css, /#hybridSec:not\(\.has-custom-height\)\{overflow:visible\}/)
+    assert.match(css, /#hybridSec\.has-custom-height > #hybridBox\{flex:1 1 auto;min-height:0;overflow-y:auto\}/)
+  })
+
+  it('per-model quota rows keep the percentage inside the card and show the model id once', async () => {
+    const css = /<style>([\s\S]*?)<\/style>/.exec(renderSidePanel('zh-CN'))[1]
+    assert.match(css, /\n\.quota-bar\{[^}]*flex:none[^}]*width:100%/, 'vertical .q-meter bars stay full width')
+    assert.match(css, /\n\.quota-bar-wrap \.quota-bar\{flex:1 1 auto;width:auto;min-width:0\}/, 'bars beside a percentage must shrink')
+    assert.match(css, /\n\.quota-pct\{flex:none;white-space:nowrap/)
+
+    const { byId, run, ctx, text, find } = await loadConsole()
+    const base = { remainingFraction: 1, available: true }
+    ctx.hybrid = {
+      running: true,
+      nativeQuota: {
+        updatedAt: new Date().toISOString(), modelCount: 2, groups: [],
+        models: [
+          { ...base, baseModelId: 'tab_flash_lite_preview', displayName: 'Tab Flash' },
+          { ...base, baseModelId: 'gemini-4-neon', displayName: 'Gemini Neon', resetTime: new Date(Date.now() + 7200_000).toISOString() },
+        ],
+      },
+      gatewayStatus: { entries: [] },
+    }
+    run('renderHybrid(hybrid, [])')
+    const footer = name => find(byId('quotaBox'), n => n.className === 'quota-row' && text(n).includes(name)).querySelector('.quota-row-meta').children
+    assert.deepEqual(footer('Tab Flash').map(c => c.textContent), ['tab_flash_lite_preview'])
+    assert.equal(footer('Gemini Neon').length, 2, 'a known reset time is still shown')
+  })
+
+  it('syncBentoMasonry spans measured heights, skips unmeasurable cards, and only writes changes', async () => {
+    const observed = []
+    const frames = []
+    let onResize
+    const { run, ctx, cards } = await loadRoutingBento(undefined, {
+      ResizeObserver: class { constructor(cb) { onResize = cb } observe(node) { observed.push(node) } },
+      requestAnimationFrame: cb => frames.push(cb),
+    })
+    const flush = () => { for (const cb of frames.splice(0)) cb() }
+    flush()
+    const { roles, classifier, simulator } = cards
+    let writes = 0
+    let rowEnd = ''
+    Object.defineProperty(roles.style, 'gridRowEnd', { get: () => rowEnd, set: v => { writes++; rowEnd = v } })
+    roles.offsetHeight = 300
+    classifier.offsetHeight = 0
+    classifier.style.gridRowEnd = 'span 9'
+    simulator.getBoundingClientRect = () => ({ height: 100.2 })
+    run(`syncBentoMasonry('routing'); syncBentoMasonry('routing')`)
+    assert.equal(rowEnd, 'span 39') // ceil((300 + 12) / 8)
+    assert.equal(writes, 1, 'an unchanged span must not be rewritten')
+    assert.equal(classifier.style.gridRowEnd, 'span 9', 'a hidden card keeps its last span')
+    assert.equal(simulator.style.gridRowEnd, 'span 15') // ceil((101 + 12) / 8)
+
+    // Content growth is picked up through the observer, coalesced into one frame
+    run(`applyBentoLayout('routing'); applyBentoLayout('routing')`)
+    flush()
+    assert.equal(observed.filter(n => n === roles).length, 1, 'each card is observed once')
+    roles.offsetHeight = 301
+    onResize()
+    onResize()
+    assert.equal(frames.length, 1)
+    flush()
+    assert.equal(rowEnd, 'span 40')
+
+    classifier.offsetHeight = 60
+    run(`switchTab('routing')`)
+    flush()
+    assert.equal(classifier.style.gridRowEnd, 'span 9', 'span 9 = ceil((60 + 12) / 8)')
+    classifier.offsetHeight = 61
+    run(`switchTab('routing')`)
+    assert.equal(classifier.style.gridRowEnd, 'span 10', 'showing a tab re-measures it without waiting for a frame')
+
+    ctx.window.innerWidth = 500
+    run(`syncBentoMasonry('routing')`)
+    assert.equal(rowEnd, '', 'single-column mode uses auto rows')
+    assert.equal(classifier.style.gridRowEnd, '')
+  })
+
+  it('clears .dragging and .drag-over without dragend, and pauses poll rebuilds during a gesture', async () => {
+    const windowListeners = {}
+    let version = '1'
+    const { byId, run, cards } = await loadRoutingBento(
+      async url => jsonResponse(url === '/api/status' ? { version, catalog: [], health: {} } : {}),
+      { window: { addEventListener: (type, fn) => { windowListeners[type] = fn } } },
+    )
+    const classes = () => Object.values(cards).map(c => c.className)
+    const clean = Object.values(cards).map(() => 'card bento-card')
+    const order = id => Number(cards[id].style.order)
+    const { roles, classifier, simulator } = cards
+    const startDrag = () => {
+      simulator.listeners.dragstart({ target: { tagName: 'DIV' } })
+      classifier.listeners.dragover({})
+      roles.listeners.dragover({})
+      assert.equal(simulator.className, 'card bento-card dragging')
+      assert.equal(classifier.className, 'card bento-card', 'only the current target is highlighted')
+      assert.equal(roles.className, 'card bento-card drag-over')
+    }
+
+    startDrag()
+    roles.listeners.drop({})
+    assert.deepEqual(classes(), clean, 'drop alone must clear every card')
+    assert.equal(run('bentoDragState'), null)
+    assert.ok(order('simulator') < order('roles'))
+
+    for (const [type, event] of [['dragend'], ['drop'], ['pointerup'], ['mouseup'], ['blur'], ['keydown', { key: 'Escape' }]]) {
+      startDrag()
+      windowListeners[type](event || {})
+      assert.deepEqual(classes(), clean, `window ${type} must clear every card`)
+      assert.equal(run('bentoDragState'), null)
+    }
+
+    startDrag()
+    run('clearBentoDragState()')
+    assert.deepEqual(classes(), clean)
+    simulator.className = 'card bento-card dragging drag-over resizing'
+    run(`applyBentoLayout('routing')`)
+    assert.deepEqual(classes(), clean, 'applyBentoLayout must heal stale classes')
+
+    await run('tick(true)')
+    assert.equal(byId('ver').textContent, 'v1')
+    version = '2'
+    startDrag()
+    await run('tick(true)')
+    assert.equal(byId('ver').textContent, 'v1', 'no rebuild while dragging')
+    run('clearBentoDragState(); bentoResizing = true')
+    await run('tick(false)')
+    assert.equal(byId('ver').textContent, 'v1', 'no rebuild while resizing')
+    run('bentoResizing = false')
+    await run('tick(false)')
+    assert.equal(byId('ver').textContent, 'v2', 'the next poll catches up')
+  })
+
+  it('validates, clamps and persists the console layout to disk', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-console-layout-'))
+    const consoleLayoutPath = path.join(dir, 'data', 'console-layout.json')
+    try {
+      const routesFor = layoutPath => {
+        const routes = new Map()
+        registerConsoleStateRoutes({ api: (route, handler, method) => routes.set(`${method} ${route}`, handler) }, {
+          status: () => ({}), supplierQuotaService: { snapshot: () => ({}) }, hybridController: {}, consoleLayoutPath: layoutPath,
+        })
+        return routes
+      }
+      const routes = routesFor(consoleLayoutPath)
+      const post = routes.get('POST /api/console/layout')
+      assert.deepEqual(routes.get('GET /api/status')().consoleLayout, EMPTY_LAYOUT)
+
+      const many = Array.from({ length: 500 }, (_, i) => `card-${i}`)
+      const res = await post({
+        version: 9, junk: 'x',
+        overview: { order: ['health', 'health', 7, '', 'x'.repeat(500), 'gateway'], cols: { health: 99, gateway: 1, a: 7.6, b: 'wide', c: null }, heights: { health: 5000, gateway: 10, a: 260.4 } },
+        routing: { order: many, cols: Object.fromEntries(many.map(id => [id, 4])), heights: [] },
+      })
+      assert.equal(res.ok, true)
+      assert.deepEqual(res.consoleLayout.overview, { order: ['health', 'gateway'], cols: { health: 12, gateway: 3, a: 8 }, heights: { health: 1000, gateway: 130, a: 260 } })
+      assert.equal(res.consoleLayout.routing.order.length, 200)
+      assert.equal(Object.keys(res.consoleLayout.routing.cols).length, 200)
+      assert.deepEqual(Object.keys(res.consoleLayout).sort(), ['overview', 'routing', 'version'])
+      assert.deepEqual(JSON.parse(fs.readFileSync(consoleLayoutPath, 'utf8')), res.consoleLayout)
+      assert.deepEqual(fs.readdirSync(path.dirname(consoleLayoutPath)), ['console-layout.json'], 'no temp file left behind')
+
+      // A restarted sidecar serves the same layout
+      for (const route of ['GET /api/status', 'GET /api/state']) {
+        assert.deepEqual(routesFor(consoleLayoutPath).get(route)().consoleLayout, res.consoleLayout)
+      }
+      for (const bad of [undefined, null, [], 'x', {}, { overview: [] }]) assert.equal((await post(bad)).ok, false)
+      assert.deepEqual(routes.get('GET /api/status')().consoleLayout, res.consoleLayout, 'a malformed request must not wipe the layout')
+
+      const partial = await post({ routing: EMPTY_TAB })
+      assert.deepEqual(partial.consoleLayout, { ...res.consoleLayout, routing: EMPTY_TAB })
+      fs.writeFileSync(consoleLayoutPath, '{broken')
+      assert.deepEqual(routes.get('GET /api/status')().consoleLayout, EMPTY_LAYOUT)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  const layoutServer = ({ consoleLayout, stored = null }) => {
+    const srv = { consoleLayout, posts: [], failPosts: false, cache: stored && JSON.stringify(stored) }
+    srv.fetch = async (url, opts) => {
+      if (url === '/api/console/layout') {
+        if (srv.failPosts) throw new Error('offline')
+        srv.posts.push(JSON.parse(opts.body))
+        return jsonResponse({ ok: true })
+      }
+      return jsonResponse(url === '/api/status' ? { version: '1', catalog: [], health: {}, consoleLayout: srv.consoleLayout } : {})
+    }
+    srv.globals = { localStorage: { getItem: () => srv.cache, setItem: (_, v) => { srv.cache = v } } }
+    return srv
+  }
+  const settle = () => new Promise(resolve => setImmediate(resolve))
+
+  it('hydrates the layout from disk once, then never lets a poll undo a local change', async () => {
+    const saved = { version: 1, overview: EMPTY_TAB, routing: { order: ['simulator', 'roles'], cols: { roles: 6 }, heights: { roles: 300 } } }
+    const srv = layoutServer({ consoleLayout: saved, stored: { routing: { order: ['roles'], cols: { roles: 12 } } } })
+    const { run, cards } = await loadRoutingBento(srv.fetch, srv.globals)
+    assert.equal(cards.roles.style['--bento-cols'], undefined)
+    await run('tick(true)')
+    assert.equal(cards.roles.style['--bento-cols'], '6', 'the layout on disk wins over localStorage')
+    assert.equal(cards.roles.style.height, '300px')
+    assert.ok(Number(cards.simulator.style.order) < Number(cards.roles.style.order))
+    assert.deepEqual(JSON.parse(srv.cache).routing, saved.routing)
+    assert.equal(srv.posts.length, 0, 'adopting the saved layout must not write it back')
+
+    run(`bentoLayout.routing.cols.roles = 10; saveBentoLayout(); bentoLayout.routing.cols.roles = 11; saveBentoLayout()`)
+    await settle()
+    assert.equal(srv.posts.at(-1).routing.cols.roles, 11, 'the newest change is the last one written')
+    await run('tick(true)') // the server still answers with the old layout
+    assert.equal(run('bentoLayout.routing.cols.roles'), 11)
+
+    // A failed save is retried by the next poll
+    srv.failPosts = true
+    run(`resetBentoLayout('routing')`)
+    await settle()
+    srv.failPosts = false
+    const before = srv.posts.length
+    await run('tick(false)')
+    await settle()
+    assert.equal(srv.posts.length, before + 1)
+    assert.deepEqual(srv.posts.at(-1).routing, EMPTY_TAB)
+    await run('tick(false)')
+    await settle()
+    assert.equal(srv.posts.length, before + 1, 'a saved layout is not posted again')
+  })
+
+  it('keeps a change made before hydration and migrates a localStorage layout to disk once', async () => {
+    const early = layoutServer({ consoleLayout: { ...EMPTY_LAYOUT, routing: { ...EMPTY_TAB, cols: { roles: 6 } } } })
+    const a = await loadRoutingBento(early.fetch, early.globals)
+    a.run(`toggleBentoSpan('routing', 'roles', 8)`)
+    await a.run('tick(true)')
+    assert.equal(a.run('bentoLayout.routing.cols.roles'), 12)
+
+    const old = layoutServer({ consoleLayout: EMPTY_LAYOUT, stored: { routing: { order: [], cols: { roles: 5 }, heights: {} } } })
+    const b = await loadRoutingBento(old.fetch, old.globals)
+    await b.run('tick(true)')
+    await b.run('tick(true)')
+    await settle()
+    assert.deepEqual(old.posts.map(p => p.routing.cols), [{ roles: 5 }])
+
+    const fresh = layoutServer({ consoleLayout: EMPTY_LAYOUT })
+    const c = await loadRoutingBento(fresh.fetch, fresh.globals)
+    await c.run('tick(true)')
+    await settle()
+    assert.equal(fresh.posts.length, 0, 'a default layout is not written')
+  })
+
+  it('corner resize counts columns by viewport width, like the CSS breakpoints', async () => {
+    for (const [innerWidth, expected] of [[940, 9], [900, 10]]) {
+      const listeners = {}
+      const { run, ctx, grid, cards } = await loadRoutingBento(undefined, { window: { innerWidth } })
+      Object.assign(ctx.document, { addEventListener: (type, fn) => { listeners[type] = fn }, removeEventListener() {} })
+      // The grid is narrower than 920px in both cases; only the viewport crosses the breakpoint
+      grid.getBoundingClientRect = () => ({ width: 900 })
+      cards.roles.getBoundingClientRect = () => ({ width: 600, height: 200 })
+      cards.roles.querySelector('.bento-resize-handle').listeners.pointerdown({ clientX: 0, clientY: 0 })
+      listeners.pointermove({ clientX: 90, clientY: 0 })
+      listeners.pointerup({})
+      assert.equal(run('bentoLayout.routing.cols.roles'), expected, `viewport ${innerWidth}`)
+      assert.equal(run('bentoResizing'), false)
+    }
+  })
+
+  it('dropping on an empty grid gap reorders next to the nearest card', async () => {
+    const { run, grid, cards } = await loadRoutingBento()
+    const rect = (left, top, width, height) => () => ({ left, top, width, height, right: left + width, bottom: top + height })
+    cards.roles.getBoundingClientRect = rect(0, 0, 300, 100)
+    cards.classifier.getBoundingClientRect = rect(312, 0, 300, 400)
+    cards['quota-linkage'].getBoundingClientRect = rect(0, 412, 300, 100)
+    cards.simulator.getBoundingClientRect = rect(0, 524, 612, 100)
+    const sorted = () => Object.keys(cards).sort((a, b) => cards[a].style.order - cards[b].style.order)
+    const gapEvent = { target: grid, clientX: 100, clientY: 160, preventDefault() { this.prevented = true } }
+
+    cards.simulator.listeners.dragstart({ target: { tagName: 'DIV' } })
+    grid.listeners.dragover(gapEvent)
+    assert.ok(gapEvent.prevented, 'the gap must accept drops')
+    assert.equal(cards.roles.className, 'card bento-card drag-over')
+    grid.listeners.drop(gapEvent)
+    assert.deepEqual(sorted(), ['roles', 'simulator', 'classifier', 'quota-linkage', 'routing-log'], 'a drop below a card lands after it')
+    assert.ok(Object.values(cards).every(c => c.className === 'card bento-card'))
+    assert.equal(run('bentoDragState'), null)
   })
 })
