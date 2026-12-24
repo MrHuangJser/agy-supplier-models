@@ -1300,6 +1300,7 @@ console.log(JSON.stringify({ ok: res.ok, mode: res.mode, checks }));`,
       enabled: true,
       softThreshold: 0.35,
       softAction: 'downshift_effort',
+      hardEnabled: true,
       threshold: 0.2,
       fallbackModel: '',
       fallbackChain: [],
@@ -1319,6 +1320,7 @@ console.log(JSON.stringify({ ok: res.ok, mode: res.mode, checks }));`,
       enabled: true,
       softThreshold: 0.35,
       softAction: 'downshift_effort',
+      hardEnabled: true,
       threshold: 0.3,
       fallbackModel: 'p1::glm-5.3',
       fallbackChain: [],
@@ -2437,6 +2439,107 @@ describe('console polling stability & third-party supplier quotas', () => {
     ctx.hybrid.nativeQuota.lowQuotaModels = [{ modelId: 'tab_flash', remainingFraction: 0 }, { modelId: 'gemini-4-neon-high', remainingFraction: 0.1 }]
     render()
     assert.equal(banner(), '当前低配额原生模型：gemini-4-neon-high (10%)')
+  })
+
+  it('lets every quota stage be switched off, dimming what no longer applies', async () => {
+    const posts = []
+    const { byId, run, ctx, text, find } = await loadConsole(async (url, opts) => {
+      if (opts?.method === 'POST') posts.push(JSON.parse(opts.body))
+      return jsonResponse({ ok: true })
+    })
+    ctx.catalog = [MAGPIE_PROVIDER]
+    const box = byId('swarmQuotaFallbackBox')
+    const byData = (key, value) => find(box, n => n.dataset?.[key] === value)
+    const pool = (name, id, effectiveRemaining) => ({
+      pool: id, groupName: name, effectiveRemaining,
+      buckets: [{ bucketId: `${id}-weekly`, window: 'weekly', remainingFraction: effectiveRemaining }],
+    })
+    const render = swarmQuotaFallback => {
+      ctx.hybrid = {
+        running: true, mode: 'daemon', port: 50110, gatewayStatus: { entries: [] },
+        nativeQuota: {
+          updatedAt: new Date().toISOString(), modelCount: 2, models: [],
+          groups: [pool('Gemini Models', 'gemini', 0.28), pool('Claude and GPT models', '3p', 0.1)],
+        },
+        hybridConfig: { swarmQuotaFallback },
+      }
+      run('renderHybrid(hybrid, catalog)')
+      const dimmed = label => {
+        // The master switch's own description also names the fallback model, so take the last match
+        const row = box.children.filter(n => text(n).includes(label)).at(-1)
+        assert.ok(row, `Missing row: ${label}`)
+        return row.className.split(' ').includes('is-dimmed')
+      }
+      const warn = box.querySelector('.quota-warn')
+      return {
+        dimmed: ['配额感知联动与自动兜底', '软阈值（提前降档/降配）', '软阈值动作', '硬阈值（切换兜底模型）', '第三方兜底模型', '备用兜底链', '分角色兜底', '兜底模型沿用角色自动思考档位'].map(l => Number(dimmed(l))).join(''),
+        hardTick: Boolean(byId('quotaBox').querySelector('.hard')),
+        softTick: Boolean(byId('quotaBox').querySelector('.soft')),
+        warn: warn ? text(warn) : '',
+      }
+    }
+    const active = () => byData('hardDisabled', '1').className.includes('active')
+      ? 'off'
+      : find(box, n => n.dataset?.quotaThreshold !== undefined && n.className.includes('active'))?.textContent
+    const both = '当前低配额：Claude 和 GPT 模型 (10%)、Gemini 模型 (28%)'
+    const claudeOnly = '当前低配额：Claude 和 GPT 模型 (10%)'
+
+    assert.deepEqual(render({}), { dimmed: '00000000', hardTick: true, softTick: true, warn: both })
+    assert.equal(active(), '20%')
+    const hardSeg = find(box, n => n.className === 'seg seg-xs' && n.children[0]?.dataset.hardDisabled === '1')
+    assert.deepEqual(hardSeg.children.map(b => b.textContent), ['关闭', '0%', '10%', '20%', '30%'])
+    assert.equal(byData('quotaThreshold', '0').title, '仅耗尽 (0%) 时切换')
+    assert.equal(byData('softThreshold', '0').textContent, '关闭')
+
+    // Soft 25% below a stored 30% hard threshold stays 25% once the hard stage is off
+    assert.deepEqual(render({ hardEnabled: false, threshold: 0.3, softThreshold: 0.25 }), { dimmed: '00001111', hardTick: false, softTick: true, warn: claudeOnly })
+    assert.equal(active(), 'off')
+    assert.equal(byData('softThreshold', '0.25').className, 'seg-btn active')
+    byData('quotaThreshold', '0').listeners.click()
+
+    assert.deepEqual(render({ hardEnabled: false, softThreshold: 0 }), { dimmed: '00101111', hardTick: false, softTick: false, warn: '' })
+    assert.deepEqual(render({ threshold: 0, softThreshold: 0 }), { dimmed: '00100000', hardTick: false, softTick: false, warn: '' })
+    assert.equal(active(), '0%')
+    assert.deepEqual(render({ enabled: false }), { dimmed: '01111111', hardTick: false, softTick: false, warn: '' })
+    byData('hardDisabled', '1').listeners.click()
+
+    assert.deepEqual(posts.map(p => [p.swarmQuotaFallback.hardEnabled, p.swarmQuotaFallback.threshold, p.swarmQuotaFallback.softThreshold]), [[true, 0, 0.25], [false, 0.2, 0.35]])
+  })
+
+  it('saves hardEnabled through the config API without clamping the soft threshold', async () => {
+    const off = { hardEnabled: false, threshold: 0.3, softThreshold: 0.25 }
+    assert.deepEqual(pickHybridConfigPatch({ swarmQuotaFallback: off }).swarmQuotaFallback, off)
+    assert.equal(pickHybridConfigPatch({ swarmQuotaFallback: { ...off, hardEnabled: true } }).swarmQuotaFallback.softThreshold, 0.3)
+    assert.equal('swarmQuotaFallback' in pickHybridConfigPatch({ swarmQuotaFallback: { hardEnabled: 'no' } }), false)
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hard-off-'))
+    const cfgPath = path.join(dir, 'hybrid-config.json')
+    const controller = createHybridController({
+      loadDeps: async () => ({
+        serverMod: { loadHybridConfig: () => loadHybridConfig(cfgPath), saveHybridConfig: patch => saveHybridConfig(patch, cfgPath) },
+        daemonMod: { probeHybridServer: async () => ({ alive: true, status: { running: true } }) },
+      }),
+      fetchImpl: async () => jsonResponse({ ok: true }),
+      configWatchDir: '',
+      log: () => {},
+    })
+    try {
+      await controller.updateConfig({ swarmQuotaFallback: off })
+      const { hybridConfig } = await controller.updateConfig({ swarmQuotaFallback: { softAction: 'none' } })
+      for (const { hardEnabled, threshold, softThreshold } of [hybridConfig.swarmQuotaFallback, loadHybridConfig(cfgPath).swarmQuotaFallback]) {
+        assert.deepEqual({ hardEnabled, threshold, softThreshold }, off)
+      }
+
+      fs.writeFileSync(path.join(dir, 'native-quota-cache.json'), JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        models: { 'gemini-4-neon-high': { remainingFraction: 0, available: false } },
+      }))
+      assert.equal(buildNativeQuotaSummaryFromDisk(dir).lowQuotaModels.length, 1)
+      assert.deepEqual(buildNativeQuotaSummaryFromDisk(dir, { hardEnabled: false }).lowQuotaModels, [])
+    } finally {
+      await controller.stop()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('renders Magpie channels, provider-card quota pills, and live role quota badges', async () => {

@@ -71,7 +71,7 @@
      ```
 
 3. **核对清单文件（严禁手改 `config.json`）**
-   - 验证 `$TARGET/plugin.json`（`name: "agy-supplier-models"`, `displayName: "供应商模型直连"`, `version: "2.1.0"`）与 `$TARGET/sidecars/supplier_models/sidecar.json` 存在且可解析。
+   - 验证 `$TARGET/plugin.json`（`name: "agy-supplier-models"`, `displayName: "供应商模型直连"`, `version: "2.1.1"`）与 `$TARGET/sidecars/supplier_models/sidecar.json` 存在且可解析。
    - **严禁**手动编辑 `~/.gemini/config/config.json`，也**不要**在终端里调用受限的 `JetboxWriteState` / `DeletePlugin` / `InstallCustomization` RPC。
    - **不要**手动执行任何 daemon 安装脚本，也**不要**手动修改 `~/.zshrc` / `~/.bashrc`：插件启用后，sidecar `main.mjs` 会自动执行 `autoBootstrap`——拉起本地 `127.0.0.1:50110` 后台混合网关（macOS `LaunchAgent` / Linux `systemd --user` / 跨平台后台进程，异常自动回退进程内运行）、幂等写入 `CLOUD_CODE_URL` 供冷启复用，并自动调用 `SetCloudCodeURL` + `GetUserStatus` 完成实时热激活。
 
@@ -146,8 +146,8 @@
    - **分角色模型路由与自定义角色（`swarmCustomRoles`）**：内置 5 个角色（`worker` / `verifier` / `researcher` / `monitor` / `narrator`）均展示主模型实时额度徽章与思考档位范围；点击 **「+ 添加自定义角色」**（内置 `architect 架构师`、`chore 文档/轻改`、`security 安全审计` 一键预设，上限 20 个，slug 校验并防内置/保留词冲突）即可配置专属职责描述、关键词、主模型、思考档位上下限、升降档模型与专属兜底模型。
    - **跨模型升降档（`swarmRoleEscalation`）**：任意内置或自定义角色均可展开 **跨模型升降档**，分别指定低复杂度降档（`lowModel`）、高复杂度（`highModel`）与极高复杂度升档（`maxModel`）目标模型，角色卡片会以紧凑摘要徽章回显（如 `低→deepseek · 极高→neon`）。
    - **两阶段配额感知联动（`swarmQuotaFallback`）**：
-     - **软阈值（`softThreshold`，默认 `35%`，可选 `关闭 0%` / `25%` / `35%` / `50%`）**：低于软阈值时按 `softAction` 提前执行 **自动降思考档**（`downshift_effort`）或 **切角色低配模型**（`use_low_model`）；
-     - **硬阈值（`threshold`，默认 `20%`，可选 `10%` / `20%` / `30%`）**：低于硬阈值或不可用时按 **角色专属兜底 → 全局兜底模型 → 备用兜底链（`fallbackChain`，最多 6 个）→ 最佳健康第三方模型** 顺延切换，并可控制是否沿用角色自动思考档位（`respectRoleEffort`）。
+     - **软阈值（`softThreshold`，默认 `35%`，可选 `关闭` / `25%` / `35%` / `50%`）**：低于软阈值时按 `softAction` 提前执行 **自动降思考档**（`downshift_effort`）或 **切角色低配模型**（`use_low_model`）；
+     - **硬阈值（`hardEnabled` + `threshold`，默认 `20%`，可选 `关闭` / `0%`（仅耗尽时切换）/ `10%` / `20%` / `30%`）**：选择 `关闭` 时不再切换兜底模型，软阈值仍独立生效；开启时低于硬阈值或不可用时按 **角色专属兜底 → 全局兜底模型 → 备用兜底链（`fallbackChain`，最多 6 个）→ 最佳健康第三方模型** 顺延切换，并可控制是否沿用角色自动思考档位（`respectRoleEffort`）。
      - **分角色兜底（`roleFallbacks`）**：可为每个内置或自定义角色单独指定兜底模型与档位策略，优先于全局兜底模型。档位支持 `沿用`（`inherit`，跟随角色思考档位与 `respectRoleEffort`）、`自动`（`auto`，按复杂度在独立上下限内对齐）与 `固定`（`fixed`，保持所选变体）；未配置时沿用自定义角色的 `fallbackModel` 与全局策略。
      - **第三方模型同样适用**：供应商额度缓存在 6 分钟内有效时，软/硬阈值对第三方主模型同样生效，兜底时跳过已耗尽的渠道；仍有 Credits 余额的渠道视为可用。额度缓存由控制台轮询刷新，控制台长时间未打开时缓存过期，路由会忽略第三方额度。
    - **智能角色语义评估、路由模拟测试与路由记录**：支持开关语义评估与 `overrideExplicitModel`；内置 **路由模拟测试**（调用 `POST /api/hybrid/test-role-classify` 预览角色识别、复杂度、升降档、思考档位与配额联动决策）；**路由记录** 卡片默认展开，刷新时保持滚动位置，展示 `升档` / `降档` / `配额降档` / `配额降配` / `配额兜底` 等徽章与原定模型剩余配额提示。

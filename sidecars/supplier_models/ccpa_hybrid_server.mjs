@@ -1449,6 +1449,7 @@ export function createCcpaHybridServer(options = {}) {
       : {}
     const now = Date.now()
     const threshold = cfg.swarmQuotaFallback?.threshold ?? DEFAULT_SWARM_QUOTA_FALLBACK.threshold
+    const hardStageOn = cfg.swarmQuotaFallback?.enabled !== false && cfg.swarmQuotaFallback?.hardEnabled !== false
     const updatedMs = nativeQuotaCache.updatedAt ? Date.parse(nativeQuotaCache.updatedAt) : NaN
     const cacheIsFresh = Number.isFinite(updatedMs) && (now - updatedMs <= NATIVE_QUOTA_STALE_MS)
     const isExcludedNativeId = id => !id || id.startsWith('supplier::')
@@ -1500,7 +1501,7 @@ export function createCcpaHybridServer(options = {}) {
         pool,
       }
 
-      if (!hasPastReset && (cacheIsFresh || hasFutureReset || reconciled.overriddenByBucket)) {
+      if (hardStageOn && !hasPastReset && (cacheIsFresh || hasFutureReset || reconciled.overriddenByBucket)) {
         const unavailable = !available
         if (unavailable || (remaining !== null && remaining <= threshold)) {
           lowQuotaModels.push({

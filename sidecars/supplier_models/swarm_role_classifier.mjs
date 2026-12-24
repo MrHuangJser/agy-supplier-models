@@ -48,6 +48,7 @@ export const DEFAULT_SWARM_QUOTA_FALLBACK = Object.freeze({
   enabled: true,
   softThreshold: 0.35,
   softAction: 'downshift_effort',
+  hardEnabled: true,
   threshold: 0.2,
   fallbackModel: '',
   fallbackChain: Object.freeze([]),
@@ -307,7 +308,8 @@ export function normalizeSwarmQuotaFallback(raw) {
   let softThreshold = Number.isFinite(rawSoft)
     ? Math.min(0.95, Math.max(0, Math.round(rawSoft * 1000) / 1000))
     : DEFAULT_SWARM_QUOTA_FALLBACK.softThreshold
-  if (softThreshold > 0 && softThreshold < threshold) {
+  const hardEnabled = input.hardEnabled !== undefined ? Boolean(input.hardEnabled) : DEFAULT_SWARM_QUOTA_FALLBACK.hardEnabled
+  if (hardEnabled && softThreshold > 0 && softThreshold < threshold) {
     softThreshold = threshold
   }
   const rawSoftAction = typeof input.softAction === 'string' ? input.softAction.trim().toLowerCase() : ''
@@ -328,6 +330,7 @@ export function normalizeSwarmQuotaFallback(raw) {
     enabled: input.enabled !== undefined ? Boolean(input.enabled) : DEFAULT_SWARM_QUOTA_FALLBACK.enabled,
     softThreshold,
     softAction,
+    hardEnabled,
     threshold,
     fallbackModel: typeof input.fallbackModel === 'string' ? input.fallbackModel.trim() : '',
     fallbackChain,
@@ -1221,6 +1224,7 @@ export function checkNativeModelQuota(modelId, {
   quotaCache = null,
   threshold = 0.2,
   softThreshold = 0,
+  hardEnabled = true,
   now = Date.now(),
   providers = [],
 } = {}) {
@@ -1313,7 +1317,8 @@ export function checkNativeModelQuota(modelId, {
     ? ` (${reconciled.bindingWindow ? `${reconciled.bindingWindow}: ` : ''}${reconciled.bindingBucketId})`
     : ''
 
-  if (entry?.available === false) {
+  const hardOn = hardEnabled !== false
+  if (hardOn && entry?.available === false) {
     return {
       checked: true,
       low: true,
@@ -1325,7 +1330,7 @@ export function checkNativeModelQuota(modelId, {
       reason: state ? `unavailable (${state})` : 'model unavailable',
     }
   }
-  if (remaining !== null && remaining <= effectiveThreshold) {
+  if (hardOn && remaining !== null && remaining <= effectiveThreshold) {
     return {
       checked: true,
       low: true,
@@ -1337,7 +1342,7 @@ export function checkNativeModelQuota(modelId, {
       reason: `remaining ${Math.round(remaining * 100)}%${srcTag} <= threshold ${Math.round(effectiveThreshold * 100)}%`,
     }
   }
-  if (effectiveSoftThreshold > effectiveThreshold && remaining !== null && remaining <= effectiveSoftThreshold) {
+  if (effectiveSoftThreshold > (hardOn ? effectiveThreshold : 0) && remaining !== null && remaining <= effectiveSoftThreshold) {
     return {
       checked: true,
       low: false,
@@ -1355,7 +1360,7 @@ export function checkNativeModelQuota(modelId, {
     softLow: false,
     remainingFraction: remaining,
     resetTime,
-    available: true,
+    available: entry?.available !== false,
     state,
     reason: 'quota healthy',
   }
@@ -1363,7 +1368,7 @@ export function checkNativeModelQuota(modelId, {
 
 // Third-party counterpart of checkNativeModelQuota. Returns null when the supplier publishes no
 // fresh quota for this model; an account holding credits is never low, whatever its windows say.
-function checkSupplierModelQuota(modelId, { providers, supplierQuotaCache, threshold = 0, softThreshold = 0, now = Date.now() } = {}) {
+function checkSupplierModelQuota(modelId, { providers, supplierQuotaCache, threshold = 0, softThreshold = 0, hardEnabled = true, now = Date.now() } = {}) {
   if (!supplierQuotaCache) return null
   const target = resolvePreferredModel(providers, modelId)?.target
   if (!target) return null
@@ -1373,11 +1378,12 @@ function checkSupplierModelQuota(modelId, { providers, supplierQuotaCache, thres
     ? q.remainingFraction
     : null
   const metered = !q.hasCreditBalance && remaining !== null
-  const low = q.exhausted || (metered && remaining <= threshold)
+  const hardOn = hardEnabled !== false
+  const low = hardOn && (q.exhausted || (metered && remaining <= threshold))
   return {
     exhausted: q.exhausted,
     low,
-    softLow: !low && metered && softThreshold > threshold && remaining <= softThreshold,
+    softLow: !low && metered && softThreshold > (hardOn ? threshold : 0) && remaining <= softThreshold,
     remainingFraction: remaining,
   }
 }
@@ -1848,7 +1854,7 @@ export async function classifySwarmRole({
 
   const customRolesSignature = JSON.stringify(normalizedRouting.customRoles)
   const qf = normalizedRouting.quotaFallback
-  const quotaSignature = `${qf.enabled}:${qf.softThreshold}:${qf.softAction}:${qf.threshold}:${qf.fallbackModel}:${qf.fallbackChain.join(',')}:${qf.respectRoleEffort}`
+  const quotaSignature = `${qf.enabled}:${qf.softThreshold}:${qf.softAction}:${qf.hardEnabled}:${qf.threshold}:${qf.fallbackModel}:${qf.fallbackChain.join(',')}:${qf.respectRoleEffort}`
 
   const activeRoleSignature = [
     normalizedRouting.defaultWorker,
@@ -1962,10 +1968,10 @@ export async function classifySwarmRole({
   }
 }
 
-function checkCandidateQuota(modelId, { quotaCache, threshold, softThreshold, now, providers, rawFallbackId = '' }) {
-  let check = checkNativeModelQuota(modelId, { quotaCache, threshold, softThreshold, now, providers })
+function checkCandidateQuota(modelId, { quotaCache, threshold, softThreshold, hardEnabled = true, now, providers, rawFallbackId = '' }) {
+  let check = checkNativeModelQuota(modelId, { quotaCache, threshold, softThreshold, hardEnabled, now, providers })
   if (!check.checked && rawFallbackId && rawFallbackId !== modelId) {
-    const origCheck = checkNativeModelQuota(rawFallbackId, { quotaCache, threshold, softThreshold, now, providers })
+    const origCheck = checkNativeModelQuota(rawFallbackId, { quotaCache, threshold, softThreshold, hardEnabled, now, providers })
     if (origCheck.checked) check = origCheck
   }
   return check
@@ -2127,6 +2133,7 @@ export async function resolveSwarmRouteDecision({
       supplierQuotaCache: effectiveSupplierCache,
       threshold: qf.threshold,
       softThreshold: qf.softThreshold,
+      hardEnabled: qf.hardEnabled !== false,
       now,
     })
     const originalThirdParty = resolvePreferredModel(effectiveProviders, chosenTarget)
@@ -2136,6 +2143,7 @@ export async function resolveSwarmRouteDecision({
       quotaCache: effectiveQuotaCache,
       threshold: qf.threshold,
       softThreshold: qf.softThreshold,
+      hardEnabled: qf.hardEnabled !== false,
       now,
       providers: effectiveProviders,
       rawFallbackId: chosenTarget,
@@ -2199,6 +2207,7 @@ export async function resolveSwarmRouteDecision({
           quotaCache: effectiveQuotaCache,
           threshold: qf.threshold,
           softThreshold: qf.softThreshold,
+          hardEnabled: qf.hardEnabled !== false,
           now,
           providers: effectiveProviders,
           rawFallbackId: cand,
@@ -2245,7 +2254,9 @@ export async function resolveSwarmRouteDecision({
         const healthMap = resolveHealthMap(healthStore)
         const isCoolingRef = ref => (Number(healthMap[ref]?.cooldownUntil) || 0) > now
         if (lowThirdParty) {
-          if (!isCoolingRef(lowThirdParty.ref) && !checkSupplier(lowThirdParty.ref)?.low) {
+          // With the hard stage off nothing is ever `low`, so exhaustion has to be ruled out on its own
+          const lowSupplierCheck = checkSupplier(lowThirdParty.ref)
+          if (!isCoolingRef(lowThirdParty.ref) && !lowSupplierCheck?.low && !lowSupplierCheck?.exhausted) {
             const resolved = resolveCandidateWithPolicy(lowCand, {
               complexity: classification.complexity,
               roleEffort,
@@ -2277,11 +2288,12 @@ export async function resolveSwarmRouteDecision({
               quotaCache: effectiveQuotaCache,
               threshold: qf.threshold,
               softThreshold: qf.softThreshold,
+              hardEnabled: qf.hardEnabled !== false,
               now,
               providers: effectiveProviders,
               rawFallbackId: lowCand,
             })
-            const strictlyHealthier = !lowCheck.low && (
+            const strictlyHealthier = !lowCheck.low && lowCheck.available !== false && (
               lowCheck.remainingFraction === null
               || quotaCheck.remainingFraction === null
               || lowCheck.remainingFraction > quotaCheck.remainingFraction

@@ -1470,6 +1470,7 @@ describe('ccpa_hybrid_server', () => {
       enabled: true,
       softThreshold: 0.35,
       softAction: 'downshift_effort',
+      hardEnabled: true,
       threshold: 0.2,
       fallbackModel: '',
       fallbackChain: [],
@@ -1499,6 +1500,7 @@ describe('ccpa_hybrid_server', () => {
       enabled: false,
       softThreshold: 0.95,
       softAction: 'downshift_effort',
+      hardEnabled: true,
       threshold: 0.95,
       fallbackModel: 'soul::deepseek-v4.1-flash-1214',
       fallbackChain: [],
@@ -1731,6 +1733,7 @@ describe('ccpa_hybrid_server', () => {
       enabled: true,
       softThreshold: 0.3,
       softAction: 'use_low_model',
+      hardEnabled: true,
       threshold: 0.3,
       fallbackModel: 'soul::deepseek-v4.1-flash-1214',
       fallbackChain: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'],
@@ -2033,5 +2036,48 @@ describe('ccpa_hybrid_server', () => {
     const stExpired = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
     assert.equal(stExpired.json.nativeQuota.byModelId['claude-opus-5-5-high'].remainingFraction, 1)
     assert.ok(!stExpired.json.nativeQuota.lowQuotaModels.some(m => m.modelId === 'claude-opus-5-5-high'))
+  })
+
+  it('persists hardEnabled and reports no low-quota models while the hard stage is off', async () => {
+    const resetTime = new Date(Date.now() + 24 * 3600_000).toISOString()
+    for (const [patch, expectedLow] of [
+      [{}, ['claude-opus-5-5-high', 'gemini-4-neon-high']],
+      [{ threshold: 0 }, ['claude-opus-5-5-high']],
+      [{ hardEnabled: false, threshold: 0.3, softThreshold: 0.25 }, []],
+      [{ enabled: false }, []],
+    ]) {
+      const dir = makeTmpDir()
+      const cfgPath = join(dir, 'hybrid-config.json')
+      saveHybridConfig({ swarmQuotaFallback: patch }, cfgPath)
+      // A later unrelated save must not switch the stage back on or clamp the soft threshold
+      saveHybridConfig({ swarmQuotaFallback: { respectRoleEffort: false } }, cfgPath)
+      const saved = loadHybridConfig(cfgPath).swarmQuotaFallback
+      assert.equal(saved.hardEnabled, patch.hardEnabled ?? true)
+      assert.equal(saved.softThreshold, patch.softThreshold ?? 0.35)
+
+      writeFileSync(join(dir, 'native-quota-cache.json'), JSON.stringify({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        models: {
+          'claude-opus-5-5-high': { remainingFraction: 0, resetTime, available: true },
+          'gemini-4-neon-high': { remainingFraction: 0.09, resetTime, available: true },
+        },
+      }))
+      const hybrid = createCcpaHybridServer({
+        port: 0,
+        upstreamUrl: 'http://127.0.0.1:9',
+        slotsPath: join(dir, 'slots.json'),
+        healthStorePath: join(dir, 'health.json'),
+        configPath: cfgPath,
+        providersLoader: () => SAMPLE_PROVIDERS,
+        codec: createMockCodec(),
+      })
+      await hybrid.start()
+      cleanups.push(() => hybrid.stop())
+      const { json } = await httpRequest(`${hybrid.url}/__supplier_hybrid_status`)
+      assert.equal(json.config.swarmQuotaFallback.hardEnabled, patch.hardEnabled ?? true)
+      assert.equal(json.nativeQuota.modelCount, 2)
+      assert.deepEqual(json.nativeQuota.lowQuotaModels.map(m => m.modelId), expectedLow, JSON.stringify(patch))
+    }
   })
 })

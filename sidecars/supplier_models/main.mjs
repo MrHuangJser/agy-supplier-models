@@ -117,6 +117,7 @@ const DEFAULT_SWARM_QUOTA_FALLBACK = {
   enabled: true,
   softThreshold: 0.35,
   softAction: 'downshift_effort',
+  hardEnabled: true,
   threshold: 0.2,
   fallbackModel: '',
   fallbackChain: [],
@@ -831,6 +832,7 @@ export function pickHybridConfigPatch(data) {
     const src = data.swarmQuotaFallback
     const fb = {}
     if (typeof src.enabled === 'boolean') fb.enabled = src.enabled
+    if (typeof src.hardEnabled === 'boolean') fb.hardEnabled = src.hardEnabled
     if (typeof src.softThreshold === 'number' || (typeof src.softThreshold === 'string' && src.softThreshold.trim() !== '')) {
       const n = Number(src.softThreshold)
       if (Number.isFinite(n)) fb.softThreshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
@@ -843,7 +845,7 @@ export function pickHybridConfigPatch(data) {
       const n = Number(src.threshold)
       if (Number.isFinite(n)) fb.threshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
     }
-    if (fb.softThreshold !== undefined && fb.threshold !== undefined && fb.softThreshold > 0 && fb.softThreshold < fb.threshold) {
+    if (fb.hardEnabled !== false && fb.softThreshold !== undefined && fb.threshold !== undefined && fb.softThreshold > 0 && fb.softThreshold < fb.threshold) {
       fb.softThreshold = fb.threshold
     }
     if (typeof src.fallbackModel === 'string') fb.fallbackModel = src.fallbackModel.trim()
@@ -958,6 +960,7 @@ function normalizeSwarmQuotaFallbackConfig(raw = {}) {
     enabled: DEFAULT_SWARM_QUOTA_FALLBACK.enabled,
     softThreshold: DEFAULT_SWARM_QUOTA_FALLBACK.softThreshold,
     softAction: DEFAULT_SWARM_QUOTA_FALLBACK.softAction,
+    hardEnabled: DEFAULT_SWARM_QUOTA_FALLBACK.hardEnabled,
     threshold: DEFAULT_SWARM_QUOTA_FALLBACK.threshold,
     fallbackModel: '',
     fallbackChain: [],
@@ -966,6 +969,7 @@ function normalizeSwarmQuotaFallbackConfig(raw = {}) {
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
   if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled
+  if (typeof raw.hardEnabled === 'boolean') out.hardEnabled = raw.hardEnabled
   if (typeof raw.threshold === 'number' || (typeof raw.threshold === 'string' && raw.threshold.trim() !== '')) {
     const n = Number(raw.threshold)
     if (Number.isFinite(n)) out.threshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
@@ -974,7 +978,7 @@ function normalizeSwarmQuotaFallbackConfig(raw = {}) {
     const n = Number(raw.softThreshold)
     if (Number.isFinite(n)) out.softThreshold = Math.round(Math.min(0.95, Math.max(0, n)) * 1000) / 1000
   }
-  if (out.softThreshold > 0 && out.softThreshold < out.threshold) {
+  if (out.hardEnabled && out.softThreshold > 0 && out.softThreshold < out.threshold) {
     out.softThreshold = out.threshold
   }
   if (typeof raw.softAction === 'string') {
@@ -1049,7 +1053,7 @@ function isInternalNativeModelId(id) {
     || /-image$/.test(s)
 }
 
-export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), staleMs = NATIVE_QUOTA_STALE_MS, threshold = 0.2 } = {}) {
+export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), staleMs = NATIVE_QUOTA_STALE_MS, threshold = 0.2, hardEnabled = true } = {}) {
   const dir = String(dataDir || '').trim() || String(process.env.AGY_SUPPLIER_DATA_DIR || '').trim() || dirname(defaultLocalConfigPath())
   const cachePath = join(dir, 'native-quota-cache.json')
   const raw = readJsonSafe(cachePath)
@@ -1115,7 +1119,7 @@ export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), sta
 
     byModelId[modelId] = { displayName, remainingFraction: effFrac, resetTime, resetPassed, available, state, bindingWindow, pool }
 
-    const isLow = (!disabled) && (
+    const isLow = hardEnabled && (!disabled) && (
       available === false
       || (effFrac !== null && !resetPassed && effFrac <= threshold && (isFresh || (Number.isFinite(resetMs) && resetMs > now) || reconciled.overriddenByBucket))
     )
@@ -1500,6 +1504,7 @@ export function createHybridController({
     if (!nativeQuota || !Number(nativeQuota.modelCount) || (!Array.isArray(nativeQuota.models) && configWatchDir)) {
       const diskQuota = buildNativeQuotaSummaryFromDisk(configWatchDir || dirname(defaultLocalConfigPath()), {
         threshold: hybridConfig.swarmQuotaFallback?.threshold ?? 0.2,
+        hardEnabled: hybridConfig.swarmQuotaFallback?.enabled !== false && hybridConfig.swarmQuotaFallback?.hardEnabled !== false,
       })
       if (!nativeQuota || !Number(nativeQuota.modelCount)) {
         nativeQuota = diskQuota
@@ -2489,6 +2494,7 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .supplier-quota-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .prov-quota-strip{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
 .quota-warn{padding:6px 9px;border-radius:8px;background:color-mix(in srgb,var(--ag-warn) 12%,transparent);border:1px solid color-mix(in srgb,var(--ag-warn) 32%,transparent);color:var(--ag-warn-fg);font-size:11px;line-height:15px;word-break:break-word}
+.is-dimmed{opacity:.52;transition:opacity .15s ease}
 .roles-list{display:flex;flex-direction:column;gap:8px}
 .role-card{padding:10px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
 .role-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
@@ -2698,7 +2704,7 @@ const RESERVED_ROLE_IDS = new Set(['worker', 'verifier', 'researcher', 'monitor'
 const CUSTOM_ROLE_ID_RE = /^[a-z][a-z0-9_-]{1,31}$/
 const EFFORT_SUFFIX_RE = /-(?:off|minimal|low|medium|high|xhigh|max)$/i
 const SOFT_QUOTA_THRESHOLDS = [0, 0.25, 0.35, 0.5]
-const HARD_QUOTA_THRESHOLDS = [0.1, 0.2, 0.3]
+const HARD_QUOTA_THRESHOLDS = [0, 0.1, 0.2, 0.3]
 const DEFAULT_ROLE_EFFORT_UI = {
   worker: { mode: 'auto', minEffort: '', maxEffort: '' },
   verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
@@ -2983,7 +2989,8 @@ function readNormalizedQuotaFallback(raw) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const threshold = typeof src.threshold === 'number' && Number.isFinite(src.threshold) ? src.threshold : 0.2
   let softThreshold = typeof src.softThreshold === 'number' && Number.isFinite(src.softThreshold) ? src.softThreshold : 0.35
-  if (softThreshold > 0 && softThreshold < threshold) softThreshold = threshold
+  const hardEnabled = src.hardEnabled !== false
+  if (hardEnabled && softThreshold > 0 && softThreshold < threshold) softThreshold = threshold
   const act = String(src.softAction || 'downshift_effort').trim().toLowerCase()
   const softAction = ['none', 'downshift_effort', 'use_low_model'].includes(act) ? act : 'downshift_effort'
   const chain = Array.isArray(src.fallbackChain) ? src.fallbackChain.map(s => String(s || '').trim()).filter(Boolean).slice(0, 6) : []
@@ -2991,12 +2998,17 @@ function readNormalizedQuotaFallback(raw) {
     enabled: src.enabled !== false,
     softThreshold,
     softAction,
+    hardEnabled,
     threshold,
     fallbackModel: String(src.fallbackModel || '').trim(),
     fallbackChain: chain,
     respectRoleEffort: src.respectRoleEffort !== false,
     roleFallbacks: src.roleFallbacks && typeof src.roleFallbacks === 'object' ? src.roleFallbacks : {},
   }
+}
+// With the hard stage off only true exhaustion still counts as critical.
+function effectiveHardThreshold(qf) {
+  return qf.hardEnabled ? qf.threshold : 0
 }
 function readRoleFallback(qf, roleId) {
   const src = Object.hasOwn(qf.roleFallbacks, roleId) ? qf.roleFallbacks[roleId] : null
@@ -3011,7 +3023,8 @@ function readRoleFallback(qf, roleId) {
 }
 // Pools come first: many models share one pool, so listing each model repeats the same figure.
 function buildLowQuotaSummary(nq, qf) {
-  const limit = Math.max(qf.threshold, qf.softThreshold || 0)
+  if (!qf.enabled || (!qf.hardEnabled && qf.softThreshold <= 0)) return ''
+  const limit = Math.max(effectiveHardThreshold(qf), qf.softThreshold)
   const format = list => list
     .sort((a, b) => a.frac - b.frac)
     .map(item => item.name + ' (' + Math.round(item.frac * 100) + '%)')
@@ -3026,7 +3039,7 @@ function buildLowQuotaSummary(nq, qf) {
     low = nq.models
       .filter(m => !m.disabled && m.recommended !== false)
       .map(m => ({ name: m.displayName || m.baseModelId, frac: m.resetPassed ? 1 : m.remainingFraction, blocked: m.available === false }))
-      .filter(m => m.blocked || (typeof m.frac === 'number' && m.frac <= limit))
+      .filter(m => (m.blocked && qf.hardEnabled) || (typeof m.frac === 'number' && m.frac <= limit))
   } else if (Array.isArray(nq?.lowQuotaModels)) {
     low = nq.lowQuotaModels
       .filter(m => !/^tab_|-(?:sonar|tiered|worker-agy|image)$/i.test(String(m.modelId || '')))
@@ -3315,15 +3328,16 @@ function formatBindingWindowShort(win) {
   return ''
 }
 function appendQuotaThresholdTicks(bar, qf) {
+  if (!qf.enabled) return
   const hardPct = Math.round(qf.threshold * 100)
   const softPct = Math.round(qf.softThreshold * 100)
-  if (qf.threshold > 0 && qf.threshold < 1) {
+  if (qf.hardEnabled && qf.threshold > 0 && qf.threshold < 1) {
     const hardTick = el('span', 'quota-tick hard')
     hardTick.style.left = hardPct + '%'
     hardTick.title = t("硬阈值 {0}%", hardPct)
     bar.appendChild(hardTick)
   }
-  if (qf.softThreshold > qf.threshold && qf.softThreshold < 1) {
+  if (qf.softThreshold > effectiveHardThreshold(qf) && qf.softThreshold < 1) {
     const softTick = el('span', 'quota-tick soft')
     softTick.style.left = softPct + '%'
     softTick.title = t("软阈值 {0}%", softPct)
@@ -3343,7 +3357,7 @@ function toPercent(frac) {
 }
 function supplierQuotaSeverity(frac, hasCredits, exhausted, qf) {
   if (exhausted) return 'bad'
-  const sev = quotaSeverity(frac, true, qf.threshold, qf.softThreshold)
+  const sev = quotaSeverity(frac, true, effectiveHardThreshold(qf), qf.softThreshold)
   return hasCredits && sev === 'bad' ? 'warn' : sev
 }
 function formatSupplierWindowLabel(name) {
@@ -4134,7 +4148,7 @@ function renderQuotaPanel(h) {
       ? Math.min(1, Math.max(0, m.resetPassed ? 1 : m.remainingFraction))
       : null
     const pct = frac !== null ? Math.round(frac * 100) : null
-    const sev = m.disabled ? 'bad' : quotaSeverity(frac, m.available, qf.threshold, qf.softThreshold)
+    const sev = m.disabled ? 'bad' : quotaSeverity(frac, m.available, effectiveHardThreshold(qf), qf.softThreshold)
 
     const barWrap = el('div', 'quota-bar-wrap')
     const bar = el('div', 'quota-bar')
@@ -4207,7 +4221,7 @@ function renderQuotaPanel(h) {
         : null
       if (effFrac !== null) {
         const effPct = Math.round(effFrac * 100)
-        const effSev = quotaSeverity(effFrac, true, qf.threshold, qf.softThreshold)
+        const effSev = quotaSeverity(effFrac, true, effectiveHardThreshold(qf), qf.softThreshold)
         const pillText = effPct === 0 ? t("已耗尽 0%") : t("剩余 {0}%", effPct)
         right.appendChild(el('span', 'tag ' + effSev, pillText))
       }
@@ -4225,7 +4239,7 @@ function renderQuotaPanel(h) {
           ? Math.min(1, Math.max(0, b.resetPassed ? 1 : b.remainingFraction))
           : null
         const pct = frac !== null ? Math.round(frac * 100) : null
-        const sev = b.disabled ? 'bad' : quotaSeverity(frac, true, qf.threshold, qf.softThreshold)
+        const sev = b.disabled ? 'bad' : quotaSeverity(frac, true, effectiveHardThreshold(qf), qf.softThreshold)
         const pctText = b.disabled
           ? '—'
           : (pct === null ? '—' : (b.resetPassed ? t("已重置 {0}%", pct) : (pct + '%')))
@@ -4310,7 +4324,7 @@ function buildRoleQuotaBadge(nq, modelVal, qf) {
   if (typeof q.remainingFraction === 'number' && Number.isFinite(q.remainingFraction)) {
     const frac = q.resetPassed ? 1 : q.remainingFraction
     const pct = Math.round(frac * 100)
-    const sev = quotaSeverity(frac, q.available, qf.threshold, qf.softThreshold)
+    const sev = quotaSeverity(frac, q.available, effectiveHardThreshold(qf), qf.softThreshold)
     const txt = q.resetPassed ? t("已重置 {0}%", pct) : t("额度 {0}%", pct)
     const tag = el('span', 'tag ' + sev, txt)
     const tipParts = []
@@ -6023,7 +6037,7 @@ function renderRoutingPanel(h, catalog) {
     const softSeg = el('div', 'seg seg-xs')
     for (const sVal of SOFT_QUOTA_THRESHOLDS) {
       const active = Math.abs(qf.softThreshold - sVal) < 0.001
-      const label = sVal === 0 ? t("关闭 0%") : Math.round(sVal * 100) + '%'
+      const label = sVal === 0 ? t("关闭") : Math.round(sVal * 100) + '%'
       const b = el('button', 'seg-btn' + (active ? ' active' : ''), label)
       b.type = 'button'
       b.dataset.softThreshold = String(sVal)
@@ -6036,7 +6050,7 @@ function renderRoutingPanel(h, catalog) {
     softRow.appendChild(softSeg)
     qNodes.push(softRow)
 
-    const actRow = el('div', 'tier-row')
+    const actRow = el('div', 'tier-row' + (qf.enabled && qf.softThreshold <= 0 ? ' is-dimmed' : ''))
     actRow.appendChild(el('span', 'tier-label', t("软阈值动作")))
     const actSeg = el('div', 'seg seg-xs')
     for (const [aVal, aLbl] of [
@@ -6059,19 +6073,29 @@ function renderRoutingPanel(h, catalog) {
     const hardRow = el('div', 'tier-row')
     hardRow.appendChild(el('span', 'tier-label', t("硬阈值（切换兜底模型）")))
     const hardSeg = el('div', 'seg seg-xs')
+    const hardOffBtn = el('button', 'seg-btn' + (qf.hardEnabled ? '' : ' active'), t("关闭"))
+    hardOffBtn.type = 'button'
+    hardOffBtn.dataset.hardDisabled = '1'
+    hardOffBtn.addEventListener('click', () => {
+      hardOffBtn.disabled = true
+      void saveConfigPatch({ swarmQuotaFallback: { ...qf, hardEnabled: false } })
+    })
+    hardSeg.appendChild(hardOffBtn)
     for (const hVal of HARD_QUOTA_THRESHOLDS) {
-      const active = Math.abs(qf.threshold - hVal) < 0.001
+      const active = qf.hardEnabled && Math.abs(qf.threshold - hVal) < 0.001
       const b = el('button', 'seg-btn' + (active ? ' active' : ''), Math.round(hVal * 100) + '%')
       b.type = 'button'
       b.dataset.quotaThreshold = String(hVal)
+      if (hVal === 0) b.title = t("仅耗尽 (0%) 时切换")
       b.addEventListener('click', () => {
         b.disabled = true
-        void saveConfigPatch({ swarmQuotaFallback: { ...qf, threshold: hVal } })
+        void saveConfigPatch({ swarmQuotaFallback: { ...qf, hardEnabled: true, threshold: hVal } })
       })
       hardSeg.appendChild(b)
     }
     hardRow.appendChild(hardSeg)
     qNodes.push(hardRow)
+    const fallbackStart = qNodes.length
 
     const fbOpts = buildQuotaFallbackModelOptions(catalog, gw, qf.fallbackModel)
     const activeFb = fbOpts.find(o => o.value === qf.fallbackModel) || fbOpts[0]
@@ -6242,6 +6266,10 @@ function renderRoutingPanel(h, catalog) {
     qNodes.push(
       makeSwarmQuotaFallbackSwitch('respectRoleEffort', t("兜底模型沿用角色自动思考档位"), t("触发配额兜底后，继续按当前角色的复杂度与上下限档位对齐第三方模型"), qf.respectRoleEffort, qf),
     )
+
+    // Inactive settings stay clickable so they can be prepared before switching the stage back on
+    const dimFrom = !qf.enabled ? 2 : (qf.hardEnabled ? qNodes.length : fallbackStart)
+    for (const node of qNodes.slice(dimFrom)) node.className += ' is-dimmed'
 
     const lowSummary = buildLowQuotaSummary(nq, qf)
     if (lowSummary) {

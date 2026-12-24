@@ -2167,5 +2167,83 @@ describe('hooks.json + hooks/swarm_default_worker.mjs', () => {
       assert.equal(step.quotaAction, 'soft_model_stepdown')
       assert.ok(step.resolvedModel.startsWith('zhipu/glm-5.4'), step.resolvedModel)
     })
+
+    describe('switching quota stages off', () => {
+      const auto = { roleEffort: { worker: { mode: 'auto', minEffort: '', maxEffort: '' } } }
+      const nativeQuota = (base, entry) => ({
+        quotaCache: {
+          updatedAt: new Date().toISOString(),
+          models: Object.fromEntries(['low', 'medium', 'high'].map(e => [`${base}-${e}`, { resetTime: resetsAt, available: true, ...entry }])),
+        },
+      })
+      const healthy = quotas({ claude: 90, codex: 90, zhipu: 90 })
+      const viaGemini = (entry, quotaFallback) => route(healthy, { ...auto, defaultWorker: 'gemini-4-neon-high', quotaFallback }, nativeQuota('gemini-4-neon', entry))
+      const viaClaude = (claude, quotaFallback, routing = {}) => route(quotas({ claude, codex: 90, zhipu: 90 }), { ...auto, ...routing, quotaFallback })
+      const CONGESTED = { remainingFraction: 0, available: false, state: 'MODEL_AVAILABILITY_STATE_CONGESTED' }
+
+      it('hardEnabled: false never falls back, while the soft stage runs on its own threshold', async () => {
+        assert.equal(normalizeSwarmQuotaFallback({}).hardEnabled, true)
+        const norm = normalizeSwarmQuotaFallback({ hardEnabled: false, threshold: 0.3, softThreshold: 0.25 })
+        assert.deepEqual([norm.hardEnabled, norm.threshold, norm.softThreshold], [false, 0.3, 0.25])
+
+        assert.equal((await viaGemini(CONGESTED, {})).quotaAction, 'fallback', 'the hard stage is on by default')
+        assert.equal((await viaClaude(0, {})).quotaAction, 'fallback')
+
+        const off = { hardEnabled: false, threshold: 0.3, softThreshold: 0 }
+        for (const decision of [await viaGemini(CONGESTED, off), await viaClaude(0, off)]) {
+          assert.equal(decision.quotaAction, 'none')
+          assert.equal(decision.quotaFallback, false)
+          assert.equal(decision.resolvedModel, decision.originalModel)
+        }
+
+        const softOnly = { ...off, softThreshold: 0.25 }
+        for (const [remaining, action] of [[0, 'soft_effort_downshift'], [24, 'soft_effort_downshift'], [28, 'none']]) {
+          const native = await viaGemini({ remainingFraction: remaining / 100 }, softOnly)
+          const thirdParty = await viaClaude(remaining, softOnly)
+          assert.equal(native.quotaAction, action, `native ${remaining}%`)
+          assert.equal(thirdParty.quotaAction, action, `third-party ${remaining}%`)
+          assert.equal(native.quotaFallback || thirdParty.quotaFallback, false)
+        }
+        const check = checkNativeModelQuota('gemini-4-neon-high', {
+          ...nativeQuota('gemini-4-neon', { remainingFraction: 0.1 }), threshold: 0.3, softThreshold: 0.25, hardEnabled: false,
+        })
+        assert.deepEqual([check.checked, check.low, check.softLow], [true, false, true])
+      })
+
+      it('hardEnabled: false does not step down onto an exhausted low model', async () => {
+        const quotaFallback = { hardEnabled: false, softThreshold: 0.25, softAction: 'use_low_model' }
+        const routing = { ...auto, roleEscalation: { worker: { lowModel: ZHIPU } }, quotaFallback }
+        assert.equal((await route(quotas({ claude: 20, codex: 90, zhipu: 90 }), routing)).quotaAction, 'soft_model_stepdown')
+        assert.equal((await route(quotas({ claude: 20, codex: 90, zhipu: 0 }), routing)).quotaAction, 'soft_effort_downshift')
+      })
+
+      it('threshold: 0 only falls back once a model is exhausted', async () => {
+        const quotaFallback = { hardEnabled: true, threshold: 0, softThreshold: 0, fallbackModel: ZHIPU }
+        const gemini = await viaGemini({ remainingFraction: 0.09 }, quotaFallback)
+        assert.equal(gemini.quotaAction, 'none')
+        assert.equal(gemini.resolvedModel, gemini.originalModel)
+
+        const claude = await route(healthy, { ...auto, defaultWorker: 'claude-opus-5-5-high', quotaFallback }, nativeQuota('claude-opus-5-5', { remainingFraction: 0 }))
+        assert.equal(claude.quotaAction, 'fallback')
+        assert.match(claude.resolvedModel, /^zhipu\/glm-5\.4/)
+        assert.equal((await viaClaude(9, quotaFallback)).quotaAction, 'none')
+        assert.equal((await viaClaude(0, quotaFallback)).quotaAction, 'fallback')
+      })
+
+      it('enabled: false ignores native and third-party quotas alike', async () => {
+        const quotaFallback = { enabled: false, hardEnabled: true, threshold: 0.3, softThreshold: 0.5 }
+        for (const decision of [
+          await viaGemini(CONGESTED, quotaFallback),
+          await viaGemini({ remainingFraction: 0.4 }, quotaFallback),
+          await viaClaude(0, quotaFallback),
+          await viaClaude(40, quotaFallback),
+        ]) {
+          assert.equal(decision.quotaAction, 'none')
+          assert.equal(decision.quotaAdjusted, false)
+          assert.equal(decision.quotaRemaining, null)
+          assert.equal(decision.resolvedModel, decision.originalModel)
+        }
+      })
+    })
   })
 })
