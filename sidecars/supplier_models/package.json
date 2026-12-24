@@ -1,6 +1,6 @@
 {
   "name": "agy-supplier-models-sidecar",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Antigravity Native CCPA Hybrid Gateway sidecar for Google OAuth and third-party supplier model coexistence.",

@@ -71,7 +71,7 @@
      ```
 
 3. **核对清单文件（严禁手改 `config.json`）**
-   - 验证 `$TARGET/plugin.json`（`name: "agy-supplier-models"`, `displayName: "供应商模型直连"`, `version: "2.0.0"`）与 `$TARGET/sidecars/supplier_models/sidecar.json` 存在且可解析。
+   - 验证 `$TARGET/plugin.json`（`name: "agy-supplier-models"`, `displayName: "供应商模型直连"`, `version: "2.1.0"`）与 `$TARGET/sidecars/supplier_models/sidecar.json` 存在且可解析。
    - **严禁**手动编辑 `~/.gemini/config/config.json`，也**不要**在终端里调用受限的 `JetboxWriteState` / `DeletePlugin` / `InstallCustomization` RPC。
    - **不要**手动执行任何 daemon 安装脚本，也**不要**手动修改 `~/.zshrc` / `~/.bashrc`：插件启用后，sidecar `main.mjs` 会自动执行 `autoBootstrap`——拉起本地 `127.0.0.1:50110` 后台混合网关（macOS `LaunchAgent` / Linux `systemd --user` / 跨平台后台进程，异常自动回退进程内运行）、幂等写入 `CLOUD_CODE_URL` 供冷启复用，并自动调用 `SetCloudCodeURL` + `GetUserStatus` 完成实时热激活。
 
