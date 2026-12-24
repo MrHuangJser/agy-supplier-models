@@ -7284,8 +7284,8 @@ if (isMain) {
     const providers = loadCatalog()
     const pub = publicCatalog(providers)
     return {
-      version: VERSION,
-      commit: GIT_COMMIT,
+      version: resolvePluginVersion(),
+      commit: resolveGitShortSha(),
       plugin: 'agy-supplier-models',
       providers: pub.length,
       models: pub.reduce((sum, p) => sum + p.models.length, 0),
