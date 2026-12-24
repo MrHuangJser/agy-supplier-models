@@ -29,9 +29,56 @@ import {
   SUPPLIER_QUOTA_UNSUPPORTED_TTL_MS,
 } from './supplier_quota.mjs'
 
+import {
+  generateSwarmAutoAssignment,
+} from './swarm_auto_assign.mjs'
+
 const here = dirname(fileURLToPath(import.meta.url))
-const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|swarm_role_classifier\.mjs|supplier_quota\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+function resolvePluginVersion() {
+  for (const rel of ['../../plugin.json', './package.json']) {
+    try {
+      const parsed = JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8'))
+      const v = String(parsed?.version || '').trim()
+      if (v) return v
+    } catch {}
+  }
+  return '0.0.0'
+}
+function resolveGitShortSha() {
+  try {
+    let gitDir = join(here, '..', '..', '.git')
+    if (!existsSync(gitDir)) return ''
+    try {
+      const statHead = readFileSync(gitDir, 'utf8').trim()
+      const m = /^gitdir:\s*(.+)$/i.exec(statHead)
+      if (m) gitDir = join(here, '..', '..', m[1].trim())
+    } catch {}
+    const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim()
+    if (/^[0-9a-f]{7,40}$/i.test(head)) return head.slice(0, 7)
+    const refMatch = /^ref:\s*(.+)$/i.exec(head)
+    if (!refMatch) return ''
+    const refName = refMatch[1].trim()
+    const loosePath = join(gitDir, refName)
+    if (existsSync(loosePath)) {
+      const sha = readFileSync(loosePath, 'utf8').trim()
+      if (/^[0-9a-f]{7,40}$/i.test(sha)) return sha.slice(0, 7)
+    }
+    const packedPath = join(gitDir, 'packed-refs')
+    if (existsSync(packedPath)) {
+      for (const line of readFileSync(packedPath, 'utf8').split(/\r?\n/)) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue
+        const parts = line.trim().split(/\s+/)
+        if (parts.length >= 2 && parts[1] === refName && /^[0-9a-f]{7,40}$/i.test(parts[0])) {
+          return parts[0].slice(0, 7)
+        }
+      }
+    }
+  } catch {}
+  return ''
+}
+const VERSION = resolvePluginVersion()
+const GIT_COMMIT = resolveGitShortSha()
+const CORE_FILES = /^(?:main\.mjs|provider\.mjs|health\.mjs|ccpa_hybrid_server\.mjs|hybrid_daemon\.mjs|ccpa_codec\.mjs|slot_registry\.mjs|model_metadata_catalog\.mjs|swarm_role_classifier\.mjs|swarm_auto_assign\.mjs|supplier_quota\.mjs|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 const DEFAULT_HYBRID_PORT_FALLBACK = 50110
 const DEFAULT_SHARED_STORE = join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-powertools', 'ai-providers.json')
 const VALID_PROTOCOLS = new Set(['openai', 'openai-responses', 'anthropic', 'gemini'])
@@ -1975,6 +2022,57 @@ export async function runRoleClassifyPreview(data = {}, {
   }
 }
 
+export async function runSwarmAutoAssign(data = {}, {
+  getHybridConfig = null,
+  getHybridStatus = null,
+  getSupplierQuotas = null,
+  providers = null,
+  healthStore = undefined,
+  nativeQuota = undefined,
+  dataDir = undefined,
+  fetchImpl = undefined,
+  streamCompletionImpl = undefined,
+  timeoutMs = undefined,
+  locale = undefined,
+} = {}) {
+  try {
+    const hybridConfig = typeof getHybridConfig === 'function'
+      ? (await getHybridConfig()) || defaultHybridConfigFallback()
+      : defaultHybridConfigFallback()
+    const hybridStatus = typeof getHybridStatus === 'function'
+      ? (await getHybridStatus().catch(() => null))
+      : null
+    const gatewayEntries = Array.isArray(hybridStatus?.gatewayStatus?.entries)
+      ? hybridStatus.gatewayStatus.entries
+      : []
+    const supplierQuotas = typeof getSupplierQuotas === 'function'
+      ? (await getSupplierQuotas())
+      : undefined
+    const resolvedProviders = Array.isArray(providers) ? providers : loadCatalog()
+    const evaluatorModel = String(data?.evaluatorModel || 'auto').trim() || 'auto'
+    const evaluatorReasoning = String(data?.evaluatorReasoning || 'auto').trim().toLowerCase() || 'auto'
+    const effectiveLocale = String(data?.locale || locale || readPreferredLocale() || 'zh-CN').trim()
+
+    return await generateSwarmAutoAssignment({
+      evaluatorModel,
+      evaluatorReasoning,
+      currentConfig: hybridConfig,
+      providers: resolvedProviders,
+      gatewayEntries,
+      healthStore,
+      nativeQuota,
+      supplierQuotas,
+      dataDir,
+      locale: effectiveLocale,
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...(streamCompletionImpl ? { streamCompletionImpl } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    })
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) }
+  }
+}
+
 // dataDir defaults to the directory the /swarm hook reads, so routing sees the quotas shown in the console.
 export function createSupplierQuotaService({
   dataDir = resolveSwarmDataDir(),
@@ -2365,6 +2463,38 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .sim-box{display:flex;flex-direction:column;gap:7px}
 .sim-result{padding:8px 10px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:4px;font-size:11px;line-height:16px}
 .sim-result-badges{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+@keyframes agSpin{to{transform:rotate(360deg)}}
+@keyframes agShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+@keyframes agFadeSlide{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+.ag-spinner{display:inline-block;width:12px;height:12px;border-radius:50%;border:2px solid color-mix(in srgb,var(--ag-accent) 28%,transparent);border-top-color:var(--ag-accent);animation:agSpin .75s linear infinite;flex:none;vertical-align:-2px}
+.auto-drawer-enter{animation:agFadeSlide .18s ease-out}
+.auto-loading-card{padding:10px 12px;border-radius:9px;border:1px solid color-mix(in srgb,var(--ag-accent) 32%,transparent);background:color-mix(in srgb,var(--ag-accent) 6%,var(--ag-surface));display:flex;flex-direction:column;gap:8px;animation:agFadeSlide .18s ease-out}
+.auto-loading-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.auto-loading-title{display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:600;color:var(--ag-fg);min-width:0}
+.auto-loading-elapsed{font:600 11px/15px ui-monospace,Consolas,monospace;color:var(--ag-accent-fg);font-variant-numeric:tabular-nums;white-space:nowrap;flex:none}
+.auto-progress{height:4px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 10%,transparent);overflow:hidden}
+.auto-progress-bar{height:100%;width:100%;border-radius:999px;background:linear-gradient(90deg,transparent 0%,color-mix(in srgb,var(--ag-accent) 35%,transparent) 25%,var(--ag-accent) 50%,color-mix(in srgb,var(--ag-accent) 35%,transparent) 75%,transparent 100%);background-size:200% 100%;animation:agShimmer 1.35s linear infinite}
+.auto-steps{display:flex;flex-wrap:wrap;gap:5px}
+.auto-step{font-size:10.5px;line-height:15px;padding:1px 7px;border-radius:999px;border:1px solid var(--ag-border);color:var(--ag-muted);background:var(--ag-surface);transition:all .18s ease}
+.auto-step.done{color:var(--ag-ok-fg);border-color:color-mix(in srgb,var(--ag-ok) 35%,transparent);background:color-mix(in srgb,var(--ag-ok) 10%,transparent)}
+.auto-step.active{color:var(--ag-accent-fg);border-color:color-mix(in srgb,var(--ag-accent) 42%,transparent);background:color-mix(in srgb,var(--ag-accent) 12%,transparent);font-weight:500}
+.auto-skeleton-list{display:flex;flex-direction:column;gap:6px}
+.auto-skeleton{height:46px;border-radius:8px;border:1px solid var(--ag-border);background:linear-gradient(90deg,var(--ag-surface) 25%,color-mix(in srgb,var(--ag-fg) 7%,var(--ag-surface)) 50%,var(--ag-surface) 75%);background-size:200% 100%;animation:agShimmer 1.4s ease-in-out infinite}
+.auto-plan-list{display:flex;flex-direction:column;gap:6px;margin-top:2px;transition:opacity .18s ease}
+.auto-plan-list.is-stale{opacity:.42;pointer-events:none}
+.auto-plan-item{padding:7px 9px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:5px;animation:agFadeSlide .2s ease-out}
+.auto-plan-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.auto-plan-role{font-size:11.5px;font-weight:600;color:var(--ag-fg);display:inline-flex;align-items:center;gap:5px}
+.auto-plan-controls{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;max-width:100%}
+.auto-plan-val{font-size:11px;font-family:ui-monospace,Consolas,monospace;color:var(--ag-ok-fg);word-break:break-all}
+.auto-plan-reason{font-size:11px;line-height:15px;color:var(--ag-muted)}
+.auto-sub-rows{display:flex;flex-direction:column;gap:4px;padding-top:2px}
+.auto-sub-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.auto-sub-lbl{font-size:11px;color:var(--ag-muted);white-space:nowrap}
+.auto-fb-chips{display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding-top:2px}
+.auto-fb-chip{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;line-height:16px;padding:1px 6px;border-radius:6px;border:1px solid var(--ag-border-strong);background:var(--ag-elevated);color:var(--ag-fg);font-family:ui-monospace,Consolas,monospace}
+.auto-fb-chip button{appearance:none;border:0;background:transparent;color:var(--ag-muted);cursor:pointer;padding:0 2px;font-size:12px;line-height:1}
+.auto-fb-chip button:hover{color:var(--ag-bad-fg)}
 .log-list{display:flex;flex-direction:column;gap:0;max-height:220px;overflow-y:auto;padding:0;border-radius:0;border:0;background:transparent}
 .log-item{display:flex;flex-direction:column;gap:3px;padding:7px 6px;border-radius:6px;border-bottom:1px solid var(--ag-border);font-size:11px;line-height:15px;transition:background-color .12s ease}
 .log-item:last-child{border-bottom:0}
@@ -2478,8 +2608,9 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
       <div class="card bento-card" id="rolesCard" data-card-id="roles" data-default-cols="8" draggable="true">
         <div class="head">
           <div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="rolesTitle">蜂群分角色模型路由</h2></div>
-          <div class="btns"><button id="addCustomRoleBtn" type="button" class="btn primary">+ 添加自定义角色</button><button type="button" class="bento-span-btn" data-span-for="roles" title="切换卡片宽度">⤡</button></div>
+          <div class="btns"><button id="autoAssignSwarmBtn" type="button" class="btn">✨ 智能自动分配</button><button id="addCustomRoleBtn" type="button" class="btn primary">+ 添加自定义角色</button><button type="button" class="bento-span-btn" data-span-for="roles" title="切换卡片宽度">⤡</button></div>
         </div>
+        <div id="autoAssignWrap"></div>
         <div id="customRoleFormWrap"></div>
         <div id="rolesList" class="roles-list muted">读取状态中…</div>
       </div>
@@ -2506,7 +2637,7 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 const { locale, t, diagnostic } = ${localeExpression(preferredLocale)}
 document.documentElement.lang = locale
 document.title = t('供应商模型控制台')
-for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#headerRefreshBtn": "热刷新原生模型", "#tabBtnOverview": "概览与额度", "#tabBtnRouting": "蜂群智能路由", "#tabBtnProviders": "供应商管理", "#resetLayoutBtn": "重置布局", "#hybridTitle": "原生混合网关 (OAuth + 第三方共存)", "#hybridBox": "读取状态中…", "#quotaTitle": "原生模型额度", "#quotaRefreshBtn": "刷新额度", "#quotaBox": "读取状态中…", "#rolesTitle": "蜂群分角色模型路由", "#addCustomRoleBtn": "+ 添加自定义角色", "#rolesList": "读取状态中…", "#providersTitle": "供应商与模型管理", "#addProviderBtn": "+ 添加供应商", "#providerList": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态"})) {
+for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#headerRefreshBtn": "热刷新原生模型", "#tabBtnOverview": "概览与额度", "#tabBtnRouting": "蜂群智能路由", "#tabBtnProviders": "供应商管理", "#resetLayoutBtn": "重置布局", "#hybridTitle": "原生混合网关 (OAuth + 第三方共存)", "#hybridBox": "读取状态中…", "#quotaTitle": "原生模型额度", "#quotaRefreshBtn": "刷新额度", "#quotaBox": "读取状态中…", "#rolesTitle": "蜂群分角色模型路由", "#autoAssignSwarmBtn": "✨ 智能自动分配", "#addCustomRoleBtn": "+ 添加自定义角色", "#rolesList": "读取状态中…", "#providersTitle": "供应商与模型管理", "#addProviderBtn": "+ 添加供应商", "#providerList": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态"})) {
   document.querySelector(selector).textContent = t(label)
 }
 const token = new URLSearchParams(location.search).get('token') || ''
@@ -2598,12 +2729,14 @@ let routingLogLoading = false
 let routingLogError = ''
 let confirmDeleteRoleId = ''
 let customRoleForm = null
+let autoAssignState = null
 let simInitialized = false
 let simRunning = false
 let simResult = null
 let simError = ''
 let lastHybridData = null
 let lastCatalogData = []
+let lastHealthData = {}
 let lastProvidersData = []
 let confirmDeleteId = ''
 let providerForm = null
@@ -2621,10 +2754,12 @@ function syncTheme() {
     document.documentElement.dataset.theme = lum < 0.4 ? 'dark' : 'light'
   } catch {}
 }
-async function postApi(path, body) {
+async function postApi(path, body, opts) {
   const headers = { 'content-type': 'application/json' }
   if (token) headers['x-sidecar-token'] = token
-  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body || {}) })
+  const reqOpts = { method: 'POST', headers, body: JSON.stringify(body || {}) }
+  if (opts && opts.signal) reqOpts.signal = opts.signal
+  const res = await fetch(path, reqOpts)
   if (!res.ok) throw new Error('HTTP ' + res.status)
   return res.json()
 }
@@ -4411,6 +4546,746 @@ function renderCustomRoleForm() {
   cancelBtn.addEventListener('click', closeCustomRoleEditor)
   foot.append(saveBtn, cancelBtn)
   box.appendChild(foot)
+  wrap.replaceChildren(box)
+}
+
+function stopAutoAssignTimer(st) {
+  if (st && st.timerId) {
+    clearInterval(st.timerId)
+    st.timerId = null
+  }
+}
+function syncAutoAssignTriggerBtn() {
+  const btn = document.getElementById('autoAssignSwarmBtn')
+  if (!btn) return
+  const busy = Boolean(autoAssignState && (autoAssignState.loading || autoAssignState.applying))
+  if (busy) {
+    btn.replaceChildren(el('span', 'ag-spinner'), el('span', '', ' ' + t("评估中…")))
+  } else {
+    btn.textContent = t("✨ 智能自动分配")
+  }
+}
+function inferFrontendTierRank(modelName) {
+  const s = String(modelName || '').toLowerCase()
+  if (/(?:^|[^a-z])luna(?:[^a-z]|$)/.test(s)) return /gpt-?6/.test(s) ? 68 : 66
+  if (/haiku/.test(s)) return /5[._-]5/.test(s) ? 68 : 64
+  if (/flash/.test(s)) return /deepseek.*flash/.test(s) ? 72 : 65
+  if (/hydrogen/.test(s)) return 70
+  if (/(?:^|[^a-z])(?:mini|nano|lite|fast|small)(?:[^a-z]|$)/.test(s)) return /(?:codex|(?:^|[^a-z0-9])o[34])/.test(s) ? 68 : 64
+  if (/(?:^|[^a-z])terra(?:[^a-z]|$)/.test(s)) return /gpt-?6/.test(s) ? 78 : 75
+  if (/(?:^|[^a-z])sol(?:[^a-z]|$)/.test(s)) return /gpt-?6/.test(s) ? 88 : 85
+  if (/sonnet/.test(s)) return /5[._-]6/.test(s) ? 89 : (/5[._-]5/.test(s) ? 87 : (/sonnet[-_.]?5/.test(s) ? 85 : 83))
+  if (/helium/.test(s)) return 86
+  if (/(?:^|[^a-z])fable(?:[^a-z]|$)/.test(s)) return 100
+  if (/opus/.test(s)) return /5[._-]6/.test(s) ? 99 : (/5[._-]5/.test(s) ? 97 : (/opus[-_.]?5/.test(s) ? 95 : 93))
+  if (/(?:^|[^a-z])astra(?:[^a-z]|$)/.test(s)) return /6[._-][3-9]/.test(s) ? 99 : (/6[._-]2/.test(s) ? 97 : 96)
+  if (/(?:(?:^|[^a-z])cyber(?:[^a-z]|$)|gpt-?6|gpt-?5|codex|(?:^|[^a-z0-9])o[13](?:[^a-z0-9]|$))/.test(s)) {
+    return /gpt-?6/.test(s) ? 97 : (/(?:5[._-][3-9]|codex|(?:^|[^a-z])pro(?:[^a-z]|$)|(?:^|[^a-z0-9])o3)/.test(s) ? 95 : 93)
+  }
+  if (/(?:gemini-4-carbon|(?:^|[^a-z])carbon(?:[^a-z]|$))/.test(s)) return 99
+  if (/(?:gemini-4-neon|(?:^|[^a-z])neon(?:[^a-z]|$))/.test(s)) return 97
+  if (/(?:deepseek-r|deepseek-v|qwen.*max|qwen.*coder|(?:^|[^a-z])pro(?:[^a-z]|$)|glm-5|kimi.*pro)/.test(s)) return 86
+  return 74
+}
+function getThirdPartyHealthMap() {
+  if (!lastHealthData || typeof lastHealthData !== 'object') return {}
+  return lastHealthData.models && typeof lastHealthData.models === 'object' ? lastHealthData.models : lastHealthData
+}
+function pickPreviewAutoEvaluator() {
+  const healthMap = getThirdPartyHealthMap()
+  const now = Date.now()
+  const list = []
+  for (const p of (lastCatalogData || [])) {
+    for (const m of (p.models || [])) {
+      const clean = String(m || '').trim()
+      if (!clean) continue
+      const ref = p.id + '::' + clean
+      const h = healthMap[ref] || null
+      const cooling = Number(h?.cooldownUntil || 0) > now
+      if (cooling) continue
+      const ewma = Number(h?.ewmaMs || h?.latencyMs || 0)
+      list.push({
+        ref,
+        label: p.name + ' / ' + clean,
+        isErr: h?.status === 'error' ? 1 : 0,
+        rank: inferFrontendTierRank(clean),
+        ewmaMs: ewma > 0 ? Math.round(ewma) : null,
+      })
+    }
+  }
+  if (!list.length) return null
+  list.sort((a, b) => {
+    if (a.isErr !== b.isErr) return a.isErr - b.isErr
+    if (b.rank !== a.rank) return b.rank - a.rank
+    return (a.ewmaMs ?? 10000) - (b.ewmaMs ?? 10000)
+  })
+  return list[0]
+}
+function resolveEvaluatorEfforts(val) {
+  if (val === 'heuristic') return []
+  let targetRef = val
+  if (!targetRef || targetRef === 'auto') {
+    const autoPick = pickPreviewAutoEvaluator()
+    targetRef = autoPick ? autoPick.ref : ''
+  }
+  if (!targetRef) return []
+  for (const p of (lastCatalogData || [])) {
+    const effMap = p.modelEfforts && typeof p.modelEfforts === 'object' ? p.modelEfforts : {}
+    for (const m of (p.models || [])) {
+      const clean = String(m || '').trim()
+      if (p.id + '::' + clean === targetRef) {
+        return Array.isArray(effMap[clean]) ? effMap[clean] : []
+      }
+    }
+  }
+  return []
+}
+function resolveActiveEvaluatorDisplay(val, reasoning) {
+  if (val === 'heuristic') return t("本地规则")
+  let base = ''
+  if (!val || val === 'auto') {
+    const autoPick = pickPreviewAutoEvaluator()
+    base = autoPick ? autoPick.label : t("自动选择（当前最强健康模型）")
+  } else {
+    for (const p of (lastCatalogData || [])) {
+      for (const m of (p.models || [])) {
+        const ref = p.id + '::' + String(m || '').trim()
+        if (ref === val) { base = p.name + ' / ' + String(m || '').trim(); break }
+      }
+      if (base) break
+    }
+    if (!base) base = String(val).replace(/^[^:]+::/, '')
+  }
+  const r = String(reasoning || '').trim().toLowerCase()
+  if (r && r !== 'auto') {
+    const badge = formatEffortBadge(r)
+    if (badge) return base + ' (' + badge + ')'
+  }
+  return base
+}
+function closeAutoAssignDrawer() {
+  if (autoAssignState) {
+    stopAutoAssignTimer(autoAssignState)
+    try { autoAssignState.abortCtrl?.abort?.() } catch {}
+  }
+  autoAssignState = null
+  syncAutoAssignTriggerBtn()
+  const wrap = document.getElementById('autoAssignWrap')
+  if (wrap) wrap.replaceChildren()
+}
+function formatAutoAssignModel(val, fallbackEmpty) {
+  const s = String(val || '').trim()
+  if (!s) return fallbackEmpty || t("跟随主会话（默认）")
+  if (s === '__follow_main__') return t("跟随主会话")
+  const nativeHit = NATIVE_SWARM_MODELS.find(p => p[0] === s)
+  if (nativeHit) return t("原生") + ' / ' + nativeHit[1]
+  return s
+}
+function cancelAutoAssignEvaluation() {
+  if (!autoAssignState || !autoAssignState.loading) return
+  stopAutoAssignTimer(autoAssignState)
+  try { autoAssignState.abortCtrl?.abort?.() } catch {}
+  autoAssignState.abortCtrl = null
+  autoAssignState.loading = false
+  syncAutoAssignTriggerBtn()
+  renderAutoAssignDrawer()
+}
+async function runAutoAssignEvaluation() {
+  if (!autoAssignState) return
+  if (autoAssignState.loading) {
+    try { autoAssignState.abortCtrl?.abort?.() } catch {}
+    stopAutoAssignTimer(autoAssignState)
+  }
+  const st = autoAssignState
+  const reqId = (st.reqId || 0) + 1
+  st.reqId = reqId
+  st.loading = true
+  st.startedAt = Date.now()
+  st.error = ''
+  st.activeEvalDisplay = resolveActiveEvaluatorDisplay(st.evaluatorModel, st.evaluatorReasoning)
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null
+  st.abortCtrl = ctrl
+  syncAutoAssignTriggerBtn()
+  renderAutoAssignDrawer()
+
+  st.timerId = setInterval(() => {
+    if (!autoAssignState || autoAssignState.reqId !== reqId || !autoAssignState.loading) return
+    const sec = ((Date.now() - st.startedAt) / 1000).toFixed(1)
+    const elapsedEl = document.getElementById('autoAssignElapsed')
+    if (elapsedEl) elapsedEl.textContent = t("已耗时 {0}s", sec)
+    if (Date.now() - st.startedAt >= 900) {
+      const s1 = document.getElementById('autoStep1')
+      const s2 = document.getElementById('autoStep2')
+      if (s1 && s1.className !== 'auto-step done') s1.className = 'auto-step done'
+      if (s2 && s2.className !== 'auto-step active') s2.className = 'auto-step active'
+    }
+  }, 100)
+
+  try {
+    const res = await postApi('/api/hybrid/auto-assign-swarm', {
+      evaluatorModel: st.evaluatorModel || 'auto',
+      evaluatorReasoning: st.evaluatorReasoning || 'auto',
+      locale,
+    }, ctrl ? { signal: ctrl.signal } : undefined)
+    if (!autoAssignState || autoAssignState.reqId !== reqId) return
+    stopAutoAssignTimer(st)
+    st.abortCtrl = null
+    st.loading = false
+    if (!res || res.ok === false) {
+      st.error = t("评估失败：") + (res?.error || 'unknown')
+    } else {
+      st.result = res
+      st.draftPlan = res.plan ? JSON.parse(JSON.stringify(res.plan)) : null
+      st.openPlanPicker = ''
+    }
+  } catch (e) {
+    if (!autoAssignState || autoAssignState.reqId !== reqId) return
+    stopAutoAssignTimer(st)
+    st.abortCtrl = null
+    st.loading = false
+    if (e?.name !== 'AbortError') {
+      st.error = t("评估失败：") + (e?.message || e)
+    }
+  }
+  syncAutoAssignTriggerBtn()
+  renderAutoAssignDrawer()
+}
+function openAutoAssignDrawer() {
+  closeCustomRoleEditor()
+  if (autoAssignState) {
+    closeAutoAssignDrawer()
+    return
+  }
+  autoAssignState = {
+    evaluatorModel: 'auto',
+    evaluatorReasoning: 'auto',
+    openPicker: false,
+    openPlanPicker: '',
+    loading: false,
+    applying: false,
+    startedAt: 0,
+    timerId: null,
+    abortCtrl: null,
+    reqId: 0,
+    activeEvalDisplay: '',
+    error: '',
+    result: null,
+    draftPlan: null,
+  }
+  renderAutoAssignDrawer()
+  void runAutoAssignEvaluation()
+}
+function renderAutoAssignDrawer() {
+  const wrap = document.getElementById('autoAssignWrap')
+  if (!wrap) return
+  if (!autoAssignState) {
+    wrap.replaceChildren()
+    return
+  }
+  const st = autoAssignState
+  const cfg = lastHybridData?.hybridConfig || {}
+  const healthMap = getThirdPartyHealthMap()
+  const autoPick = pickPreviewAutoEvaluator()
+  const box = el('div', 'drawer auto-drawer-enter')
+  const head = el('div', 'head')
+  head.appendChild(el('div', 'sw-title', t("智能模型评估与自动分配")))
+  const closeBtn = el('button', 'btn btn-xs', t("关闭表单"))
+  closeBtn.type = 'button'
+  closeBtn.addEventListener('click', closeAutoAssignDrawer)
+  head.appendChild(closeBtn)
+  box.appendChild(head)
+  box.appendChild(el('div', 'muted', t("参考当前已有的第三方与原生模型（能力分层、延迟与健康状态），自动评估并推荐一套无倒挂的蜂群路由方案")))
+
+  const evalOpts = [
+    {
+      value: 'auto',
+      label: autoPick
+        ? t("自动选择 · 默认：{0}", autoPick.label)
+        : t("自动选择（当前最强健康模型）"),
+    },
+    { value: 'heuristic', label: t("仅本地智能规则（毫秒级）") },
+  ]
+  const seenEval = new Set(['auto', 'heuristic'])
+  for (const p of (lastCatalogData || [])) {
+    for (const m of (p.models || [])) {
+      const clean = String(m || '').trim()
+      if (!clean) continue
+      const ref = p.id + '::' + clean
+      if (seenEval.has(ref)) continue
+      seenEval.add(ref)
+      const h = healthMap[ref]
+      const ewma = Number(h?.ewmaMs || h?.latencyMs || 0)
+      const latSuffix = ewma > 0 ? (' · ~' + (ewma / 1000).toFixed(1) + 's') : ''
+      evalOpts.push({ value: ref, label: p.name + ' / ' + clean + latSuffix })
+    }
+  }
+  const activeEval = evalOpts.find(o => o.value === st.evaluatorModel) || evalOpts[0]
+  const evalRow = el('div', 'tier-row')
+  evalRow.appendChild(el('span', 'tier-label', t("用于本次评估的模型")))
+  const evalRight = el('div', 'btns')
+  const evalPicker = el('div', 'tier-picker')
+  const evalTrig = el('button', 'btn tier-trigger', activeEval.label)
+  evalTrig.type = 'button'
+  evalTrig.disabled = st.applying
+  evalTrig.addEventListener('click', () => {
+    st.openPicker = !st.openPicker
+    renderAutoAssignDrawer()
+  })
+  evalPicker.appendChild(evalTrig)
+  const rerunBtn = el('button', 'btn btn-xs', st.loading ? t("评估中…") : t("重新评估"))
+  rerunBtn.type = 'button'
+  rerunBtn.disabled = st.loading || st.applying
+  rerunBtn.addEventListener('click', () => {
+    st.openPicker = false
+    void runAutoAssignEvaluation()
+  })
+  evalRight.append(evalPicker, rerunBtn)
+  evalRow.appendChild(evalRight)
+  box.appendChild(evalRow)
+
+  if (st.openPicker) {
+    const menu = el('div', 'tier-menu')
+    menu.dataset.menuFor = 'autoAssignEvaluator'
+    for (const opt of evalOpts) {
+      const b = el('button', 'tier-opt' + (opt.value === st.evaluatorModel ? ' active' : ''), opt.label)
+      b.type = 'button'
+      b.addEventListener('click', () => {
+        st.evaluatorModel = opt.value
+        const nextEfforts = resolveEvaluatorEfforts(opt.value)
+        if (st.evaluatorReasoning !== 'auto' && nextEfforts.length && !nextEfforts.includes(st.evaluatorReasoning)) {
+          st.evaluatorReasoning = 'auto'
+        }
+        st.openPicker = false
+        void runAutoAssignEvaluation()
+      })
+      menu.appendChild(b)
+    }
+    box.appendChild(menu)
+  }
+
+  const supportedEvalEfforts = resolveEvaluatorEfforts(st.evaluatorModel)
+  if (st.evaluatorModel !== 'heuristic' && supportedEvalEfforts.length > 0) {
+    const effRow = el('div', 'tier-row')
+    effRow.appendChild(el('span', 'tier-label', t("评估推理深度")))
+    const effBtns = el('div', 'btns')
+    const effChoices = [{ value: 'auto', label: t("自动 (轻量)") }, ...supportedEvalEfforts.map(e => ({ value: e, label: formatEffortBadge(e) || e }))]
+    for (const ec of effChoices) {
+      const active = (st.evaluatorReasoning || 'auto') === ec.value
+      const eb = el('button', 'btn btn-xs' + (active ? ' primary' : ''), ec.label)
+      eb.type = 'button'
+      eb.disabled = st.applying
+      eb.addEventListener('click', () => {
+        st.evaluatorReasoning = ec.value
+        st.openPicker = false
+        void runAutoAssignEvaluation()
+      })
+      effBtns.appendChild(eb)
+    }
+    effRow.appendChild(effBtns)
+    box.appendChild(effRow)
+  }
+
+  if (st.loading) {
+    const loadCard = el('div', 'auto-loading-card')
+    const top = el('div', 'auto-loading-top')
+    const titleWrap = el('div', 'auto-loading-title')
+    titleWrap.append(
+      el('span', 'ag-spinner'),
+      el('span', '', st.evaluatorModel === 'heuristic'
+        ? t("正在运行本地智能规则…")
+        : t("正在使用 {0} 评估方案…", st.activeEvalDisplay || resolveActiveEvaluatorDisplay(st.evaluatorModel))),
+    )
+    const secInit = st.startedAt ? ((Date.now() - st.startedAt) / 1000).toFixed(1) : '0.0'
+    const elapsedEl = el('span', 'auto-loading-elapsed', t("已耗时 {0}s", secInit))
+    elapsedEl.id = 'autoAssignElapsed'
+    top.append(titleWrap, elapsedEl)
+    loadCard.appendChild(top)
+
+    const prog = el('div', 'auto-progress')
+    prog.appendChild(el('div', 'auto-progress-bar'))
+    loadCard.appendChild(prog)
+
+    const steps = el('div', 'auto-steps')
+    const passedStep1 = st.startedAt && (Date.now() - st.startedAt) >= 900
+    const s1 = el('span', 'auto-step ' + (passedStep1 ? 'done' : 'active'), t("1. 盘点可用模型与延迟"))
+    s1.id = 'autoStep1'
+    const s2 = el('span', 'auto-step ' + (passedStep1 ? 'active' : ''), t("2. 调用模型评估"))
+    s2.id = 'autoStep2'
+    const s3 = el('span', 'auto-step', t("3. 白名单与防倒挂校验"))
+    s3.id = 'autoStep3'
+    steps.append(s1, s2, s3)
+    loadCard.appendChild(steps)
+
+    const loadActs = el('div', 'btns')
+    if (st.evaluatorModel !== 'heuristic') {
+      const fastBtn = el('button', 'btn btn-xs', t("改用本地规则（秒出）"))
+      fastBtn.type = 'button'
+      fastBtn.addEventListener('click', () => {
+        st.evaluatorModel = 'heuristic'
+        st.openPicker = false
+        void runAutoAssignEvaluation()
+      })
+      loadActs.appendChild(fastBtn)
+    }
+    const abortBtn = el('button', 'btn btn-xs', t("取消评估"))
+    abortBtn.type = 'button'
+    abortBtn.addEventListener('click', cancelAutoAssignEvaluation)
+    loadActs.appendChild(abortBtn)
+    loadCard.appendChild(loadActs)
+    box.appendChild(loadCard)
+
+    if (!st.result) {
+      const skelList = el('div', 'auto-skeleton-list')
+      for (let i = 0; i < 4; i++) skelList.appendChild(el('div', 'auto-skeleton'))
+      box.appendChild(skelList)
+    }
+  }
+  if (st.error) {
+    box.appendChild(el('div', 'err', st.error))
+  }
+
+  if (st.result && st.result.plan) {
+    if (!st.draftPlan) st.draftPlan = JSON.parse(JSON.stringify(st.result.plan))
+    const r = st.result
+    const origPlan = r.plan
+    const plan = st.draftPlan
+    const gw = lastHybridData?.gatewayStatus || {}
+    const reasons = r.reasons || {}
+    const isEdited = JSON.stringify(plan) !== JSON.stringify(origPlan)
+
+    const badges = el('div', 'sim-result-badges')
+    badges.appendChild(el('span', 'tag ' + (r.method === 'llm' ? 'ok' : 'accent'), r.method === 'llm' ? t("模型评估") : t("本地规则")))
+    if (r.evaluatorLabel) {
+      const effText = r.evaluatorReasoning ? (' (' + (formatEffortBadge(r.evaluatorReasoning) || r.evaluatorReasoning) + ')') : ''
+      badges.appendChild(el('span', 'tag', r.evaluatorLabel + effText))
+    }
+    if (r.latencyMs) badges.appendChild(el('span', 'tag', (r.latencyMs >= 1000 ? ((r.latencyMs / 1000).toFixed(1) + 's') : (r.latencyMs + 'ms'))))
+    if (r.inventory) {
+      badges.appendChild(el('span', 'tag', t("已盘点 {0} 个第三方模型 · {1} 个原生模型族", r.inventory.thirdPartyModelCount || 0, r.inventory.nativeFamilyCount || 0)))
+    }
+    if (isEdited) badges.appendChild(el('span', 'tag accent', t("已手动修改")))
+    box.appendChild(badges)
+
+    if (r.fallbackReason && r.method !== 'llm') {
+      box.appendChild(el('div', 'muted', t("模型评估不可用，已自动回退本地规则：{0}", r.fallbackReason)))
+    }
+    if (Array.isArray(r.adjustments) && r.adjustments.length > 0) {
+      box.appendChild(el('div', 'muted', t("已自动修正 {0} 处无效或倒挂模型", r.adjustments.length)))
+    }
+    if (r.summary) {
+      box.appendChild(el('div', 'sim-result', r.summary))
+    }
+    box.appendChild(el('div', 'muted', t("可点击各项直接微调，确认后一键应用")))
+
+    const curRoles = cfg.swarmRoleModels || {}
+    const curEscW = cfg.swarmRoleEscalation?.worker || {}
+    const curFb = Array.isArray(cfg.swarmQuotaFallback?.fallbackChain) ? cfg.swarmQuotaFallback.fallbackChain : []
+    const curClf = String(cfg.swarmRoleClassifier?.model || '')
+
+    if (!plan.swarmRoleModels) plan.swarmRoleModels = { verifier: '', researcher: '', monitor: '', narrator: '' }
+    if (!plan.swarmRoleEffort) plan.swarmRoleEffort = JSON.parse(JSON.stringify(DEFAULT_ROLE_EFFORT_UI))
+    if (!plan.swarmRoleEscalation) plan.swarmRoleEscalation = JSON.parse(JSON.stringify(DEFAULT_ROLE_ESCALATION_UI))
+    if (!plan.swarmRoleEscalation.worker) plan.swarmRoleEscalation.worker = { lowModel: '', highModel: '', maxModel: '' }
+    if (!plan.swarmQuotaFallback) plan.swarmQuotaFallback = { enabled: true, fallbackModel: '', fallbackChain: [] }
+    if (!Array.isArray(plan.swarmQuotaFallback.fallbackChain)) plan.swarmQuotaFallback.fallbackChain = []
+    if (!plan.swarmRoleClassifier) plan.swarmRoleClassifier = { enabled: true, model: '', timeoutMs: 4500, overrideExplicitModel: false }
+
+    const renderInlinePickerMenu = (pickerId, opts, currentVal, onSelect) => {
+      if (st.openPlanPicker !== pickerId) return null
+      const menu = el('div', 'tier-menu')
+      menu.dataset.menuFor = 'autoPlan:' + pickerId
+      for (const opt of opts) {
+        const b = el('button', 'tier-opt' + (opt.value === currentVal ? ' active' : ''), opt.label)
+        b.type = 'button'
+        b.addEventListener('click', () => {
+          st.openPlanPicker = ''
+          onSelect(opt.value)
+          renderAutoAssignDrawer()
+        })
+        menu.appendChild(b)
+      }
+      return menu
+    }
+
+    const list = el('div', 'auto-plan-list' + (st.loading ? ' is-stale' : ''))
+
+    const addEditableRoleCard = ({ key, title, roleKind, curModelVal, liveModelVal, origModelVal, onModelChange, reason }) => {
+      const opts = buildSwarmWorkerOptions(lastCatalogData, gw, curModelVal, roleKind)
+      const activeOpt = opts.find(o => o.value === curModelVal) || { value: curModelVal, label: formatAutoAssignModel(curModelVal) }
+      if (!plan.swarmRoleEffort[key]) plan.swarmRoleEffort[key] = { mode: (key === 'monitor' || key === 'narrator') ? 'fixed' : 'auto', minEffort: '', maxEffort: '' }
+      const effMode = plan.swarmRoleEffort[key].mode === 'fixed' ? 'fixed' : 'auto'
+      const origEffMode = origPlan.swarmRoleEffort?.[key]?.mode || effMode
+      const changedLive = String(liveModelVal || '') !== String(curModelVal || '')
+      const editedLocal = String(origModelVal || '') !== String(curModelVal || '') || origEffMode !== effMode
+
+      const card = el('div', 'auto-plan-item')
+      const top = el('div', 'auto-plan-top')
+      const roleSpan = el('span', 'auto-plan-role', title)
+      if (editedLocal) roleSpan.appendChild(el('span', 'tag accent', t("已手动修改")))
+      else if (changedLive) roleSpan.appendChild(el('span', 'tag warn', t("变更")))
+
+      const ctrls = el('div', 'auto-plan-controls')
+      const trig = el('button', 'btn btn-xs tier-trigger', activeOpt.label)
+      trig.type = 'button'
+      trig.disabled = st.applying
+      trig.addEventListener('click', () => {
+        st.openPlanPicker = st.openPlanPicker === key ? '' : key
+        renderAutoAssignDrawer()
+      })
+      const modeBtn = el('button', 'btn btn-xs', effMode === 'fixed' ? t("固定") : t("自动"))
+      modeBtn.type = 'button'
+      modeBtn.disabled = st.applying
+      modeBtn.addEventListener('click', () => {
+        plan.swarmRoleEffort[key].mode = effMode === 'fixed' ? 'auto' : 'fixed'
+        renderAutoAssignDrawer()
+      })
+      ctrls.append(trig, modeBtn)
+      top.append(roleSpan, ctrls)
+      card.appendChild(top)
+      const menu = renderInlinePickerMenu(key, opts, curModelVal, onModelChange)
+      if (menu) card.appendChild(menu)
+      if (reason) card.appendChild(el('div', 'auto-plan-reason', reason))
+      list.appendChild(card)
+    }
+
+    addEditableRoleCard({
+      key: 'worker',
+      title: t("默认力工 (worker)"),
+      roleKind: 'worker',
+      curModelVal: String(plan.defaultSwarmWorkerModel || ''),
+      liveModelVal: cfg.defaultSwarmWorkerModel,
+      origModelVal: origPlan.defaultSwarmWorkerModel,
+      onModelChange: val => { plan.defaultSwarmWorkerModel = val },
+      reason: reasons.worker,
+    })
+
+    // Worker escalation card (low / high / max individually editable)
+    {
+      const planEscW = plan.swarmRoleEscalation.worker
+      const origEscW = origPlan.swarmRoleEscalation?.worker || {}
+      const escEdited = String(origEscW.lowModel || '') !== String(planEscW.lowModel || '')
+        || String(origEscW.highModel || '') !== String(planEscW.highModel || '')
+        || String(origEscW.maxModel || '') !== String(planEscW.maxModel || '')
+      const escChanged = String(curEscW.lowModel || '') !== String(planEscW.lowModel || '')
+        || String(curEscW.highModel || '') !== String(planEscW.highModel || '')
+        || String(curEscW.maxModel || '') !== String(planEscW.maxModel || '')
+
+      const card = el('div', 'auto-plan-item')
+      const top = el('div', 'auto-plan-top')
+      const roleSpan = el('span', 'auto-plan-role', t("默认力工 (worker) · 升降档"))
+      if (escEdited) roleSpan.appendChild(el('span', 'tag accent', t("已手动修改")))
+      else if (escChanged) roleSpan.appendChild(el('span', 'tag warn', t("变更")))
+      top.appendChild(roleSpan)
+      card.appendChild(top)
+
+      const subRows = el('div', 'auto-sub-rows')
+      for (const [field, pickerId, lbl, emptyLbl] of [
+        ['lowModel', 'workerLow', t("低 (low)"), t("同模型自动降档")],
+        ['highModel', 'workerHigh', t("高 (high)"), t("不切换（沿用主模型）")],
+        ['maxModel', 'workerMax', t("极高 (max)"), t("同模型自动升档")],
+      ]) {
+        const curVal = String(planEscW[field] || '')
+        const opts = buildSwarmWorkerOptions(lastCatalogData, gw, curVal, 'custom', emptyLbl)
+        const activeOpt = opts.find(o => o.value === curVal) || opts[0]
+        const sRow = el('div', 'auto-sub-row')
+        sRow.appendChild(el('span', 'auto-sub-lbl', lbl))
+        const trig = el('button', 'btn btn-xs tier-trigger', activeOpt.label)
+        trig.type = 'button'
+        trig.disabled = st.applying
+        trig.addEventListener('click', () => {
+          st.openPlanPicker = st.openPlanPicker === pickerId ? '' : pickerId
+          renderAutoAssignDrawer()
+        })
+        sRow.appendChild(trig)
+        subRows.appendChild(sRow)
+        const menu = renderInlinePickerMenu(pickerId, opts, curVal, val => { planEscW[field] = val })
+        if (menu) subRows.appendChild(menu)
+      }
+      card.appendChild(subRows)
+      if (reasons.workerEscalation) card.appendChild(el('div', 'auto-plan-reason', reasons.workerEscalation))
+      list.appendChild(card)
+    }
+
+    addEditableRoleCard({
+      key: 'verifier',
+      title: t("审查/验收 (verifier)"),
+      roleKind: 'verifier',
+      curModelVal: String(plan.swarmRoleModels.verifier || ''),
+      liveModelVal: curRoles.verifier,
+      origModelVal: origPlan.swarmRoleModels?.verifier,
+      onModelChange: val => { plan.swarmRoleModels.verifier = val },
+      reason: reasons.verifier,
+    })
+    addEditableRoleCard({
+      key: 'researcher',
+      title: t("调研/规划 (researcher)"),
+      roleKind: 'researcher',
+      curModelVal: String(plan.swarmRoleModels.researcher || ''),
+      liveModelVal: curRoles.researcher,
+      origModelVal: origPlan.swarmRoleModels?.researcher,
+      onModelChange: val => { plan.swarmRoleModels.researcher = val },
+      reason: reasons.researcher,
+    })
+    addEditableRoleCard({
+      key: 'monitor',
+      title: t("监控 (monitor)"),
+      roleKind: 'monitor',
+      curModelVal: String(plan.swarmRoleModels.monitor || ''),
+      liveModelVal: curRoles.monitor,
+      origModelVal: origPlan.swarmRoleModels?.monitor,
+      onModelChange: val => { plan.swarmRoleModels.monitor = val },
+      reason: reasons.monitor,
+    })
+    addEditableRoleCard({
+      key: 'narrator',
+      title: t("解说 (narrator)"),
+      roleKind: 'narrator',
+      curModelVal: String(plan.swarmRoleModels.narrator || ''),
+      liveModelVal: curRoles.narrator,
+      origModelVal: origPlan.swarmRoleModels?.narrator,
+      onModelChange: val => { plan.swarmRoleModels.narrator = val },
+      reason: reasons.narrator,
+    })
+
+    // Editable fallbackChain card
+    {
+      const chain = plan.swarmQuotaFallback.fallbackChain
+      const origChain = Array.isArray(origPlan.swarmQuotaFallback?.fallbackChain) ? origPlan.swarmQuotaFallback.fallbackChain : []
+      const fbEdited = JSON.stringify(origChain) !== JSON.stringify(chain)
+      const fbChanged = JSON.stringify(curFb) !== JSON.stringify(chain)
+
+      const card = el('div', 'auto-plan-item')
+      const top = el('div', 'auto-plan-top')
+      const roleSpan = el('span', 'auto-plan-role', t("配额兜底链"))
+      if (fbEdited) roleSpan.appendChild(el('span', 'tag accent', t("已手动修改")))
+      else if (fbChanged) roleSpan.appendChild(el('span', 'tag warn', t("变更")))
+      top.appendChild(roleSpan)
+      if (chain.length < 6) {
+        const addBtn = el('button', 'btn btn-xs', t("+ 添加兜底"))
+        addBtn.type = 'button'
+        addBtn.disabled = st.applying
+        addBtn.addEventListener('click', () => {
+          st.openPlanPicker = st.openPlanPicker === 'fallbackAdd' ? '' : 'fallbackAdd'
+          renderAutoAssignDrawer()
+        })
+        top.appendChild(addBtn)
+      }
+      card.appendChild(top)
+
+      const chips = el('div', 'auto-fb-chips')
+      if (chain.length === 0) {
+        chips.appendChild(el('span', 'muted', '—'))
+      } else {
+        chain.forEach((mId, idx) => {
+          const chip = el('span', 'auto-fb-chip')
+          chip.appendChild(el('span', '', (idx + 1) + '. ' + formatShortModel(mId)))
+          const rmBtn = el('button', '', '×')
+          rmBtn.type = 'button'
+          rmBtn.disabled = st.applying
+          rmBtn.addEventListener('click', () => {
+            plan.swarmQuotaFallback.fallbackChain = chain.filter((_, i) => i !== idx)
+            plan.swarmQuotaFallback.fallbackModel = plan.swarmQuotaFallback.fallbackChain[0] || ''
+            renderAutoAssignDrawer()
+          })
+          chip.appendChild(rmBtn)
+          chips.appendChild(chip)
+        })
+      }
+      card.appendChild(chips)
+
+      if (st.openPlanPicker === 'fallbackAdd') {
+        const allFbOpts = buildSwarmWorkerOptions(lastCatalogData, gw, '', 'custom', '')
+          .filter(o => o.value && o.value !== '__follow_main__' && !chain.includes(o.value))
+        const menu = renderInlinePickerMenu('fallbackAdd', allFbOpts, '', val => {
+          if (val && !chain.includes(val) && chain.length < 6) {
+            plan.swarmQuotaFallback.fallbackChain = [...chain, val]
+            plan.swarmQuotaFallback.fallbackModel = plan.swarmQuotaFallback.fallbackChain[0] || ''
+          }
+        })
+        if (menu) card.appendChild(menu)
+      }
+      if (reasons.quotaFallback) card.appendChild(el('div', 'auto-plan-reason', reasons.quotaFallback))
+      list.appendChild(card)
+    }
+
+    // Editable Hook classifier model card
+    {
+      const planClf = String(plan.swarmRoleClassifier.model || '')
+      const origClf = String(origPlan.swarmRoleClassifier?.model || '')
+      const clfOpts = buildClassifierModelOptions(lastCatalogData, planClf)
+      const activeClf = clfOpts.find(o => o.value === planClf) || clfOpts[0]
+      const clfEdited = origClf !== planClf
+      const clfChanged = curClf !== planClf
+
+      const card = el('div', 'auto-plan-item')
+      const top = el('div', 'auto-plan-top')
+      const roleSpan = el('span', 'auto-plan-role', t("Hook 评估用模型"))
+      if (clfEdited) roleSpan.appendChild(el('span', 'tag accent', t("已手动修改")))
+      else if (clfChanged) roleSpan.appendChild(el('span', 'tag warn', t("变更")))
+      const trig = el('button', 'btn btn-xs tier-trigger', activeClf.label)
+      trig.type = 'button'
+      trig.disabled = st.applying
+      trig.addEventListener('click', () => {
+        st.openPlanPicker = st.openPlanPicker === 'classifier' ? '' : 'classifier'
+        renderAutoAssignDrawer()
+      })
+      top.append(roleSpan, trig)
+      card.appendChild(top)
+      const menu = renderInlinePickerMenu('classifier', clfOpts, planClf, val => { plan.swarmRoleClassifier.model = val })
+      if (menu) card.appendChild(menu)
+      if (reasons.classifier) card.appendChild(el('div', 'auto-plan-reason', reasons.classifier))
+      list.appendChild(card)
+    }
+
+    box.appendChild(list)
+
+    const foot = el('div', 'btns')
+    const applyBtn = el('button', 'btn primary', st.applying ? t("应用中…") : t("一键应用此方案"))
+    applyBtn.type = 'button'
+    applyBtn.disabled = st.applying || st.loading
+    applyBtn.addEventListener('click', async () => {
+      st.applying = true
+      st.error = ''
+      syncAutoAssignTriggerBtn()
+      renderAutoAssignDrawer()
+      try {
+        const saveRes = await postApi('/api/hybrid/config', plan)
+        if (saveRes && saveRes.ok === false) {
+          st.applying = false
+          st.error = t("保存失败：") + (saveRes.error || 'unknown')
+          syncAutoAssignTriggerBtn()
+          renderAutoAssignDrawer()
+          return
+        }
+        setRoutingNote(t("已应用智能自动分配方案"), false)
+        closeAutoAssignDrawer()
+        await tick(true)
+      } catch (e) {
+        st.applying = false
+        st.error = t("保存失败：") + (e?.message || e)
+        syncAutoAssignTriggerBtn()
+        renderAutoAssignDrawer()
+      }
+    })
+    foot.appendChild(applyBtn)
+    if (isEdited) {
+      const resetDraftBtn = el('button', 'btn', t("还原推荐"))
+      resetDraftBtn.type = 'button'
+      resetDraftBtn.disabled = st.applying || st.loading
+      resetDraftBtn.addEventListener('click', () => {
+        st.draftPlan = JSON.parse(JSON.stringify(origPlan))
+        st.openPlanPicker = ''
+        renderAutoAssignDrawer()
+      })
+      foot.appendChild(resetDraftBtn)
+    }
+    const cancelBtn = el('button', 'btn', t("取消"))
+    cancelBtn.type = 'button'
+    cancelBtn.addEventListener('click', closeAutoAssignDrawer)
+    foot.appendChild(cancelBtn)
+    box.appendChild(foot)
+  }
+
   wrap.replaceChildren(box)
 }
 
@@ -6257,6 +7132,7 @@ async function tick(force = false) {
     hydrateBentoLayout(d.consoleLayout)
     const nowMin = Math.floor(Date.now() / 60000)
     const providers = Array.isArray(provData?.providers) ? provData.providers : []
+    lastHealthData = d.health || {}
     lastSupplierQuotas = d.supplierQuotas || null
     lastHybridData = hybridData
     const supplierQuotaSig = lastSupplierQuotas?.providers || null
@@ -6271,7 +7147,7 @@ async function tick(force = false) {
       lastHealthSig = healthSig
       renderHealth(d)
     }
-    const sig = JSON.stringify([d.version, d.catalog, buildHybridSig(hybridData), supplierQuotaSig, openTierPicker, openHybridAdvanced, openPortEditor, openQuotaBuckets, openAllQuotaModels, openPerModelQuota, openOtherSupplierQuotas, openRoleEscalation, openRoleFallbacks, nowMin])
+    const sig = JSON.stringify([d.version, d.commit, d.catalog, buildHybridSig(hybridData), supplierQuotaSig, openTierPicker, openHybridAdvanced, openPortEditor, openQuotaBuckets, openAllQuotaModels, openPerModelQuota, openOtherSupplierQuotas, openRoleEscalation, openRoleFallbacks, nowMin])
     if (!force && sig === lastSig) return
     lastSig = sig
 
@@ -6281,7 +7157,7 @@ async function tick(force = false) {
     } else {
       renderHybrid(hybridData, d.catalog)
     }
-    document.getElementById('ver').textContent = 'v' + (d.version || '')
+    document.getElementById('ver').textContent = 'v' + (d.version || '') + (d.commit ? ' · ' + d.commit : '')
     const running = Boolean(hybridData?.running)
     const connDot = document.getElementById('connDot')
     const connBadge = document.getElementById('connBadge')
@@ -6330,8 +7206,13 @@ document.getElementById('headerRefreshBtn').addEventListener('click', () => {
 document.getElementById('quotaRefreshBtn').addEventListener('click', () => {
   void triggerHotRefresh(document.getElementById('quotaRefreshBtn'), setHybridNote)
 })
+document.getElementById('autoAssignSwarmBtn').addEventListener('click', () => {
+  confirmDeleteRoleId = ''
+  openAutoAssignDrawer()
+})
 document.getElementById('addCustomRoleBtn').addEventListener('click', () => {
   confirmDeleteRoleId = ''
+  closeAutoAssignDrawer()
   openCustomRoleEditor(null)
 })
 document.getElementById('addProviderBtn').addEventListener('click', () => {
@@ -6404,6 +7285,7 @@ if (isMain) {
     const pub = publicCatalog(providers)
     return {
       version: VERSION,
+      commit: GIT_COMMIT,
       plugin: 'agy-supplier-models',
       providers: pub.length,
       models: pub.reduce((sum, p) => sum + p.models.length, 0),
@@ -6432,6 +7314,13 @@ if (isMain) {
       app.api('/api/hybrid/test-role-classify', data => runRoleClassifyPreview(data, {
         getHybridConfig: () => hybridController.getConfig(),
         providers: loadCatalog(),
+      }), 'POST')
+      app.api('/api/hybrid/auto-assign-swarm', data => runSwarmAutoAssign(data, {
+        getHybridConfig: () => hybridController.getConfig(),
+        getHybridStatus: () => hybridController.getStatus(),
+        getSupplierQuotas: () => supplierQuotaService.snapshot(),
+        providers: loadCatalog(),
+        locale: preferredLocale,
       }), 'POST')
       app.api('/api/providers', () => listManagedProviders(), 'GET')
       app.api('/api/providers', async data => {
