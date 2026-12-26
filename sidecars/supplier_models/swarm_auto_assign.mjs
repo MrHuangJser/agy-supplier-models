@@ -1,10 +1,156 @@
 import { loadHealthStore } from './health.mjs'
 import { findModel, loadCatalog, modelReasoningEfforts, streamCompletion } from './provider.mjs'
 import { pickDefaultEffort } from './slot_registry.mjs'
-import { FOLLOW_MAIN_SENTINEL } from './swarm_role_classifier.mjs'
+import {
+  DEFAULT_CLASSIFIER_TIMEOUT_MS,
+  FOLLOW_MAIN_SENTINEL,
+  inferQuotaPoolForBucket,
+  inferQuotaPoolForModel,
+  reconcileQuotaWithBuckets,
+} from './swarm_role_classifier.mjs'
 
 export const DEFAULT_AUTO_ASSIGN_TIMEOUT_MS = 35_000
 export const MAX_AUTO_ASSIGN_TIMEOUT_MS = 90_000
+
+export function resolveClassifierTimeoutBudgetMs(currentConfig) {
+  const raw = Number(currentConfig?.swarmRoleClassifier?.timeoutMs)
+  if (Number.isFinite(raw)) {
+    return Math.min(8000, Math.max(1000, Math.round(raw)))
+  }
+  return DEFAULT_CLASSIFIER_TIMEOUT_MS
+}
+
+function formatTimeoutSeconds(ms) {
+  return `${(ms / 1000).toFixed(1).replace(/\.0$/, '')}s`
+}
+
+function lookupNativeQuotaEntry(models, modelId) {
+  if (!models || typeof models !== 'object' || Array.isArray(models)) return null
+  const raw = String(modelId || '').trim()
+  if (!raw) return null
+  if (models[raw] && typeof models[raw] === 'object') return models[raw]
+  const rawLower = raw.toLowerCase()
+  const matchedKey = Object.keys(models).find(k => k.toLowerCase() === rawLower)
+  if (matchedKey && models[matchedKey] && typeof models[matchedKey] === 'object') return models[matchedKey]
+  const stripped = stripEffortSuffix(raw)
+  if (stripped && stripped !== raw) {
+    if (models[stripped] && typeof models[stripped] === 'object') return models[stripped]
+    const strippedLower = stripped.toLowerCase()
+    const strippedKey = Object.keys(models).find(k => k.toLowerCase() === strippedLower)
+    if (strippedKey && models[strippedKey] && typeof models[strippedKey] === 'object') return models[strippedKey]
+  }
+  return null
+}
+
+function createNativeExhaustionChecker(nativeQuota, now = Date.now()) {
+  const models = nativeQuota?.models && typeof nativeQuota.models === 'object' && !Array.isArray(nativeQuota.models)
+    ? nativeQuota.models
+    : null
+  const buckets = Array.isArray(nativeQuota?.buckets) ? nativeQuota.buckets : []
+  return modelId => {
+    if (!models && buckets.length === 0) return false
+    const id = String(modelId || '').trim()
+    if (!id) return false
+    const entry = lookupNativeQuotaEntry(models, id)
+    if (entry?.disabled === true || entry?.available === false) return true
+    const pool = inferQuotaPoolForModel(id, entry)
+    if (pool && buckets.length > 0) {
+      for (const b of buckets) {
+        if (!b || typeof b !== 'object') continue
+        if (inferQuotaPoolForBucket(b) !== pool) continue
+        const bResetMs = typeof b.resetTime === 'string' && b.resetTime ? Date.parse(b.resetTime) : NaN
+        const bResetPassed = Number.isFinite(bResetMs) && bResetMs <= now
+        if (bResetPassed) continue
+        if (b.disabled === true || b.available === false) return true
+      }
+    }
+    const reconciled = reconcileQuotaWithBuckets(id, entry, buckets, now)
+    const resetMs = reconciled.resetTime ? Date.parse(reconciled.resetTime) : NaN
+    const resetPassed = !reconciled.overriddenByBucket && Number.isFinite(resetMs) && resetMs <= now
+    if (!resetPassed && typeof reconciled.remainingFraction === 'number' && Number.isFinite(reconciled.remainingFraction) && reconciled.remainingFraction <= 0) {
+      return true
+    }
+    return false
+  }
+}
+
+// Enforce cross-pool diversity and exhausted-native avoidance strictly for fallbackChain.
+function buildDiverseFallbackChain(candidates, {
+  workerModel = '',
+  metaOf,
+  isNativeExhausted = () => false,
+  maxLen = 6,
+} = {}) {
+  const unique = []
+  const seen = new Set()
+  for (const raw of candidates) {
+    const id = String(raw || '').trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    unique.push(id)
+  }
+  if (unique.length === 0) return []
+
+  const workerMeta = workerModel ? metaOf(workerModel) : null
+  const workerNativePool = workerMeta?.source === 'native' ? (inferQuotaPoolForModel(workerModel) || '') : ''
+  const isNative = id => metaOf(id)?.source === 'native'
+  const isExhausted = id => isNative(id) && isNativeExhausted(id)
+  const isSameNativePoolAsWorker = id => Boolean(workerNativePool && isNative(id) && (inferQuotaPoolForModel(id) || '') === workerNativePool)
+
+  const healthyCrossPool = []
+  const healthySameWorkerPool = []
+  for (const id of unique) {
+    if (isExhausted(id)) continue
+    else if (id === workerModel || isSameNativePoolAsWorker(id)) healthySameWorkerPool.push(id)
+    else healthyCrossPool.push(id)
+  }
+
+  // Keep non-worker items ahead of workerModel inside the same-pool bucket.
+  healthySameWorkerPool.sort((a, b) => (a === workerModel ? 1 : 0) - (b === workerModel ? 1 : 0))
+
+  const result = []
+  const resultSet = new Set()
+  const nativePoolCounts = new Map()
+  const push = (id, { enforcePoolCap = true } = {}) => {
+    if (!id || resultSet.has(id) || result.length >= maxLen) return false
+    if (enforcePoolCap && isNative(id)) {
+      const pool = inferQuotaPoolForModel(id) || ''
+      if (pool && (nativePoolCounts.get(pool) || 0) >= 1) return false
+    }
+    result.push(id)
+    resultSet.add(id)
+    if (isNative(id)) {
+      const pool = inferQuotaPoolForModel(id) || ''
+      if (pool) nativePoolCounts.set(pool, (nativePoolCounts.get(pool) || 0) + 1)
+    }
+    return true
+  }
+
+  for (const id of healthyCrossPool) push(id, { enforcePoolCap: true })
+  for (const id of healthySameWorkerPool) {
+    if (id === workerModel && result.length > 0) continue
+    push(id, { enforcePoolCap: true })
+  }
+  // Only allow a second model from the same native pool when fewer than 2 total candidates exist.
+  if (result.length < 2) {
+    for (const id of [...healthyCrossPool, ...healthySameWorkerPool]) {
+      if (result.length >= 2) break
+      if (id === workerModel && healthyCrossPool.length > 0) continue
+      push(id, { enforcePoolCap: false })
+    }
+  }
+  // Never repopulate explicitly exhausted native models; return [] if nothing usable exists.
+  // Ensure workerModel is never first if another healthy cross-pool candidate exists.
+  if (result[0] === workerModel && result.length > 1) {
+    const swapIdx = result.findIndex((id, i) => i > 0 && id !== workerModel && !isExhausted(id))
+    if (swapIdx > 0) {
+      const [picked] = result.splice(swapIdx, 1)
+      result.unshift(picked)
+    }
+  }
+
+  return result
+}
 
 const SWARM_BUILTIN_ROLES = ['worker', 'verifier', 'researcher', 'monitor', 'narrator']
 const EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -265,6 +411,7 @@ export function collectAvailableModelInventory({
           baseRank: profile.baseRank,
           familyGroup: profile.familyGroup,
           ewmaMs,
+          status,
           coolingDown,
         })
       }
@@ -514,11 +661,19 @@ function pickLighterWorkerModel(inventory, workerMeta) {
 
 export function buildHeuristicSwarmAssignment({
   inventory,
+  currentConfig = {},
+  nativeQuota = null,
   locale = 'zh-CN',
+  now = Date.now(),
 } = {}) {
   const isEn = String(locale || '').toLowerCase().startsWith('en')
   const isVi = String(locale || '').toLowerCase().startsWith('vi')
   const pickText = (zh, en, vi) => (isEn ? en : (isVi ? vi : zh))
+  const isNativeExhausted = createNativeExhaustionChecker(nativeQuota, now)
+  const classifierTimeoutMs = resolveClassifierTimeoutBudgetMs(currentConfig)
+  const classifierLatencyBudgetMs = Math.max(1000, classifierTimeoutMs - 1000)
+  const classifierTimeoutLabel = formatTimeoutSeconds(classifierTimeoutMs)
+  const classifierTimeoutViLabel = classifierTimeoutLabel.replace(/s$/, ' giây')
 
   // 1. Worker primary: prefer native high-efficiency executor Helium (official Orchestrator executor), then Hydrogen / Sonnet / Neon / Carbon
   const nativeWorker = pickBestNativeVariant(
@@ -546,6 +701,7 @@ export function buildHeuristicSwarmAssignment({
   const thirdPartyMax = pickBestThirdPartyVariant(inventory, {
     preferTiers: ['flagship', 'strong'],
     effortOrder: ['high', 'max', 'xhigh', 'medium', ''],
+    healthyOnly: Boolean(nativeMax),
   })
   let workerMaxModel = ''
   if (nativeMax && nativeMax.baseRank > workerRank && nativeMax.id !== workerModel) {
@@ -555,28 +711,30 @@ export function buildHeuristicSwarmAssignment({
   }
 
   // 3. Verifier: prefer flagship from a different family than worker for cross-family code review
-  const thirdPartyVerifier = pickBestThirdPartyVariant(inventory, {
-    preferTiers: ['flagship', 'strong'],
-    effortOrder: ['high', 'xhigh', 'max', 'medium', ''],
-    excludeFamilyGroups: workerFamilyGroup ? [workerFamilyGroup] : [],
-  })
   const nativeVerifier = pickBestNativeVariant(
     inventory,
     ['claude-opus-native', 'gemini-carbon', 'gemini-neon', 'claude-sonnet-native'],
     ['high', 'medium'],
   )
+  const thirdPartyVerifier = pickBestThirdPartyVariant(inventory, {
+    preferTiers: ['flagship', 'strong'],
+    effortOrder: ['high', 'xhigh', 'max', 'medium', ''],
+    excludeFamilyGroups: workerFamilyGroup ? [workerFamilyGroup] : [],
+    healthyOnly: Boolean(nativeVerifier),
+  })
   const verifierModel = thirdPartyVerifier?.id || nativeVerifier?.id || FOLLOW_MAIN_SENTINEL
 
   // 4. Researcher: prefer flagship / strong analytical model
-  const thirdPartyResearcher = pickBestThirdPartyVariant(inventory, {
-    preferTiers: ['flagship', 'strong'],
-    effortOrder: ['high', 'medium', 'xhigh', 'max', ''],
-  })
   const nativeResearcher = pickBestNativeVariant(
     inventory,
     ['gemini-carbon', 'gemini-neon', 'claude-opus-native', 'gemini-helium'],
     ['high', 'medium'],
   )
+  const thirdPartyResearcher = pickBestThirdPartyVariant(inventory, {
+    preferTiers: ['flagship', 'strong'],
+    effortOrder: ['high', 'medium', 'xhigh', 'max', ''],
+    healthyOnly: Boolean(nativeResearcher),
+  })
   const researcherModel = thirdPartyResearcher?.id || nativeResearcher?.id || ''
 
   // 5. Monitor & Narrator: always lightweight/low-cost so they never burn flagship main-session quota
@@ -584,36 +742,41 @@ export function buildHeuristicSwarmAssignment({
   const monitorModel = lightSupport?.id || ''
   const narratorModel = lightSupport?.id || ''
 
-  // 6. Quota fallback chain: all healthy third-party models ordered flagship -> strong -> fast, then secondary native
-  const fallbackChain = []
-  const seenFb = new Set()
-  const addFallback = id => {
-    const s = String(id || '').trim()
-    if (!s || seenFb.has(s) || fallbackChain.length >= 6) return
-    seenFb.add(s)
-    fallbackChain.push(s)
-  }
-
+  // 6. Quota fallback chain: healthy third-party models ordered flagship -> strong -> fast, then diverse non-exhausted native
+  const rawFallbackCandidates = []
   const sortedThirdPartyForFallback = [...inventory.thirdPartyModels]
-    .filter(m => !m.coolingDown)
+    .filter(m => !m.coolingDown && m.status !== 'error')
     .sort((a, b) => {
       if (b.baseRank !== a.baseRank) return b.baseRank - a.baseRank
       return (a.ewmaMs ?? 15_000) - (b.ewmaMs ?? 15_000)
     })
   for (const m of sortedThirdPartyForFallback) {
     const v = pickEffortVariant(m.variants, ['high', 'max', 'medium', 'xhigh', 'low', ''])
-    if (v) addFallback(v.id)
+    if (v) rawFallbackCandidates.push(v.id)
   }
-  const altNativeFb = pickBestNativeVariant(
-    inventory,
-    ['claude-sonnet-native', 'claude-opus-native', 'gemini-neon', 'gemini-carbon'],
-    ['high', 'medium'],
-  )
-  if (altNativeFb && altNativeFb.family !== nativeWorker?.family) {
-    addFallback(altNativeFb.id)
+  const workerMetaForFb = inventory.modelIdMeta.get(workerModel)
+  const workerNativePool = workerMetaForFb?.source === 'native' ? (inferQuotaPoolForModel(workerModel) || '') : ''
+  const nativeFallbackOrder = workerNativePool === 'gemini'
+    ? ['claude-sonnet-native', 'claude-opus-native', 'gemini-neon', 'gemini-carbon']
+    : ['gemini-neon', 'gemini-carbon', 'claude-sonnet-native', 'claude-opus-native']
+  for (const famName of nativeFallbackOrder) {
+    const v = pickBestNativeVariant(inventory, [famName], ['high', 'medium'])
+    if (v && v.family !== nativeWorker?.family) rawFallbackCandidates.push(v.id)
   }
+  if (rawFallbackCandidates.length < 2) {
+    for (const famName of nativeFallbackOrder) {
+      const v = pickBestNativeVariant(inventory, [famName], ['high', 'medium'])
+      if (v) rawFallbackCandidates.push(v.id)
+    }
+  }
+  const fallbackChain = buildDiverseFallbackChain(rawFallbackCandidates, {
+    workerModel,
+    metaOf: id => inventory.modelIdMeta.get(id),
+    isNativeExhausted,
+    maxLen: 6,
+  })
 
-  // 7. Classifier model (PreToolUse hook has 4.5s timeout -> pick fastest healthy third-party model!)
+  // 7. Classifier model (PreToolUse hook uses configured timeoutMs -> pick fastest healthy third-party model within budget!)
   const classifierCandidates = [...inventory.thirdPartyModels]
     .filter(m => !m.coolingDown)
     .sort((a, b) => {
@@ -622,11 +785,11 @@ export function buildHeuristicSwarmAssignment({
       if (aErr !== bErr) return aErr - bErr
       const aFast = a.tier === 'fast' ? 0 : 1
       const bFast = b.tier === 'fast' ? 0 : 1
-      // Prefer fast latency models under 8s, or explicitly fast-tier models
+      // Prefer models within (timeoutMs - 1s) headroom, or explicitly fast-tier models
       const aLat = a.ewmaMs ?? (aFast === 0 ? 3000 : 10000)
       const bLat = b.ewmaMs ?? (bFast === 0 ? 3000 : 10000)
-      const aWithinBudget = aLat <= 8000 ? 0 : 1
-      const bWithinBudget = bLat <= 8000 ? 0 : 1
+      const aWithinBudget = aLat <= classifierLatencyBudgetMs ? 0 : 1
+      const bWithinBudget = bLat <= classifierLatencyBudgetMs ? 0 : 1
       if (aWithinBudget !== bWithinBudget) return aWithinBudget - bWithinBudget
       if (aLat !== bLat) return aLat - bLat
       return aFast - bFast
@@ -707,9 +870,9 @@ export function buildHeuristicSwarmAssignment({
         ),
     classifier: classifierModel
       ? pickText(
-          `评估 Hook 有 4.5s 超时预算，选用当前延迟更低且健康的第三方模型（避开 >10s 慢模型导致频繁超时回退）`,
-          `PreToolUse hook has a 4.5s budget; picked the fastest healthy third-party model to avoid timeout fallbacks`,
-          `Hook phân loại giới hạn 4.5 giây; chọn mô hình bên thứ ba phản hồi nhanh nhất để tránh hết giờ`,
+          `评估 Hook 有 ${classifierTimeoutLabel} 超时预算，选用当前延迟更低且健康的第三方模型（避开慢模型导致频繁超时回退）`,
+          `PreToolUse hook has a ${classifierTimeoutLabel} budget; picked the fastest healthy third-party model to avoid timeout fallbacks`,
+          `Hook phân loại giới hạn ${classifierTimeoutViLabel}; chọn mô hình bên thứ ba phản hồi nhanh nhất để tránh hết giờ`,
         )
       : pickText(
           '暂无健康第三方模型，评估器将自动使用本地启发式规则',
@@ -731,8 +894,11 @@ function buildAutoAssignPrompts({ inventory, currentConfig, locale = 'zh-CN' }) 
   const langLabel = String(locale || '').toLowerCase().startsWith('en')
     ? 'English'
     : (String(locale || '').toLowerCase().startsWith('vi') ? 'Vietnamese' : 'Simplified Chinese (简体中文)')
+  const classifierTimeoutLabel = formatTimeoutSeconds(resolveClassifierTimeoutBudgetMs(currentConfig))
 
-  const thirdPartySummary = inventory.thirdPartyModels.map(m => ({
+  const healthyThirdParty = inventory.thirdPartyModels.filter(m => !m.coolingDown && m.status !== 'error')
+  const promptThirdParty = healthyThirdParty.length ? healthyThirdParty : inventory.thirdPartyModels
+  const thirdPartySummary = promptThirdParty.map(m => ({
     ref: m.ref,
     provider: m.providerName,
     model: m.model,
@@ -754,8 +920,8 @@ function buildAutoAssignPrompts({ inventory, currentConfig, locale = 'zh-CN' }) 
   const system = [
     'You are a concise Swarm routing architect. Given the user\'s real available third-party and native models (capability tier, latency ewmaMs, health, context window), output ONLY one compact JSON object (no markdown fences, no extra text). Do NOT assume or speculate about billing/quota.',
     'Rules:',
-    '1. Every model ID MUST be copied verbatim from `availableThirdParty[].variants` or `availableNative[].variants`. `""` is allowed only for workerLow/workerHigh/workerMax, `"__follow_main__"` only for verifier/researcher. Never invent IDs.',
-    '2. `classifierModel` MUST be a third-party `ref` (`providerId::model`) from `availableThirdParty` with lowest healthy latency (PreToolUse hook timeout is 4.5s).',
+    '1. Every model ID MUST be copied verbatim from `availableThirdParty[].variants` or `availableNative[].variants`. `""` is allowed only for workerLow/workerHigh/workerMax, `"__follow_main__"` only for verifier/researcher. Never invent IDs. Do NOT pick any model with `coolingDown: true` or `status: "error"`.',
+    `2. \`classifierModel\` MUST be a third-party \`ref\` (\`providerId::model\`) from \`availableThirdParty\` with lowest healthy latency (PreToolUse hook timeout is ${classifierTimeoutLabel}).`,
     '3. Never invert cost/tier: `workerLow` MUST be lighter/faster than `worker` (or `""`). `workerMax` MUST be flagship (or `""`).',
     '4. `verifier` should prefer a strong/flagship model from a different family than `worker`.',
     '5. `monitor` and `narrator` must use cheap/fast models (fixed effort), never a flagship.',
@@ -831,11 +997,23 @@ function resolveEffortBounds(src, supportedEfforts, currentEntry) {
 }
 
 // Returns null when the output assigns no real model to any role; the caller then uses the heuristic baseline.
-function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig }) {
+export function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig = {}, nativeQuota = null, now = Date.now() }) {
   const rawPlan = Object.keys(asObject(parsed?.plan)).length ? parsed.plan : asObject(parsed)
   const basePlan = baseline.plan
   const adjustments = []
   const metaOf = id => inventory.modelIdMeta.get(id)
+  const isNativeExhausted = createNativeExhaustionChecker(nativeQuota, now)
+  const isModelHealthy = id => {
+    const meta = metaOf(id)
+    if (!meta) return false
+    if (meta.source === 'third_party') return !meta.coolingDown && meta.status !== 'error'
+    return meta.available !== false
+  }
+  const hasAnyHealthyThirdParty = inventory.thirdPartyModels.some(m => !m.coolingDown && m.status !== 'error')
+  const isRefHealthy = ref => {
+    const m = inventory.thirdPartyModels.find(x => x.ref === ref)
+    return Boolean(m && !m.coolingDown && m.status !== 'error')
+  }
 
   const resolveModelId = val => {
     const s = String(val ?? '').trim()
@@ -854,6 +1032,11 @@ function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig }) {
     if (allowFollowMain && String(val ?? '').trim() === FOLLOW_MAIN_SENTINEL) return FOLLOW_MAIN_SENTINEL
     const id = resolveModelId(val)
     if (!id) {
+      replaced.add(role)
+      return fallback
+    }
+    if (!isModelHealthy(id) && fallback && isModelHealthy(fallback)) {
+      adjustments.push(`rejected unhealthy model on ${role} (${id} -> ${fallback})`)
       replaced.add(role)
       return fallback
     }
@@ -904,18 +1087,27 @@ function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig }) {
 
   const safeLow = pickLighterWorkerModel(inventory, workerMeta)
   let lowModel = resolveEscalation(rawEsc.lowModel ?? rawPlan.workerLow, safeLow)
-  if (lowModel && !isLowOk(lowModel)) {
+  if (lowModel && !isModelHealthy(lowModel)) {
+    adjustments.push(`rejected unhealthy lowModel (${lowModel} -> ${safeLow || 'none'})`)
+    lowModel = safeLow
+  } else if (lowModel && !isLowOk(lowModel)) {
     if (lowModel !== workerModel) adjustments.push(`prevented lowModel inversion (${lowModel} >= ${workerModel})`)
     lowModel = lowModel === workerModel ? '' : safeLow
   }
   let highModel = resolveEscalation(rawEsc.highModel ?? rawPlan.workerHigh, '')
-  if (highModel && !isUpperOk(highModel)) {
+  if (highModel && !isModelHealthy(highModel)) {
+    adjustments.push(`dropped unhealthy highModel (${highModel})`)
+    highModel = ''
+  } else if (highModel && !isUpperOk(highModel)) {
     if (highModel !== workerModel) adjustments.push(`dropped highModel weaker than worker (${highModel} < ${workerModel})`)
     highModel = ''
   }
   const safeMax = isUpperOk(baseEsc.maxModel) ? baseEsc.maxModel : ''
   let maxModel = resolveEscalation(rawEsc.maxModel ?? rawPlan.workerMax, safeMax)
-  if (maxModel && !isUpperOk(maxModel)) {
+  if (maxModel && !isModelHealthy(maxModel)) {
+    adjustments.push(`rejected unhealthy maxModel (${maxModel} -> ${safeMax || 'none'})`)
+    maxModel = safeMax
+  } else if (maxModel && !isUpperOk(maxModel)) {
     if (maxModel !== workerModel) adjustments.push(`dropped maxModel weaker than worker (${maxModel} < ${workerModel})`)
     maxModel = maxModel === workerModel ? '' : safeMax
   }
@@ -925,18 +1117,61 @@ function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig }) {
 
   const rawFb = asObject(rawPlan.swarmQuotaFallback)
   const rawChain = [rawFb.fallbackChain, rawPlan.fallbackChain].find(Array.isArray) || []
-  const cleanedChain = [...new Set(rawChain.map(resolveModelId).filter(Boolean))].slice(0, 6)
-  const fallbackChain = cleanedChain.length ? cleanedChain : basePlan.swarmQuotaFallback.fallbackChain
-  if (!cleanedChain.length) replaced.add('quotaFallback')
+  const resolvedChain = [...new Set(rawChain.map(resolveModelId).filter(Boolean))]
+  const healthyInChain = resolvedChain.filter(isModelHealthy)
+  const baseHasHealthy = basePlan.swarmQuotaFallback.fallbackChain.some(isModelHealthy)
+  let cleanedChain = resolvedChain
+  if (healthyInChain.length !== resolvedChain.length && (healthyInChain.length > 0 || baseHasHealthy)) {
+    for (const id of resolvedChain) {
+      if (!isModelHealthy(id)) adjustments.push(`dropped unhealthy fallback model: ${id}`)
+    }
+    cleanedChain = healthyInChain
+  }
+  const nonExhaustedInChain = cleanedChain.filter(id => !(metaOf(id)?.source === 'native' && isNativeExhausted(id)))
+  const baseHasNonExhausted = basePlan.swarmQuotaFallback.fallbackChain.some(id => !(metaOf(id)?.source === 'native' && isNativeExhausted(id)))
+  if (nonExhaustedInChain.length !== cleanedChain.length && (nonExhaustedInChain.length > 0 || baseHasNonExhausted)) {
+    for (const id of cleanedChain) {
+      if (metaOf(id)?.source === 'native' && isNativeExhausted(id)) {
+        adjustments.push(`dropped exhausted native fallback model: ${id}`)
+      }
+    }
+    cleanedChain = nonExhaustedInChain
+  }
+  let diversifiedChain = cleanedChain.length
+    ? buildDiverseFallbackChain(cleanedChain, { workerModel, metaOf, isNativeExhausted, maxLen: 6 })
+    : []
+  const hasHealthyNonWorkerBase = basePlan.swarmQuotaFallback.fallbackChain.some(
+    id => id !== workerModel && isModelHealthy(id) && !(metaOf(id)?.source === 'native' && isNativeExhausted(id)),
+  )
+  if (!diversifiedChain.length || (diversifiedChain[0] === workerModel && hasHealthyNonWorkerBase)) {
+    const hadRawChain = cleanedChain.length > 0
+    const mergedCandidates = [...cleanedChain, ...basePlan.swarmQuotaFallback.fallbackChain]
+    diversifiedChain = buildDiverseFallbackChain(mergedCandidates, { workerModel, metaOf, isNativeExhausted, maxLen: 6 })
+    replaced.add('quotaFallback')
+    if (hadRawChain) adjustments.push('adjusted fallbackChain for cross-pool diversity against chosen worker')
+  } else if (diversifiedChain.length !== cleanedChain.length || diversifiedChain[0] !== cleanedChain[0]) {
+    adjustments.push('adjusted fallbackChain for cross-pool diversity')
+  }
+  const fallbackChain = diversifiedChain
 
   const resolveClassifierRef = val => {
     const s = String(val ?? '').trim()
-    if (inventory.validThirdPartyRefs.has(s)) return s
-    const stripped = stripEffortSuffix(s)
-    const hits = s
-      ? inventory.thirdPartyModels.filter(m => m.model === s || m.model === stripped || m.variants.some(v => v.id === s))
-      : []
-    if (hits.length === 1) return hits[0].ref
+    let matched = ''
+    if (inventory.validThirdPartyRefs.has(s)) {
+      matched = s
+    } else if (s) {
+      const stripped = stripEffortSuffix(s)
+      const hits = inventory.thirdPartyModels.filter(m => m.model === s || m.model === stripped || m.variants.some(v => v.id === s))
+      if (hits.length === 1) matched = hits[0].ref
+    }
+    if (matched) {
+      if (!isRefHealthy(matched) && hasAnyHealthyThirdParty) {
+        adjustments.push(`rejected unhealthy classifier ref (${matched} -> ${basePlan.swarmRoleClassifier.model})`)
+        replaced.add('classifier')
+        return basePlan.swarmRoleClassifier.model
+      }
+      return matched
+    }
     if (s) adjustments.push(`dropped invalid classifier ref: ${s}`)
     replaced.add('classifier')
     return basePlan.swarmRoleClassifier.model
@@ -1054,7 +1289,7 @@ export async function generateSwarmAutoAssignment({
     healthStore,
     now,
   })
-  const baseline = buildHeuristicSwarmAssignment({ inventory, locale })
+  const baseline = buildHeuristicSwarmAssignment({ inventory, currentConfig, nativeQuota, locale, now })
 
   const wantHeuristicOnly = String(evaluatorModel || '').trim().toLowerCase() === 'heuristic'
   const { picked, reasonKey, reasonArgs } = wantHeuristicOnly
@@ -1110,7 +1345,7 @@ export async function generateSwarmAutoAssignment({
 
         const parsed = parseJsonObjectFromLlm(rawOutput)
         const sanitized = parsed
-          ? sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig })
+          ? sanitizeLlmAssignment(parsed, { inventory, baseline, currentConfig, nativeQuota, now })
           : null
         if (sanitized) {
           method = 'llm'

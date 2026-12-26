@@ -12,7 +12,9 @@ import {
   NATIVE_SWARM_CATALOG,
   pickAutoAssignEvaluator,
   pickAutoAssignEvaluatorModel,
+  resolveClassifierTimeoutBudgetMs,
   resolveEvaluatorReasoning,
+  sanitizeLlmAssignment,
 } from '../swarm_auto_assign.mjs'
 import { createSlotRegistry } from '../slot_registry.mjs'
 import { createAutoAssignRequests, renderSidePanel, runSwarmAutoAssign } from '../main.mjs'
@@ -614,5 +616,284 @@ describe('swarm_auto_assign.mjs', () => {
     const sidecarPkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     assert.ok(pluginManifest.version && sidecarPkg.version)
     assert.equal(pluginManifest.version, sidecarPkg.version)
+  })
+
+  it('rejects coolingDown and errored models in sanitizeLlmAssignment across roles, escalation, fallbackChain, and classifier', () => {
+    const now = 1_700_000_000_000
+    const healthStore = {
+      'prov_magpie::magpie-3/claude/claude-opus-5-6': { status: 'cooldown', ewmaMs: 1200, cooldownUntil: now + 60_000 },
+      'prov_magpie::codex/gpt-6.3-astra': { status: 'error', ewmaMs: 900, cooldownUntil: 0 },
+      'prov_magpie::gsds/deepseek-v4.1-flash-1214': { status: 'ok', ewmaMs: 1500, cooldownUntil: 0 },
+    }
+    const inventory = collectAvailableModelInventory({
+      providers: SAMPLE_PROVIDERS,
+      healthStore,
+      now,
+    })
+    const baseline = buildHeuristicSwarmAssignment({ inventory, currentConfig: {}, locale: 'en', now })
+
+    const sanitized = sanitizeLlmAssignment({
+      worker: 'gemini-helium-high',
+      verifier: 'magpie-3/claude/claude-opus-5-6-high',
+      researcher: 'codex/gpt-6.3-astra-high',
+      monitor: 'gsds/deepseek-v4.1-flash-1214-low',
+      narrator: 'gsds/deepseek-v4.1-flash-1214-low',
+      workerLow: 'codex/gpt-6.3-astra-low',
+      workerMax: 'magpie-3/claude/claude-opus-5-6-high',
+      fallbackChain: [
+        'magpie-3/claude/claude-opus-5-6-high',
+        'codex/gpt-6.3-astra-high',
+        'gsds/deepseek-v4.1-flash-1214-high',
+      ],
+      classifierModel: 'prov_magpie::magpie-3/claude/claude-opus-5-6',
+    }, { inventory, baseline, currentConfig: {}, now })
+
+    assert.ok(sanitized)
+    assert.equal(sanitized.plan.swarmRoleModels.verifier, baseline.plan.swarmRoleModels.verifier)
+    assert.equal(sanitized.plan.swarmRoleModels.researcher, baseline.plan.swarmRoleModels.researcher)
+    assert.equal(sanitized.plan.swarmRoleEscalation.worker.lowModel, 'gsds/deepseek-v4.1-flash-1214-low')
+    assert.equal(sanitized.plan.swarmRoleEscalation.worker.maxModel, baseline.plan.swarmRoleEscalation.worker.maxModel)
+    assert.deepEqual(sanitized.plan.swarmQuotaFallback.fallbackChain, ['gsds/deepseek-v4.1-flash-1214-high'])
+    assert.equal(sanitized.plan.swarmRoleClassifier.model, 'prov_magpie::gsds/deepseek-v4.1-flash-1214')
+    assert.ok(sanitized.adjustments.some(a => a.includes('verifier')))
+    assert.ok(sanitized.adjustments.some(a => a.includes('researcher')))
+    assert.ok(sanitized.adjustments.some(a => a.includes('lowModel')))
+    assert.ok(sanitized.adjustments.some(a => a.includes('maxModel')))
+    assert.ok(sanitized.adjustments.some(a => a.includes('fallback model')))
+    assert.ok(sanitized.adjustments.some(a => a.includes('classifier')))
+  })
+
+  it('excludes cooling-down models from LLM prompt when healthy third-party models exist', async () => {
+    const now = Date.now()
+    const healthStore = {
+      ...SAMPLE_HEALTH,
+      'prov_magpie::magpie-3/claude/claude-opus-5-6': { status: 'cooldown', ewmaMs: 1200, cooldownUntil: now + 60_000 },
+    }
+    let seenSystem = ''
+    let seenUser = null
+    await generateSwarmAutoAssignment({
+      evaluatorModel: 'prov_magpie::codex/gpt-6.3-astra',
+      currentConfig: { swarmRoleClassifier: { timeoutMs: 6000 } },
+      providers: SAMPLE_PROVIDERS,
+      healthStore,
+      now,
+      streamCompletionImpl: async ({ system, messages }) => {
+        seenSystem = system
+        seenUser = JSON.parse(messages[0].content)
+        return JSON.stringify({
+          worker: 'gemini-helium-high',
+          verifier: 'codex/gpt-6.3-astra-high',
+          researcher: 'gemini-4-carbon-high',
+          monitor: 'gsds/deepseek-v4.1-flash-1214-low',
+          narrator: 'gsds/deepseek-v4.1-flash-1214-low',
+          fallbackChain: ['codex/gpt-6.3-astra-high'],
+          classifierModel: 'prov_magpie::gsds/deepseek-v4.1-flash-1214',
+        })
+      },
+    })
+
+    assert.match(seenSystem, /coolingDown: true/)
+    assert.match(seenSystem, /timeout is 6s/)
+    assert.ok(!seenUser.availableThirdParty.some(m => m.ref === 'prov_magpie::magpie-3/claude/claude-opus-5-6'))
+  })
+
+  it('unifies classifier latency budget and reason text with currentConfig.swarmRoleClassifier.timeoutMs', () => {
+    assert.equal(resolveClassifierTimeoutBudgetMs({}), 4500)
+    assert.equal(resolveClassifierTimeoutBudgetMs({ swarmRoleClassifier: { timeoutMs: 6000 } }), 6000)
+    assert.equal(resolveClassifierTimeoutBudgetMs({ swarmRoleClassifier: { timeoutMs: 3000 } }), 3000)
+    assert.equal(resolveClassifierTimeoutBudgetMs({ swarmRoleClassifier: { timeoutMs: 500 } }), 1000)
+    assert.equal(resolveClassifierTimeoutBudgetMs({ swarmRoleClassifier: { timeoutMs: 12000 } }), 8000)
+
+    const providers = [
+      provider('p', { 'fast-slow': LMH, 'strong-mid': LMH }),
+    ]
+    const healthStore = {
+      'p::fast-slow': { status: 'ok', ewmaMs: 4200, cooldownUntil: 0 },
+      'p::strong-mid': { status: 'ok', ewmaMs: 2500, cooldownUntil: 0 },
+    }
+    const inventory = collectAvailableModelInventory({ providers, healthStore })
+
+    const res3s = buildHeuristicSwarmAssignment({
+      inventory,
+      currentConfig: { swarmRoleClassifier: { timeoutMs: 3000 } },
+      locale: 'en',
+    })
+    assert.match(res3s.reasons.classifier, /3s/)
+
+    const res6s = buildHeuristicSwarmAssignment({
+      inventory,
+      currentConfig: { swarmRoleClassifier: { timeoutMs: 6000 } },
+      locale: 'zh-CN',
+    })
+    assert.match(res6s.reasons.classifier, /6s/)
+
+    // Verify 2000ms budget (timeoutMs=3000 -> 2000ms headroom) ranks 1800ms ahead of 3500ms
+    const tightInv = collectAvailableModelInventory({
+      providers: [provider('t', { 'claude-haiku-4-5': LMH, 'claude-sonnet-5-5': LMH })],
+      healthStore: {
+        't::claude-haiku-4-5': { status: 'ok', ewmaMs: 3500, cooldownUntil: 0 },
+        't::claude-sonnet-5-5': { status: 'ok', ewmaMs: 1800, cooldownUntil: 0 },
+      },
+    })
+    const tightPlan = buildHeuristicSwarmAssignment({
+      inventory: tightInv,
+      currentConfig: { swarmRoleClassifier: { timeoutMs: 3000 } },
+      locale: 'en',
+    })
+    assert.equal(tightPlan.plan.swarmRoleClassifier.model, 't::claude-sonnet-5-5')
+  })
+
+  it('skips 0%-exhausted native 3p pool and enforces cross-pool diversity in fallbackChain only', () => {
+    const now = Date.parse('2026-12-26T00:00:00Z')
+    const exhausted3pQuota = {
+      updatedAt: '2026-12-25T23:55:00Z',
+      models: {
+        'gemini-helium-high': { remainingFraction: 0.9, disabled: false, modelProvider: 'MODEL_PROVIDER_GOOGLE' },
+        'claude-opus-5-5-high': { remainingFraction: 0, disabled: false, modelProvider: 'MODEL_PROVIDER_ANTHROPIC' },
+        'claude-sonnet-5-5-high': { remainingFraction: 0, disabled: false, modelProvider: 'MODEL_PROVIDER_ANTHROPIC' },
+      },
+      buckets: [
+        { bucketId: '3p-weekly', displayName: '3P Weekly', window: 'weekly', remainingFraction: 0, resetTime: '2027-01-01T00:00:00Z' },
+        { bucketId: 'gemini-weekly', displayName: 'Gemini Weekly', window: 'weekly', remainingFraction: 0.85, resetTime: '2027-01-01T00:00:00Z' },
+      ],
+    }
+
+    // Primary role assignments stay 100% identical with or without exhausted quota
+    const inv = collectAvailableModelInventory({ providers: SAMPLE_PROVIDERS, healthStore: SAMPLE_HEALTH, nativeQuota: exhausted3pQuota, now })
+    const noQuotaPlan = buildHeuristicSwarmAssignment({ inventory: inv, currentConfig: {}, locale: 'en', now })
+    const withQuotaPlan = buildHeuristicSwarmAssignment({ inventory: inv, currentConfig: {}, nativeQuota: exhausted3pQuota, locale: 'en', now })
+
+    assert.equal(withQuotaPlan.plan.defaultSwarmWorkerModel, noQuotaPlan.plan.defaultSwarmWorkerModel)
+    assert.deepEqual(withQuotaPlan.plan.swarmRoleModels, noQuotaPlan.plan.swarmRoleModels)
+    assert.deepEqual(withQuotaPlan.plan.swarmRoleEscalation, noQuotaPlan.plan.swarmRoleEscalation)
+
+    // In fallbackChain, exhausted 3p native models are skipped
+    assert.ok(!withQuotaPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-opus-5-5') || id.startsWith('claude-sonnet-5-5')))
+
+    // Native-only inventory with exhausted 3p pool: fallbackChain skips claude-*-5-5 and avoids workerModel at index 0
+    const nativeOnlyInv = collectAvailableModelInventory({ providers: [], healthStore: {}, nativeQuota: exhausted3pQuota, now })
+    const nativeOnlyPlan = buildHeuristicSwarmAssignment({ inventory: nativeOnlyInv, currentConfig: {}, nativeQuota: exhausted3pQuota, locale: 'en', now })
+    assert.equal(nativeOnlyPlan.plan.defaultSwarmWorkerModel, 'gemini-helium-high')
+    assert.ok(!nativeOnlyPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-opus-5-5') || id.startsWith('claude-sonnet-5-5')))
+    assert.notEqual(nativeOnlyPlan.plan.swarmQuotaFallback.fallbackChain[0], 'gemini-helium-high')
+
+    // sanitizeLlmAssignment drops exhausted native fallback models and enforces at most 1 per native pool
+    const sanitized = sanitizeLlmAssignment({
+      worker: 'gemini-helium-high',
+      verifier: 'codex/gpt-6.3-astra-high',
+      researcher: 'gemini-4-carbon-high',
+      monitor: 'gsds/deepseek-v4.1-flash-1214-low',
+      narrator: 'gsds/deepseek-v4.1-flash-1214-low',
+      fallbackChain: [
+        'gemini-helium-high',
+        'claude-opus-5-5-high',
+        'gemini-4-neon-high',
+        'gemini-4-carbon-high',
+        'codex/gpt-6.3-astra-high',
+      ],
+      classifierModel: 'prov_magpie::gsds/deepseek-v4.1-flash-1214',
+    }, { inventory: inv, baseline: withQuotaPlan, currentConfig: {}, nativeQuota: exhausted3pQuota, now })
+
+    assert.ok(sanitized)
+    assert.equal(sanitized.plan.swarmQuotaFallback.fallbackChain[0], 'codex/gpt-6.3-astra-high')
+    assert.ok(!sanitized.plan.swarmQuotaFallback.fallbackChain.includes('claude-opus-5-5-high'))
+    assert.ok(sanitized.plan.swarmQuotaFallback.fallbackChain.filter(id => id.startsWith('gemini-')).length <= 1)
+    assert.ok(sanitized.adjustments.some(a => a.includes('exhausted native fallback model')))
+  })
+
+  it('treats disabled/unavailable buckets as exhausted and never repopulates 0%-exhausted pools or leaves workerModel first', () => {
+    const now = Date.parse('2026-12-26T00:00:00Z')
+    const nativeOnlyInv = collectAvailableModelInventory({ providers: [], healthStore: {}, now })
+
+    // disabled: true bucket on 3p-weekly skips claude-*-5-5 in native-only fallbackChain
+    const disabledBucketPlan = buildHeuristicSwarmAssignment({
+      inventory: nativeOnlyInv,
+      currentConfig: {},
+      nativeQuota: { buckets: [{ bucketId: '3p-weekly', disabled: true }] },
+      locale: 'en',
+      now,
+    })
+    assert.ok(!disabledBucketPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
+
+    // available: false bucket on 3p-weekly skips claude-*-5-5 in native-only fallbackChain
+    const unavailBucketPlan = buildHeuristicSwarmAssignment({
+      inventory: nativeOnlyInv,
+      currentConfig: {},
+      nativeQuota: { buckets: [{ bucketId: '3p-weekly', available: false }] },
+      locale: 'en',
+      now,
+    })
+    assert.ok(!unavailBucketPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
+
+    // Both native pools explicitly at 0% with no third-party models -> empty fallbackChain
+    const allExhaustedPlan = buildHeuristicSwarmAssignment({
+      inventory: nativeOnlyInv,
+      currentConfig: {},
+      nativeQuota: {
+        buckets: [
+          { bucketId: '3p-weekly', remainingFraction: 0, resetTime: '2027-01-01T00:00:00Z' },
+          { bucketId: 'gemini-weekly', remainingFraction: 0, resetTime: '2027-01-01T00:00:00Z' },
+        ],
+      },
+      locale: 'en',
+      now,
+    })
+    assert.deepEqual(allExhaustedPlan.plan.swarmQuotaFallback.fallbackChain, [])
+
+    // sanitizeLlmAssignment: rawChain = [worker] re-diversifies against final workerModel using healthy baseline
+    const inv = collectAvailableModelInventory({ providers: SAMPLE_PROVIDERS, healthStore: SAMPLE_HEALTH, now })
+    const baseline = buildHeuristicSwarmAssignment({ inventory: inv, currentConfig: {}, locale: 'en', now })
+    const firstBaseFb = baseline.plan.swarmQuotaFallback.fallbackChain[0]
+
+    const chainOnlyWorker = sanitizeLlmAssignment({
+      worker: firstBaseFb,
+      verifier: 'claude-opus-5-5-high',
+      researcher: 'gemini-4-carbon-high',
+      monitor: 'gsds/deepseek-v4.1-flash-1214-low',
+      narrator: 'gsds/deepseek-v4.1-flash-1214-low',
+      fallbackChain: [firstBaseFb],
+      classifierModel: 'prov_magpie::gsds/deepseek-v4.1-flash-1214',
+    }, { inventory: inv, baseline, currentConfig: {}, now })
+    assert.ok(chainOnlyWorker)
+    assert.notEqual(chainOnlyWorker.plan.swarmQuotaFallback.fallbackChain[0], firstBaseFb)
+
+    // sanitizeLlmAssignment: missing rawChain when worker equals baseline fallbackChain[0] also re-diversifies
+    const noRawChain = sanitizeLlmAssignment({
+      worker: firstBaseFb,
+      verifier: 'claude-opus-5-5-high',
+      researcher: 'gemini-4-carbon-high',
+      monitor: 'gsds/deepseek-v4.1-flash-1214-low',
+      narrator: 'gsds/deepseek-v4.1-flash-1214-low',
+      classifierModel: 'prov_magpie::gsds/deepseek-v4.1-flash-1214',
+    }, { inventory: inv, baseline, currentConfig: {}, now })
+    assert.ok(noRawChain)
+    assert.notEqual(noRawChain.plan.swarmQuotaFallback.fallbackChain[0], firstBaseFb)
+  })
+
+  it('avoids a sole errored third-party model for verifier/researcher when healthy native models exist', () => {
+    const now = Date.parse('2026-12-26T00:00:00Z')
+    const soloErrored = [provider('p', { 'custom/gpt-6.3-astra': LMH })]
+    const healthStore = { 'p::custom/gpt-6.3-astra': { status: 'error', ewmaMs: 1200, cooldownUntil: 0 } }
+    const inv = collectAvailableModelInventory({ providers: soloErrored, healthStore, now })
+    const baseline = buildHeuristicSwarmAssignment({ inventory: inv, currentConfig: {}, locale: 'en', now })
+
+    assert.ok(!baseline.plan.swarmRoleModels.verifier.includes('gpt-6.3-astra'))
+    assert.ok(!baseline.plan.swarmRoleModels.researcher.includes('gpt-6.3-astra'))
+
+    const sanitized = sanitizeLlmAssignment({
+      worker: 'gemini-helium-high',
+      verifier: 'custom/gpt-6.3-astra-high',
+      researcher: 'custom/gpt-6.3-astra-high',
+      monitor: 'gemini-4-hydrogen-low',
+      narrator: 'gemini-4-hydrogen-low',
+      fallbackChain: ['custom/gpt-6.3-astra-high'],
+      classifierModel: 'p::custom/gpt-6.3-astra',
+    }, { inventory: inv, baseline, currentConfig: {}, now })
+
+    assert.ok(sanitized)
+    assert.equal(sanitized.plan.swarmRoleModels.verifier, baseline.plan.swarmRoleModels.verifier)
+    assert.equal(sanitized.plan.swarmRoleModels.researcher, baseline.plan.swarmRoleModels.researcher)
+    assert.ok(!sanitized.plan.swarmRoleModels.verifier.includes('gpt-6.3-astra'))
+    assert.ok(!sanitized.plan.swarmRoleModels.researcher.includes('gpt-6.3-astra'))
   })
 })
