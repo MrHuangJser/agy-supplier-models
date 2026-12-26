@@ -801,31 +801,100 @@ describe('swarm_auto_assign.mjs', () => {
     assert.ok(sanitized.adjustments.some(a => a.includes('exhausted native fallback model')))
   })
 
-  it('treats disabled/unavailable buckets as exhausted and never repopulates 0%-exhausted pools or leaves workerModel first', () => {
+  it('ignores inactive disabled sub-buckets, honors freshness/resetPassed, and never repopulates 0%-exhausted pools or leaves workerModel first', () => {
     const now = Date.parse('2026-12-26T00:00:00Z')
+    const freshUpdatedAt = '2026-12-25T23:55:00Z'
     const nativeOnlyInv = collectAvailableModelInventory({ providers: [], healthStore: {}, now })
 
-    // disabled: true bucket on 3p-weekly skips claude-*-5-5 in native-only fallbackChain
-    const disabledBucketPlan = buildHeuristicSwarmAssignment({
+    // Real Antigravity dual-window: disabled 3p-5h sub-bucket + healthy 3p-weekly must NOT mark Claude exhausted
+    const dualWindowPlan = buildHeuristicSwarmAssignment({
       inventory: nativeOnlyInv,
       currentConfig: {},
-      nativeQuota: { buckets: [{ bucketId: '3p-weekly', disabled: true }] },
+      nativeQuota: {
+        updatedAt: freshUpdatedAt,
+        stale: false,
+        buckets: [
+          { bucketId: '3p-5h', displayName: '3P 5h', window: '5h', remainingFraction: 1, resetTime: '', disabled: true },
+          { bucketId: '3p-weekly', displayName: '3P Weekly', window: 'weekly', remainingFraction: 0.8, resetTime: '2027-01-01T00:00:00Z', disabled: false },
+          { bucketId: 'gemini-weekly', displayName: 'Gemini Weekly', window: 'weekly', remainingFraction: 0.9, resetTime: '2027-01-01T00:00:00Z', disabled: false },
+        ],
+      },
       locale: 'en',
       now,
     })
-    assert.ok(!disabledBucketPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
+    assert.ok(dualWindowPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
 
-    // available: false bucket on 3p-weekly skips claude-*-5-5 in native-only fallbackChain
+    // Expired 3p-weekly (resetTime <= now) must NOT mark Claude exhausted even if remainingFraction is 0
+    const expiredBucketPlan = buildHeuristicSwarmAssignment({
+      inventory: nativeOnlyInv,
+      currentConfig: {},
+      nativeQuota: {
+        updatedAt: freshUpdatedAt,
+        stale: false,
+        buckets: [
+          { bucketId: '3p-5h', remainingFraction: 1, resetTime: '', disabled: true },
+          { bucketId: '3p-weekly', remainingFraction: 0, resetTime: '2026-12-25T23:59:00Z', disabled: false },
+        ],
+      },
+      locale: 'en',
+      now,
+    })
+    assert.ok(expiredBucketPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
+
+    // Stale nativeQuota (stale: true or updatedAt > 60m old) without future resetTime must NOT mark native models exhausted
+    for (const staleQuota of [
+      {
+        updatedAt: freshUpdatedAt,
+        stale: true,
+        models: { 'claude-opus-5-5-high': { remainingFraction: 0, available: false } },
+        buckets: [{ bucketId: '3p-weekly', remainingFraction: 0, resetTime: '' }],
+      },
+      {
+        updatedAt: '2026-12-25T22:00:00Z', // 2h old > NATIVE_QUOTA_STALE_MS (60m)
+        stale: false,
+        models: { 'claude-sonnet-5-5-high': { remainingFraction: 0, available: false } },
+        buckets: [{ bucketId: '3p-weekly', remainingFraction: 0 }],
+      },
+    ]) {
+      const stalePlan = buildHeuristicSwarmAssignment({
+        inventory: nativeOnlyInv,
+        currentConfig: {},
+        nativeQuota: staleQuota,
+        locale: 'en',
+        now,
+      })
+      assert.ok(stalePlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
+    }
+
+    // resetPassed beats available: false on model entries
+    const resetPassedEntryPlan = buildHeuristicSwarmAssignment({
+      inventory: nativeOnlyInv,
+      currentConfig: {},
+      nativeQuota: {
+        updatedAt: freshUpdatedAt,
+        stale: false,
+        models: {
+          'claude-sonnet-5-5-high': { available: false, remainingFraction: 0, resetTime: '2026-12-25T23:50:00Z' },
+          'claude-opus-5-5-high': { available: false, remainingFraction: 0, resetTime: '2026-12-25T23:50:00Z' },
+        },
+        buckets: [],
+      },
+      locale: 'en',
+      now,
+    })
+    assert.ok(resetPassedEntryPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
+
+    // Fresh active available: false bucket on 3p-weekly skips claude-*-5-5 in native-only fallbackChain
     const unavailBucketPlan = buildHeuristicSwarmAssignment({
       inventory: nativeOnlyInv,
       currentConfig: {},
-      nativeQuota: { buckets: [{ bucketId: '3p-weekly', available: false }] },
+      nativeQuota: { updatedAt: freshUpdatedAt, buckets: [{ bucketId: '3p-weekly', available: false }] },
       locale: 'en',
       now,
     })
     assert.ok(!unavailBucketPlan.plan.swarmQuotaFallback.fallbackChain.some(id => id.startsWith('claude-')))
 
-    // Both native pools explicitly at 0% with no third-party models -> empty fallbackChain
+    // Both native pools explicitly at 0% with valid future resetTime and no third-party models -> empty fallbackChain
     const allExhaustedPlan = buildHeuristicSwarmAssignment({
       inventory: nativeOnlyInv,
       currentConfig: {},
@@ -870,15 +939,19 @@ describe('swarm_auto_assign.mjs', () => {
     assert.notEqual(noRawChain.plan.swarmQuotaFallback.fallbackChain[0], firstBaseFb)
   })
 
-  it('avoids a sole errored third-party model for verifier/researcher when healthy native models exist', () => {
+  it('avoids a sole errored third-party model for verifier/researcher and never pins errored models into swarmRoleClassifier.model', () => {
     const now = Date.parse('2026-12-26T00:00:00Z')
     const soloErrored = [provider('p', { 'custom/gpt-6.3-astra': LMH })]
     const healthStore = { 'p::custom/gpt-6.3-astra': { status: 'error', ewmaMs: 1200, cooldownUntil: 0 } }
     const inv = collectAvailableModelInventory({ providers: soloErrored, healthStore, now })
     const baseline = buildHeuristicSwarmAssignment({ inventory: inv, currentConfig: {}, locale: 'en', now })
+    const baselineZh = buildHeuristicSwarmAssignment({ inventory: inv, currentConfig: {}, locale: 'zh-CN', now })
 
     assert.ok(!baseline.plan.swarmRoleModels.verifier.includes('gpt-6.3-astra'))
     assert.ok(!baseline.plan.swarmRoleModels.researcher.includes('gpt-6.3-astra'))
+    assert.equal(baseline.plan.swarmRoleClassifier.model, '')
+    assert.match(baseline.reasons.classifier, /no healthy third-party model/i)
+    assert.match(baselineZh.reasons.classifier, /暂无健康第三方模型/)
 
     const sanitized = sanitizeLlmAssignment({
       worker: 'gemini-helium-high',
@@ -895,5 +968,8 @@ describe('swarm_auto_assign.mjs', () => {
     assert.equal(sanitized.plan.swarmRoleModels.researcher, baseline.plan.swarmRoleModels.researcher)
     assert.ok(!sanitized.plan.swarmRoleModels.verifier.includes('gpt-6.3-astra'))
     assert.ok(!sanitized.plan.swarmRoleModels.researcher.includes('gpt-6.3-astra'))
+    assert.equal(sanitized.plan.swarmRoleClassifier.model, '')
+    assert.match(sanitized.reasons.classifier, /no healthy third-party model/i)
+    assert.ok(sanitized.adjustments.some(a => a.includes('rejected unhealthy classifier ref')))
   })
 })

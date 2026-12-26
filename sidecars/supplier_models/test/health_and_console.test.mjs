@@ -24,6 +24,7 @@ import {
   discoverProviderModels,
   listManagedProviders,
   maskApiKey,
+  normalizeNativeQuotaForAutoAssign,
   pickHybridConfigPatch,
   readHybridRoutingLog,
   registerConsoleStateRoutes,
@@ -2787,6 +2788,8 @@ describe('console polling stability & third-party supplier quotas', () => {
           healthStore: {},
           getHybridStatus: async () => ({
             nativeQuota: {
+              updatedAt: new Date().toISOString(),
+              stale: false,
               buckets: [{ bucketId: '3p-weekly', remainingFraction: 0 }],
               byModelId: { 'claude-opus-5-5-high': { remainingFraction: 0, available: false, disabled: true } },
             },
@@ -2820,6 +2823,208 @@ describe('console polling stability & third-party supplier quotas', () => {
         String(overrideChain[0] || '').startsWith('claude-'),
         true,
         `Explicit nativeQuota: null should allow claude as first fallback: ${JSON.stringify(overrideChain)}`,
+      )
+
+      // Regression: normalizeNativeQuotaForAutoAssign preserves updatedAt/stale and lets per-variant available override family aggregate
+      const normalized = normalizeNativeQuotaForAutoAssign({
+        updatedAt: '2026-12-26T00:00:00Z',
+        stale: true,
+        models: [
+          {
+            baseModelId: 'claude-opus-5-5',
+            modelIds: ['claude-opus-5-5-high', 'claude-opus-5-5-xhigh'],
+            available: false,
+            disabled: false,
+            remainingFraction: 0.8,
+          },
+        ],
+        byModelId: {
+          'claude-opus-5-5-high': { available: true, remainingFraction: 0.8 },
+          'claude-opus-5-5-xhigh': { available: false, remainingFraction: 0.8 },
+        },
+        buckets: [],
+      })
+      assert.equal(normalized.updatedAt, '2026-12-26T00:00:00Z')
+      assert.equal(normalized.stale, true)
+      assert.equal(normalized.models['claude-opus-5-5-high'].available, true, 'healthy variant must not be poisoned by family aggregate available: false')
+      assert.equal(normalized.models['claude-opus-5-5-xhigh'].available, false, 'unavailable variant keeps available: false')
+
+      // End-to-end: runSwarmAutoAssign must NOT drop claude-opus-5-5-high when only sibling -xhigh is unavailable
+      const siblingUnavailRes = await runSwarmAutoAssign(
+        { evaluatorModel: 'heuristic' },
+        {
+          providers: [],
+          healthStore: {},
+          getHybridStatus: async () => ({
+            nativeQuota: {
+              updatedAt: new Date().toISOString(),
+              stale: false,
+              models: [
+                {
+                  baseModelId: 'claude-opus-5-5',
+                  modelIds: ['claude-opus-5-5-high', 'claude-opus-5-5-xhigh'],
+                  available: false,
+                  disabled: false,
+                  remainingFraction: 0.8,
+                },
+                {
+                  baseModelId: 'claude-sonnet-5-5',
+                  modelIds: ['claude-sonnet-5-5-high'],
+                  available: false,
+                  disabled: false,
+                  remainingFraction: 0,
+                },
+              ],
+              byModelId: {
+                'claude-opus-5-5-high': { available: true, remainingFraction: 0.8 },
+                'claude-opus-5-5-xhigh': { available: false, remainingFraction: 0.8 },
+                'claude-sonnet-5-5-high': { available: false, remainingFraction: 0 },
+              },
+              buckets: [
+                { bucketId: '3p-5h', remainingFraction: 1, resetTime: '', disabled: true },
+                { bucketId: '3p-weekly', remainingFraction: 0.8, resetTime: '2027-01-01T00:00:00Z', disabled: false },
+              ],
+            },
+          }),
+        },
+      )
+      assert.equal(siblingUnavailRes.ok, true)
+      assert.equal(
+        siblingUnavailRes.plan?.swarmQuotaFallback?.fallbackChain?.[0],
+        'claude-opus-5-5-high',
+        `Healthy claude-opus-5-5-high must not be dropped when sibling -xhigh is unavailable: ${JSON.stringify(siblingUnavailRes.plan?.swarmQuotaFallback?.fallbackChain)}`,
+      )
+
+      // Regression: frontend preview & quota badge parity for --providerId, provider::model-effort, colliding refs & fixed-mode escalation
+      ctx.parityProviders = [
+        {
+          id: 'provA',
+          models: ['gpt-6.3-astra'],
+          modelMeta: {},
+          modelEfforts: { 'gpt-6.3-astra': ['low', 'high'] },
+        },
+        {
+          id: 'provB',
+          models: ['gpt-6.3-astra', 'claude-sonnet-4-6'],
+          modelMeta: {},
+          modelEfforts: {
+            'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh'],
+            'claude-sonnet-4-6': ['low', 'medium', 'high'],
+          },
+        },
+        {
+          id: 'magpie',
+          models: ['claude/claude-opus-5-6'],
+          modelMeta: {},
+          modelEfforts: { 'claude/claude-opus-5-6': ['low', 'medium', 'high'] },
+        },
+      ]
+      ctx.parityQuotas = {
+        providers: {
+          provB: {
+            supported: true,
+            fetchedAt: Date.now(),
+            byModel: {
+              'claude-sonnet-4-6': {
+                upstreamProvider: 'claude',
+                remainingFraction: 0.75,
+                exhausted: false,
+                hasCreditBalance: false,
+              },
+            },
+          },
+        },
+      }
+      run(`
+        lastSupplierQuotas = parityQuotas
+        const hybridParity = {
+          running: true, mode: 'daemon', port: 50110,
+          gatewayStatus: { entries: [] },
+          hybridConfig: {
+            defaultSwarmWorkerModel: 'gpt-6.3-astra--provB-high',
+            swarmRoleModels: {
+              verifier: 'claude-sonnet-4-6--provB-high',
+              researcher: 'magpie::claude/claude-opus-5-6-high',
+              monitor: 'provB::gpt-6.3-astra',
+              narrator: 'gemini-4-hydrogen-medium',
+            },
+            swarmRoleEffort: {
+              worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+              verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+              researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+              monitor: { mode: 'auto', minEffort: '', maxEffort: '' },
+              narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+            },
+            swarmRoleEscalation: {
+              narrator: { lowModel: 'gemini-4-hydrogen-low', highModel: '', maxModel: 'gemini-4-carbon-high' },
+            },
+          },
+        }
+        renderHybrid(hybridParity, parityProviders)
+      `)
+      const disambigWorkerPreview = roleCard('worker').querySelector('.role-landing-preview')
+      assert.ok(disambigWorkerPreview, 'disambiguated --provB model should render preview')
+      assert.ok(disambigWorkerPreview.title.includes('gpt-6.3-astra--provB-low'), `Expected provB low disambiguated id: ${disambigWorkerPreview.title}`)
+      assert.ok(disambigWorkerPreview.title.includes('gpt-6.3-astra--provB-medium'), `Expected provB medium disambiguated id (provB has medium, provA does not): ${disambigWorkerPreview.title}`)
+      assert.ok(disambigWorkerPreview.title.includes('gpt-6.3-astra--provB-xhigh'), `Expected provB xhigh disambiguated id: ${disambigWorkerPreview.title}`)
+
+      const disambigClaudeCard = roleCard('verifier')
+      assert.equal(find(disambigClaudeCard, n => n.textContent === '原生'), null, 'claude-sonnet-4-6--provB-high must never be badged as 原生')
+      const provBQuotaTag = find(disambigClaudeCard, n => n.textContent === '额度 75%')
+      assert.ok(provBQuotaTag, `Expected provB Magpie quota badge 额度 75%, got: ${text(disambigClaudeCard)}`)
+      const disambigClaudePreview = disambigClaudeCard.querySelector('.role-landing-preview')
+      assert.ok(disambigClaudePreview.title.includes('claude-sonnet-4-6--provB-low') && disambigClaudePreview.title.includes('claude-sonnet-4-6--provB-high'), `Expected disambiguated claude preview: ${disambigClaudePreview.title}`)
+
+      const noHashRefPreview = roleCard('researcher').querySelector('.role-landing-preview')
+      assert.ok(noHashRefPreview, 'magpie::claude/claude-opus-5-6-high (without #) should render preview')
+      assert.ok(
+        noHashRefPreview.title.includes('claude/claude-opus-5-6-low')
+        && noHashRefPreview.title.includes('claude/claude-opus-5-6-medium')
+        && noHashRefPreview.title.includes('claude/claude-opus-5-6-high'),
+        `Expected clean snapped efforts for provider::model-effort without #: ${noHashRefPreview.title}`,
+      )
+
+      const collidingRefPreview = roleCard('monitor').querySelector('.role-landing-preview')
+      assert.ok(collidingRefPreview, 'colliding provB::gpt-6.3-astra with empty gw.entries should render preview')
+      assert.ok(
+        collidingRefPreview.title.includes('gpt-6.3-astra--provB-low')
+        && collidingRefPreview.title.includes('gpt-6.3-astra--provB-medium')
+        && collidingRefPreview.title.includes('gpt-6.3-astra--provB-xhigh'),
+        `Colliding provider::model with empty gw.entries must preserve --provB: ${collidingRefPreview.title}`,
+      )
+
+      const fixedWithEscPreview = roleCard('narrator').querySelector('.role-landing-preview')
+      assert.ok(fixedWithEscPreview, 'fixed-mode role with cross-model escalation should render .role-landing-preview')
+      assert.ok(
+        fixedWithEscPreview.title.includes('gemini-4-hydrogen-low')
+        && fixedWithEscPreview.title.includes('gemini-4-hydrogen-medium')
+        && fixedWithEscPreview.title.includes('gemini-4-carbon-high'),
+        `Fixed-mode escalated preview mismatch: ${fixedWithEscPreview.title}`,
+      )
+
+      // Regression: magpie::claude/claude-opus-5-6-high with live gw.entries snaps to exact slot modelId
+      run(`
+        renderHybrid({
+          running: true, mode: 'daemon', port: 50110,
+          gatewayStatus: {
+            entries: [
+              { ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', effort: 'low', baseModelId: 'claude/claude-opus-5-6', modelId: 'claude/claude-opus-5-6-low' },
+              { ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', effort: 'medium', baseModelId: 'claude/claude-opus-5-6', modelId: 'claude/claude-opus-5-6-medium' },
+              { ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', effort: 'high', baseModelId: 'claude/claude-opus-5-6', modelId: 'claude/claude-opus-5-6-high' },
+            ],
+          },
+          hybridConfig: {
+            swarmRoleModels: { researcher: 'magpie::claude/claude-opus-5-6-high' },
+            swarmRoleEffort: { researcher: { mode: 'auto', minEffort: '', maxEffort: '' } },
+          },
+        }, parityProviders)
+      `)
+      const noHashLivePreview = roleCard('researcher').querySelector('.role-landing-preview')
+      assert.ok(
+        noHashLivePreview.title.includes('claude/claude-opus-5-6-low')
+        && noHashLivePreview.title.includes('claude/claude-opus-5-6-medium')
+        && noHashLivePreview.title.includes('claude/claude-opus-5-6-high'),
+        `Expected snapped slot modelIds for magpie::model-effort with live entries: ${noHashLivePreview.title}`,
       )
 
       // Regression: third-party catalog model named claude-* shows unreported-quota badge (not native)

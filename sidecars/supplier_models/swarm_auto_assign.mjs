@@ -4,6 +4,7 @@ import { pickDefaultEffort } from './slot_registry.mjs'
 import {
   DEFAULT_CLASSIFIER_TIMEOUT_MS,
   FOLLOW_MAIN_SENTINEL,
+  NATIVE_QUOTA_STALE_MS,
   inferQuotaPoolForBucket,
   inferQuotaPoolForModel,
   reconcileQuotaWithBuckets,
@@ -47,28 +48,41 @@ function createNativeExhaustionChecker(nativeQuota, now = Date.now()) {
     ? nativeQuota.models
     : null
   const buckets = Array.isArray(nativeQuota?.buckets) ? nativeQuota.buckets : []
+  const updatedMs = nativeQuota?.updatedAt ? Date.parse(nativeQuota.updatedAt) : NaN
+  const cacheIsFresh = nativeQuota?.stale !== true
+    && Number.isFinite(updatedMs)
+    && (now - updatedMs <= NATIVE_QUOTA_STALE_MS)
+  const isEffective = (resetTime, resetPassedFlag) => {
+    const resetMs = typeof resetTime === 'string' && resetTime ? Date.parse(resetTime) : NaN
+    const hasValidReset = Number.isFinite(resetMs)
+    const resetPassed = hasValidReset ? resetMs <= now : resetPassedFlag === true
+    if (resetPassed) return false
+    if (cacheIsFresh) return true
+    return hasValidReset && resetMs > now
+  }
+
   return modelId => {
     if (!models && buckets.length === 0) return false
     const id = String(modelId || '').trim()
     if (!id) return false
     const entry = lookupNativeQuotaEntry(models, id)
-    if (entry?.disabled === true || entry?.available === false) return true
     const pool = inferQuotaPoolForModel(id, entry)
     if (pool && buckets.length > 0) {
       for (const b of buckets) {
-        if (!b || typeof b !== 'object') continue
+        if (!b || typeof b !== 'object' || b.disabled === true) continue
         if (inferQuotaPoolForBucket(b) !== pool) continue
-        const bResetMs = typeof b.resetTime === 'string' && b.resetTime ? Date.parse(b.resetTime) : NaN
-        const bResetPassed = Number.isFinite(bResetMs) && bResetMs <= now
-        if (bResetPassed) continue
-        if (b.disabled === true || b.available === false) return true
+        if (!isEffective(b.resetTime, b.resetPassed)) continue
+        if (b.available === false) return true
+        if (typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction) && b.remainingFraction <= 0) {
+          return true
+        }
       }
     }
-    const reconciled = reconcileQuotaWithBuckets(id, entry, buckets, now)
-    const resetMs = reconciled.resetTime ? Date.parse(reconciled.resetTime) : NaN
-    const resetPassed = !reconciled.overriddenByBucket && Number.isFinite(resetMs) && resetMs <= now
-    if (!resetPassed && typeof reconciled.remainingFraction === 'number' && Number.isFinite(reconciled.remainingFraction) && reconciled.remainingFraction <= 0) {
-      return true
+    if (entry && typeof entry === 'object' && isEffective(entry.resetTime, entry.resetPassed)) {
+      if (entry.disabled === true || entry.available === false) return true
+      if (typeof entry.remainingFraction === 'number' && Number.isFinite(entry.remainingFraction) && entry.remainingFraction <= 0) {
+        return true
+      }
     }
     return false
   }
@@ -778,11 +792,8 @@ export function buildHeuristicSwarmAssignment({
 
   // 7. Classifier model (PreToolUse hook uses configured timeoutMs -> pick fastest healthy third-party model within budget!)
   const classifierCandidates = [...inventory.thirdPartyModels]
-    .filter(m => !m.coolingDown)
+    .filter(m => !m.coolingDown && m.status !== 'error' && m.healthStatus !== 'error')
     .sort((a, b) => {
-      const aErr = a.status === 'error' ? 1 : 0
-      const bErr = b.status === 'error' ? 1 : 0
-      if (aErr !== bErr) return aErr - bErr
       const aFast = a.tier === 'fast' ? 0 : 1
       const bFast = b.tier === 'fast' ? 0 : 1
       // Prefer models within (timeoutMs - 1s) headroom, or explicitly fast-tier models
@@ -1009,10 +1020,9 @@ export function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConf
     if (meta.source === 'third_party') return !meta.coolingDown && meta.status !== 'error'
     return meta.available !== false
   }
-  const hasAnyHealthyThirdParty = inventory.thirdPartyModels.some(m => !m.coolingDown && m.status !== 'error')
   const isRefHealthy = ref => {
     const m = inventory.thirdPartyModels.find(x => x.ref === ref)
-    return Boolean(m && !m.coolingDown && m.status !== 'error')
+    return Boolean(m && !m.coolingDown && m.status !== 'error' && m.healthStatus !== 'error')
   }
 
   const resolveModelId = val => {
@@ -1165,8 +1175,8 @@ export function sanitizeLlmAssignment(parsed, { inventory, baseline, currentConf
       if (hits.length === 1) matched = hits[0].ref
     }
     if (matched) {
-      if (!isRefHealthy(matched) && hasAnyHealthyThirdParty) {
-        adjustments.push(`rejected unhealthy classifier ref (${matched} -> ${basePlan.swarmRoleClassifier.model})`)
+      if (!isRefHealthy(matched)) {
+        adjustments.push(`rejected unhealthy classifier ref (${matched} -> ${basePlan.swarmRoleClassifier.model || 'none'})`)
         replaced.add('classifier')
         return basePlan.swarmRoleClassifier.model
       }

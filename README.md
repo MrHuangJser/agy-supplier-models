@@ -294,7 +294,7 @@ cd sidecars/supplier_models
 npm test
 ```
 
-当前共 **154/154** 个用例通过，覆盖 **9** 个测试文件，包括 `ccpa_proto_contract.test.mjs`（`v1internal` schema fixture、防呆校验与 Fail-Safe 熔断）、`swarm_default_worker.test.mjs`（`/swarm` 分角色路由、自定义角色、升降档与配额联动）、`supplier_quota.test.mjs`（第三方额度探测、多账号与 Credits、邮箱脱敏）、`model_metadata_catalog.test.mjs`、`i18n.test.mjs`、`health_and_console.test.mjs`、`ccpa_codec.test.mjs`、`ccpa_hybrid_server.test.mjs` 及 `provider.test.mjs`。
+当前共 **197/197** 个用例通过，覆盖 **10** 个测试文件，包括 `ccpa_proto_contract.test.mjs`（`v1internal` schema fixture、防呆校验与 Fail-Safe 熔断）、`swarm_default_worker.test.mjs`（`/swarm` 分角色路由、自定义角色、升降档与配额联动）、`swarm_auto_assign.test.mjs`（蜂群自动分配、健康度/配额过滤与防倒挂）、`supplier_quota.test.mjs`（第三方额度探测、多账号与 Credits、邮箱脱敏）、`model_metadata_catalog.test.mjs`、`i18n.test.mjs`、`health_and_console.test.mjs`、`ccpa_codec.test.mjs`、`ccpa_hybrid_server.test.mjs` 及 `provider.test.mjs`。
 
 ### 致谢
 

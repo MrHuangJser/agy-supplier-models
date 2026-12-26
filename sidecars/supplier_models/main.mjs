@@ -2044,7 +2044,7 @@ export async function runRoleClassifyPreview(data = {}, {
   }
 }
 
-function normalizeNativeQuotaForAutoAssign(nq) {
+export function normalizeNativeQuotaForAutoAssign(nq) {
   if (!nq || typeof nq !== 'object' || Array.isArray(nq)) return undefined
   const buckets = Array.isArray(nq.buckets) ? nq.buckets : []
   let models = {}
@@ -2064,17 +2064,23 @@ function normalizeNativeQuotaForAutoAssign(nq) {
       for (const [id, entry] of Object.entries(nq.byModelId)) {
         if (!entry || typeof entry !== 'object') continue
         const prev = models[id] && typeof models[id] === 'object' ? models[id] : {}
-        models[id] = {
-          ...prev,
-          ...entry,
-          ...(prev.disabled === true || entry.disabled === true ? { disabled: true } : {}),
-          ...(prev.available === false || entry.available === false ? { available: false } : {}),
-        }
+        const merged = { ...prev, ...entry }
+        if (typeof entry.available === 'boolean') merged.available = entry.available
+        else if (typeof prev.available === 'boolean') merged.available = prev.available
+        if (typeof entry.disabled === 'boolean') merged.disabled = entry.disabled
+        else if (typeof prev.disabled === 'boolean') merged.disabled = prev.disabled
+        models[id] = merged
       }
     }
   }
   if (!Object.keys(models).length && !buckets.length) return undefined
-  return { ...nq, models, buckets }
+  return {
+    ...nq,
+    ...(nq.updatedAt !== undefined ? { updatedAt: nq.updatedAt } : {}),
+    ...(typeof nq.stale === 'boolean' ? { stale: nq.stale } : {}),
+    models,
+    buckets,
+  }
 }
 
 export async function runSwarmAutoAssign(data = {}, {
@@ -2548,7 +2554,7 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .role-title-txt{font-size:12.5px;font-weight:600;color:var(--ag-fg)}
 .role-desc{font-size:11px;color:var(--ag-muted);line-height:15px}
 .role-landing-preview{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:10.5px;line-height:15px;color:var(--ag-muted);padding-top:1px}
-.role-landing-item{white-space:nowrap;font-variant-numeric:tabular-nums}
+.role-landing-item{white-space:nowrap;font-variant-numeric:tabular-nums;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .role-landing-sep{opacity:.5}
 .role-effort-strip{display:flex;align-items:center;justify-content:space-between;gap:7px;padding-top:2px;flex-wrap:wrap}
 .role-effort-bounds{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
@@ -3445,18 +3451,69 @@ function formatSupplierWindowLabel(name) {
     return part
   }).filter(Boolean).join(' · ')
 }
-function resolveSupplierModel(modelVal) {
+function resolveSupplierModel(modelVal, catalog = lastCatalogData, gw = lastHybridData?.gatewayStatus) {
   const val = String(modelVal || '').trim()
-  const entries = Array.isArray(lastHybridData?.gatewayStatus?.entries) ? lastHybridData.gatewayStatus.entries : []
-  const slot = entries.find(e => e.modelId === val || e.baseModelId === val || e.ref === val)
+  if (!val) return null
+  const hashIdx = val.indexOf('#')
+  const withoutHash = hashIdx > 0 ? val.slice(0, hashIdx) : val
+  const entries = Array.isArray(gw?.entries) ? gw.entries : []
+  const providers = Array.isArray(catalog) ? catalog : []
+
+  const slot = entries.find(e =>
+    e.modelId === val || e.baseModelId === val || e.ref === val
+    || e.modelId === withoutHash || e.baseModelId === withoutHash || e.ref === withoutHash
+  )
   if (slot?.providerId && slot.model) return { providerId: slot.providerId, model: slot.model }
-  if (val.includes('::')) {
-    const idx = val.indexOf('::')
-    return { providerId: val.slice(0, idx), model: val.slice(idx + 2).split('#')[0] }
+
+  if (withoutHash.includes('::')) {
+    const idx = withoutHash.indexOf('::')
+    const pid = withoutHash.slice(0, idx)
+    const rawMod = withoutHash.slice(idx + 2)
+    const strippedMod = rawMod.replace(EFFORT_SUFFIX_RE, '')
+    const prov = providers.find(p => p && p.id && String(p.id).toLowerCase() === pid.toLowerCase()) || null
+    if (prov && Array.isArray(prov.models)) {
+      const exact = prov.models.find(m => m === rawMod)
+        || prov.models.find(m => String(m).toLowerCase() === rawMod.toLowerCase())
+      if (exact) return { providerId: prov.id, model: exact }
+      if (strippedMod && strippedMod !== rawMod) {
+        const strippedHit = prov.models.find(m => m === strippedMod)
+          || prov.models.find(m => String(m).toLowerCase() === strippedMod.toLowerCase())
+        if (strippedHit) return { providerId: prov.id, model: strippedHit }
+      }
+    }
+    const slotByProv = entries.find(e =>
+      e.providerId && String(e.providerId).toLowerCase() === pid.toLowerCase()
+      && (e.model === rawMod || (strippedMod && e.model === strippedMod))
+    )
+    if (slotByProv?.providerId && slotByProv.model) {
+      return { providerId: slotByProv.providerId, model: slotByProv.model }
+    }
+    return { providerId: prov?.id || pid, model: rawMod }
   }
-  const base = val.replace(EFFORT_SUFFIX_RE, '')
-  for (const p of lastCatalogData) {
-    const model = (p.models || []).find(m => m === val || m === base)
+
+  const base = withoutHash.replace(EFFORT_SUFFIX_RE, '')
+  const withoutHashLower = withoutHash.toLowerCase()
+  const baseLower = base.toLowerCase()
+  for (const p of providers) {
+    if (!p || !p.id || !Array.isArray(p.models)) continue
+    const suffix = '--' + String(p.id).toLowerCase()
+    for (const [cand, candLower] of [[withoutHash, withoutHashLower], [base, baseLower]]) {
+      if (!candLower.endsWith(suffix) || cand.length <= suffix.length) continue
+      const prefix = cand.slice(0, cand.length - suffix.length)
+      const prefixLower = prefix.toLowerCase()
+      const hit = p.models.find(m => m === prefix)
+        || p.models.find(m => String(m).toLowerCase() === prefixLower)
+      if (hit) return { providerId: p.id, model: hit, disambiguated: true }
+    }
+  }
+
+  for (const p of providers) {
+    if (!p || !p.id || !Array.isArray(p.models)) continue
+    const model = p.models.find(m => m === withoutHash || m === base)
+      || p.models.find(m => {
+        const ml = String(m).toLowerCase()
+        return ml === withoutHashLower || ml === baseLower
+      })
     if (model) return { providerId: p.id, model }
   }
   return null
@@ -4441,38 +4498,54 @@ function canonicalizeEffortsUi(rawEfforts) {
   return ALL_EFFORTS.filter(e => seen.has(e))
 }
 
+function isModelNameCollidingUi(modelName, efforts, catalog, nq) {
+  const targetLower = String(modelName || '').trim().toLowerCase()
+  if (!targetLower) return false
+  let count = 0
+  for (const p of (Array.isArray(catalog) ? catalog : [])) {
+    if (!p || !p.id || !Array.isArray(p.models)) continue
+    if (p.models.some(m => String(m || '').trim().toLowerCase() === targetLower)) {
+      count++
+      if (count > 1) return true
+    }
+  }
+  const nativeIdsLower = new Set(NATIVE_SWARM_MODELS.map(pair => String(pair[0]).toLowerCase()))
+  if (nq?.byModelId && typeof nq.byModelId === 'object' && !Array.isArray(nq.byModelId)) {
+    for (const k of Object.keys(nq.byModelId)) nativeIdsLower.add(k.toLowerCase())
+  }
+  if (nativeIdsLower.has(targetLower) || Object.prototype.hasOwnProperty.call(NATIVE_MODEL_EFFORTS_UI, targetLower)) {
+    return true
+  }
+  for (const eff of (Array.isArray(efforts) ? efforts : [])) {
+    if (nativeIdsLower.has(targetLower + '-' + eff)) return true
+  }
+  return false
+}
+
 function getSupportedEffortsForModelUi(modelId, catalog, gw, nq) {
   const raw = String(modelId || '').trim()
   if (!raw) return []
   const entries = Array.isArray(gw?.entries) ? gw.entries : []
   const providers = Array.isArray(catalog) ? catalog : []
-  const slot = entries.find(e => e.modelId === raw || e.baseModelId === raw || e.ref === raw)
+  const resolved = resolveSupplierModel(raw, providers, gw)
   const stripped = raw.replace(EFFORT_SUFFIX_RE, '')
-  let tpProvider = null
-  let tpModel = ''
-  if (slot?.providerId && slot.model) {
-    tpProvider = providers.find(p => p.id === slot.providerId) || null
-    tpModel = slot.model
-  } else if (raw.includes('::')) {
-    const idx = raw.indexOf('::')
-    const pid = raw.slice(0, idx)
-    tpProvider = providers.find(p => p.id === pid) || null
-    tpModel = raw.slice(idx + 2).split('#')[0]
-  } else {
-    for (const p of providers) {
-      const hit = (p.models || []).find(m => m === raw || m === stripped)
-      if (hit) { tpProvider = p; tpModel = hit; break }
+  if (resolved) {
+    const tpProvider = providers.find(p => p && p.id === resolved.providerId) || null
+    const tpModel = resolved.model
+    if (tpProvider && tpModel) {
+      const meta = tpProvider.modelMeta?.[tpModel] || tpProvider.meta || null
+      if (meta?.supportsThinking === false) return []
+      const efforts = canonicalizeEffortsUi(tpProvider.modelEfforts?.[tpModel] || meta?.reasoningEfforts || tpProvider.reasoningEfforts)
+      if (efforts.length > 0) return efforts
     }
-  }
-  if (tpProvider && tpModel) {
-    const meta = tpProvider.modelMeta?.[tpModel] || tpProvider.meta || null
-    if (meta?.supportsThinking === false) return []
-    const efforts = canonicalizeEffortsUi(tpProvider.modelEfforts?.[tpModel] || meta?.reasoningEfforts || tpProvider.reasoningEfforts)
-    if (efforts.length > 0) return efforts
-    const baseId = slot?.baseModelId || stripped
-    const slotEfforts = canonicalizeEffortsUi(entries.filter(e => (e.baseModelId === baseId) || (e.providerId === tpProvider.id && e.model === tpModel)).map(e => e.effort || e.thinkingSuffix))
+    const resolvedRef = resolved.providerId + '::' + resolved.model
+    const slotEfforts = canonicalizeEffortsUi(
+      entries
+        .filter(e => (e.providerId === resolved.providerId && e.model === resolved.model) || e.ref === resolvedRef)
+        .map(e => e.effort || e.thinkingSuffix)
+    )
     if (slotEfforts.length > 0) return slotEfforts
-    return []
+    if (tpProvider && tpModel) return []
   }
 
   const grouped = nq?.groupedModels
@@ -4571,13 +4644,26 @@ function resolveEffectiveModelForComplexity(complexity, primaryModel, escalation
   const hashIdx = chosen.indexOf('#')
   const withoutHash = hashIdx > 0 ? chosen.slice(0, hashIdx) : chosen
   const entries = Array.isArray(gw?.entries) ? gw.entries : []
-  const slot = entries.find(e => e.modelId === chosen || e.baseModelId === chosen || e.ref === chosen || e.ref === withoutHash || e.modelId === withoutHash || e.baseModelId === withoutHash)
+  const resolved = resolveSupplierModel(chosen, catalog, gw)
+  const resolvedRef = resolved ? (resolved.providerId + '::' + resolved.model) : ''
+  const slot = entries.find(e =>
+    e.modelId === chosen || e.baseModelId === chosen || e.ref === chosen
+    || e.ref === withoutHash || e.modelId === withoutHash || e.baseModelId === withoutHash
+    || (resolved && ((e.providerId === resolved.providerId && e.model === resolved.model) || e.ref === resolvedRef))
+  )
   if (slot) {
     const refParts = String(slot.ref || '').includes('::') ? String(slot.ref).split('::').slice(1).join('::').split('#')[0] : ''
-    const base = slot.baseModelId || slot.model || refParts || (withoutHash.includes('::') ? withoutHash.split('::').slice(1).join('::') : withoutHash).replace(EFFORT_SUFFIX_RE, '')
-    const snappedSlot = entries.find(e => e.ref === slot.ref && (e.effort || e.thinkingSuffix) === snapped)
-      || entries.find(e => e.baseModelId === base && (e.effort || e.thinkingSuffix) === snapped)
+    const base = slot.baseModelId || slot.model || refParts || (resolved ? resolved.model : (withoutHash.includes('::') ? withoutHash.split('::').slice(1).join('::') : withoutHash).replace(EFFORT_SUFFIX_RE, ''))
+    const snappedSlot = entries.find(e =>
+      (e.ref === slot.ref || (resolved && e.providerId === resolved.providerId && e.model === resolved.model))
+      && (e.effort || e.thinkingSuffix) === snapped
+    ) || entries.find(e => e.baseModelId === base && (e.effort || e.thinkingSuffix) === snapped)
     return snappedSlot?.modelId || (base + '-' + snapped)
+  }
+  if (resolved) {
+    const needsDisambig = Boolean(resolved.disambiguated) || isModelNameCollidingUi(resolved.model, supported, catalog, nq)
+    const base = needsDisambig ? (resolved.model + '--' + resolved.providerId) : resolved.model
+    return base + '-' + snapped
   }
   if (withoutHash.includes('::')) {
     const afterColon = withoutHash.split('::').slice(1).join('::')
@@ -4608,9 +4694,18 @@ function resolveEffectiveModelForComplexity(complexity, primaryModel, escalation
   return baseModel + '-' + snapped
 }
 
+function hasRoleEscalation(esc) {
+  return Boolean(esc && typeof esc === 'object' && (
+    String(esc.lowModel || '').trim()
+    || String(esc.highModel || '').trim()
+    || String(esc.maxModel || '').trim()
+  ))
+}
+
 function computeRoleLandingPreview(primaryModel, escalation, effortCfg, catalog, gw, nq) {
   const primary = String(primaryModel || '').trim()
-  if (!primary || primary === '__follow_main__' || effortCfg?.mode !== 'auto') return null
+  if (!primary || primary === '__follow_main__') return null
+  if (effortCfg?.mode !== 'auto' && !hasRoleEscalation(escalation)) return null
   const tiers = [
     ['low', t("低")],
     ['medium', t("中")],
@@ -6165,7 +6260,7 @@ function renderRoutingPanel(h, catalog) {
       })
       strip.appendChild(escBtn)
       card.appendChild(strip)
-      if (hasConfiguredModel && spec.effort.mode === 'auto') {
+      if (hasConfiguredModel && (spec.effort.mode === 'auto' || Boolean(escSummary))) {
         const previewNode = buildRoleLandingPreviewNode(spec.val, spec.escalation, spec.effort, catalog, gw, nq)
         if (previewNode) card.appendChild(previewNode)
       }
