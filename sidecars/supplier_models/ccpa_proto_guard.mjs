@@ -835,7 +835,7 @@ function validateFlagItem(flag, path, errors) {
       }
     }
   }
-  if (flag.name === 'native-swarm-suggested-models' && typeof flag.stringValue === 'string') {
+  if (flag.name === 'native-swarm-suggested-models' && typeof flag.stringValue === 'string' && flag.stringValue.trim() !== '') {
     try {
       const parsed = JSON.parse(flag.stringValue)
       if (!Array.isArray(parsed) || parsed.some(x => typeof x !== 'string')) {

@@ -646,6 +646,27 @@ describe('ccpa_proto_guard: direct rejection of invalid protojson mutations', ()
     assert.ok(badFlags.errors.some(e => /unknown ListExperimentsResponse\.Flag field/i.test(e)))
     assert.ok(badFlags.errors.some(e => /multiple oneof value fields/i.test(e)))
   })
+
+  it('allows empty or whitespace-only stringValue for native-swarm-suggested-models while still rejecting malformed or non-array JSON', () => {
+    for (const emptyVal of ['', '   ', '\n\t ']) {
+      const res = validateListExperimentsMutation({
+        flags: [{ name: 'native-swarm-suggested-models', stringValue: emptyVal }],
+      })
+      assert.equal(res.ok, true, `expected ${JSON.stringify(emptyVal)} to pass, got: ${res.errors.join('; ')}`)
+    }
+
+    const malformed = validateListExperimentsMutation({
+      flags: [{ name: 'native-swarm-suggested-models', stringValue: '["unclosed' }],
+    })
+    assert.equal(malformed.ok, false)
+    assert.ok(malformed.errors.some(e => /malformed JSON for native-swarm-suggested-models/i.test(e)), malformed.errors.join('; '))
+
+    const nonArray = validateListExperimentsMutation({
+      flags: [{ name: 'native-swarm-suggested-models', stringValue: '{"a":1}' }],
+    })
+    assert.equal(nonArray.ok, false)
+    assert.ok(nonArray.errors.some(e => /must be a JSON string array/i.test(e)), nonArray.errors.join('; '))
+  })
 })
 
 describe('ccpa_proto_contract: Fail-Safe Passthrough Circuit Breaker', () => {
