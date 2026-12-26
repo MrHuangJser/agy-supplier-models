@@ -372,6 +372,10 @@ export const EN = {
   "高 (high)": "High",
   "极高 (max)": "Max",
   "可点击各项直接微调，确认后一键应用": "Click any item below to fine-tune before applying",
+  "中": "Medium",
+  "实际落地：": "Effective: ",
+  "第三方 · 未上报额度": "Third-party · No quota telemetry",
+  "该模型未上报供应商额度，仅做健康检查，不会按额度自动兜底": "This model has no supplier quota telemetry; health checks only, no quota-based auto-fallback.",
 }
 
 export const EN_DIAGNOSTICS = {

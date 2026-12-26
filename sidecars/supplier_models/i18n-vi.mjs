@@ -372,6 +372,10 @@ export const VI = {
   "高 (high)": "Cao (high)",
   "极高 (max)": "Cực cao (max)",
   "可点击各项直接微调，确认后一键应用": "Nhấn từng mục để tinh chỉnh trước khi áp dụng",
+  "中": "Vừa",
+  "实际落地：": "Thực tế: ",
+  "第三方 · 未上报额度": "Bên thứ ba · Không báo hạn mức",
+  "该模型未上报供应商额度，仅做健康检查，不会按额度自动兜底": "Mô hình này không báo hạn mức nhà cung cấp; chỉ kiểm tra sức khỏe, không tự dự phòng theo hạn mức.",
 }
 
 export const VI_DIAGNOSTICS = {

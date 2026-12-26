@@ -30,6 +30,7 @@ import {
   renderSidePanel,
   resolveGitShortSha,
   runRoleClassifyPreview,
+  runSwarmAutoAssign,
   saveLocalProvider,
   SIDE_PANEL_HTML,
   testProviderConnection,
@@ -2608,6 +2609,238 @@ describe('console polling stability & third-party supplier quotas', () => {
     run('renderHybrid(hybrid, [provider])')
     assert.equal(roleTag('worker', '第三方'), 'tag')
     assert.ok(quotaText().includes('缓存过期'))
+  })
+
+  it('renders effective landing-model preview line and unreported-quota badge on role cards', async () => {
+    const { byId, run, ctx, text, find } = await loadConsole()
+    const freshQuotas = magpieQuotas()
+    delete freshQuotas.providers.magpie.byModel['claude/claude-opus-5-6']
+    ctx.quotas = freshQuotas
+    ctx.provider = { ...MAGPIE_PROVIDER, source: 'local' }
+    run(`
+      lastSupplierQuotas = quotas
+      const hybrid = {
+        running: true, mode: 'daemon', port: 50110, gatewayStatus: { entries: [] },
+        hybridConfig: {
+          defaultSwarmWorkerModel: 'gemini-helium-high',
+          swarmRoleModels: {
+            verifier: 'claude-opus-5-5-high',
+            researcher: 'claude/claude-opus-5-6',
+            monitor: 'gemini-4-hydrogen-low',
+            narrator: 'magpie::codex/gpt-6.3-astra',
+          },
+          swarmRoleEffort: {
+            worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+            verifier: { mode: 'auto', minEffort: 'medium', maxEffort: 'high' },
+            researcher: { mode: 'fixed', minEffort: '', maxEffort: '' },
+            monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+            narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+          },
+          swarmRoleEscalation: {
+            worker: {
+              lowModel: 'gemini-4-hydrogen-medium',
+              highModel: 'gemini-4-neon-high',
+              maxModel: 'gemini-4-carbon-high',
+            },
+          },
+        },
+      }
+      renderHybrid(hybrid, [provider])
+    `)
+
+    const roleCard = role => byId('rolesList').children.find(c => c.dataset.role === role)
+    const workerPreview = roleCard('worker').querySelector('.role-landing-preview')
+    assert.ok(workerPreview, 'worker in auto mode should render .role-landing-preview')
+    const workerTxt = text(workerPreview)
+    assert.ok(workerTxt.includes('实际落地：'), `Missing prefix in: ${workerTxt}`)
+    assert.ok(workerTxt.includes('低 → hydrogen-low'), `Missing low landing in: ${workerTxt}`)
+    assert.ok(workerTxt.includes('中 → helium-medium'), `Missing medium landing in: ${workerTxt}`)
+    assert.ok(workerTxt.includes('高 → neon-high'), `Missing high landing in: ${workerTxt}`)
+    assert.ok(workerTxt.includes('极高 → carbon-high'), `Missing max landing in: ${workerTxt}`)
+    assert.ok(workerPreview.title.includes('gemini-4-hydrogen-low') && workerPreview.title.includes('gemini-4-carbon-high'), `Missing full model IDs in tooltip: ${workerPreview.title}`)
+
+    const verifierPreview = roleCard('verifier').querySelector('.role-landing-preview')
+    assert.ok(verifierPreview, 'verifier in auto mode should render .role-landing-preview')
+    const verifierTxt = text(verifierPreview)
+    assert.ok(verifierTxt.includes('低 → opus-5-5-medium'), `verifier low should clamp to medium: ${verifierTxt}`)
+    assert.ok(verifierTxt.includes('中 → opus-5-5-medium'), `verifier medium should land on medium: ${verifierTxt}`)
+    assert.ok(verifierTxt.includes('高 → opus-5-5-high'), `verifier high should land on high: ${verifierTxt}`)
+    assert.ok(verifierTxt.includes('极高 → opus-5-5-high'), `verifier max should clamp to high: ${verifierTxt}`)
+
+    assert.equal(roleCard('monitor').querySelector('.role-landing-preview'), null, 'fixed-mode role should not render landing preview')
+
+    const unreportedTag = find(roleCard('researcher'), n => n.textContent === '第三方 · 未上报额度')
+    assert.ok(unreportedTag, `Expected unreported-quota badge on researcher: ${text(roleCard('researcher'))}`)
+    assert.equal(unreportedTag.className, 'tag')
+    assert.ok(unreportedTag.title.includes('健康检查'), `Expected explanatory tooltip, got: ${unreportedTag.title}`)
+
+    const reportedTag = find(roleCard('narrator'), n => n.textContent === '额度 21% · 余额')
+    assert.ok(reportedTag, `Expected live quota badge on narrator: ${text(roleCard('narrator'))}`)
+    assert.equal(reportedTag.className, 'tag warn')
+
+    // Regression: buildNativeQuotaSummaryFromDisk preserves groupedModels; preview does case-insensitive lookup
+    // and never outputs provider::model#high-medium for third-party refs with missing/incomplete gateway entries.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-grouped-preview-'))
+    try {
+      fs.writeFileSync(path.join(tmpDir, 'native-quota-cache.json'), JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        models: {},
+        groupedModels: { 'Gemini-Helium': ['medium', 'high'] },
+      }))
+      const diskSummary = buildNativeQuotaSummaryFromDisk(tmpDir)
+      assert.deepEqual(diskSummary.groupedModels, { 'Gemini-Helium': ['medium', 'high'] })
+      ctx.diskSummary = diskSummary
+      ctx.tpProvider = {
+        id: 'magpie',
+        models: ['claude/claude-opus-5-6'],
+        modelMeta: { 'claude/claude-opus-5-6': { reasoningEfforts: ['low', 'medium', 'high'] } },
+      }
+      run(`
+        const hybridReg = {
+          running: true, mode: 'daemon', port: 50110,
+          gatewayStatus: { entries: [{ ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', thinkingSuffix: 'high', modelId: 'claude/claude-opus-5-6-high' }] },
+          nativeQuota: diskSummary,
+          hybridConfig: {
+            defaultSwarmWorkerModel: 'gemini-helium-high',
+            swarmRoleModels: {
+              verifier: 'magpie::claude/claude-opus-5-6#high',
+              researcher: 'magpie::claude/claude-opus-5-6',
+            },
+            swarmRoleEffort: {
+              worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+              verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+              researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+            },
+          },
+        }
+        renderHybrid(hybridReg, [tpProvider])
+      `)
+      const heliumTxt = text(roleCard('worker').querySelector('.role-landing-preview'))
+      assert.ok(heliumTxt.includes('低 → helium-medium'), `groupedModels case-insensitive lookup should clamp low to medium: ${heliumTxt}`)
+      const verifierRefPreview = roleCard('verifier').querySelector('.role-landing-preview')
+      assert.ok(verifierRefPreview.title.includes('claude/claude-opus-5-6-medium'), `Expected slot-style modelId in tooltip, got: ${verifierRefPreview.title}`)
+      assert.equal(verifierRefPreview.title.includes('#'), false, `Tooltip must never leak #effort suffix: ${verifierRefPreview.title}`)
+      assert.equal(verifierRefPreview.title.includes('magpie::'), false, `Tooltip must never leak provider:: prefix: ${verifierRefPreview.title}`)
+      const researcherRefPreview = roleCard('researcher').querySelector('.role-landing-preview')
+      assert.ok(researcherRefPreview.title.includes('claude/claude-opus-5-6-low'), `Expected clean low slot id: ${researcherRefPreview.title}`)
+      assert.equal(researcherRefPreview.title.includes('magpie::'), false, `Tooltip must never leak provider:: prefix: ${researcherRefPreview.title}`)
+
+      // Regression: public catalog modelEfforts + gateway entries with e.effort (real ccpa_hybrid_server shape)
+      ctx.realTpProvider = {
+        id: 'magpie',
+        models: ['claude/claude-opus-5-6'],
+        modelMeta: {},
+        modelEfforts: { 'claude/claude-opus-5-6': ['low', 'medium', 'high'] },
+      }
+      run(`
+        const hybridRealShape = {
+          running: true, mode: 'daemon', port: 50110,
+          gatewayStatus: {
+            entries: [
+              { ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', effort: 'low', baseModelId: 'claude/claude-opus-5-6', modelId: 'claude/claude-opus-5-6-low' },
+              { ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', effort: 'medium', baseModelId: 'claude/claude-opus-5-6', modelId: 'claude/claude-opus-5-6-medium' },
+              { ref: 'magpie::claude/claude-opus-5-6', providerId: 'magpie', model: 'claude/claude-opus-5-6', effort: 'high', baseModelId: 'claude/claude-opus-5-6', modelId: 'claude/claude-opus-5-6-high' },
+            ],
+          },
+          hybridConfig: {
+            swarmRoleModels: { verifier: 'claude/claude-opus-5-6-high' },
+            swarmRoleEffort: { verifier: { mode: 'auto', minEffort: 'medium', maxEffort: 'high' } },
+          },
+        }
+        renderHybrid(hybridRealShape, [realTpProvider])
+      `)
+      const realShapeTxt = text(roleCard('verifier').querySelector('.role-landing-preview'))
+      assert.ok(realShapeTxt.includes('低 → claude/claude-opus-5-6-medium'), `modelEfforts + e.effort should clamp low to medium: ${realShapeTxt}`)
+      assert.ok(realShapeTxt.includes('中 → claude/claude-opus-5-6-medium'), `modelEfforts + e.effort should land medium on medium: ${realShapeTxt}`)
+      assert.ok(realShapeTxt.includes('高 → claude/claude-opus-5-6-high'), `modelEfforts + e.effort should land high on high: ${realShapeTxt}`)
+
+      // Regression: getStatus() merges disk groupedModels even when gateway nativeQuota has models + modelCount
+      const statusCtrl = createHybridController({
+        loadDeps: async () => ({
+          serverMod: { loadHybridConfig: () => ({ swarmQuotaFallback: {} }), saveHybridConfig: p => p },
+          daemonMod: {
+            probeHybridServer: async () => ({
+              alive: true,
+              status: {
+                running: true,
+                nativeQuota: { modelCount: 1, models: [{ baseModelId: 'gemini-helium', modelIds: ['gemini-helium-high'] }] },
+              },
+            }),
+          },
+        }),
+        fetchImpl: async () => jsonResponse({ ok: true }),
+        configWatchDir: tmpDir,
+        log: () => {},
+      })
+      try {
+        const statusRes = await statusCtrl.getStatus()
+        assert.deepEqual(statusRes.nativeQuota.groupedModels, { 'Gemini-Helium': ['medium', 'high'] })
+      } finally {
+        await statusCtrl.stop()
+      }
+
+      // Regression: runSwarmAutoAssign forwards hybridStatus.nativeQuota (including buckets & byModelId -> models)
+      const depletedRes = await runSwarmAutoAssign(
+        { evaluatorModel: 'heuristic' },
+        {
+          providers: [],
+          healthStore: {},
+          getHybridStatus: async () => ({
+            nativeQuota: {
+              buckets: [{ bucketId: '3p-weekly', remainingFraction: 0 }],
+              byModelId: { 'claude-opus-5-5-high': { remainingFraction: 0, available: false, disabled: true } },
+            },
+          }),
+        },
+      )
+      assert.equal(depletedRes.ok, true)
+      const depletedChain = depletedRes.plan?.swarmQuotaFallback?.fallbackChain || []
+      assert.ok(depletedChain.length > 0, `Expected non-empty fallbackChain: ${JSON.stringify(depletedRes.plan?.swarmQuotaFallback)}`)
+      assert.equal(
+        String(depletedChain[0] || '').startsWith('claude-'),
+        false,
+        `Depleted 3p-weekly bucket must not be first fallback: ${JSON.stringify(depletedChain)}`,
+      )
+      // Explicit nativeQuota override (e.g. null) is preserved
+      const overrideRes = await runSwarmAutoAssign(
+        { evaluatorModel: 'heuristic' },
+        {
+          providers: [],
+          healthStore: {},
+          nativeQuota: null,
+          getHybridStatus: async () => ({
+            nativeQuota: { buckets: [{ bucketId: '3p-weekly', remainingFraction: 0 }] },
+          }),
+        },
+      )
+      assert.equal(overrideRes.ok, true)
+      const overrideChain = overrideRes.plan?.swarmQuotaFallback?.fallbackChain || []
+      assert.ok(overrideChain.length > 0, `Expected non-empty override fallbackChain: ${JSON.stringify(overrideRes.plan?.swarmQuotaFallback)}`)
+      assert.equal(
+        String(overrideChain[0] || '').startsWith('claude-'),
+        true,
+        `Explicit nativeQuota: null should allow claude as first fallback: ${JSON.stringify(overrideChain)}`,
+      )
+
+      // Regression: third-party catalog model named claude-* shows unreported-quota badge (not native)
+      ctx.claudeCustomProvider = {
+        id: 'acme',
+        models: ['claude-custom-high'],
+        modelMeta: {},
+      }
+      run(`
+        lastSupplierQuotas = { providers: {} }
+        renderHybrid({
+          running: true, mode: 'daemon', port: 50110,
+          gatewayStatus: { entries: [] },
+          hybridConfig: { swarmRoleModels: { researcher: 'claude-custom-high' } },
+        }, [claudeCustomProvider])
+      `)
+      const customUnreported = find(roleCard('researcher'), n => n.textContent === '第三方 · 未上报额度')
+      assert.ok(customUnreported, `claude-custom-high from catalog should show unreported-quota badge: ${text(roleCard('researcher'))}`)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 
   it('bento CSS keeps .quota-bar flex:none and all 5 Tab 2 cards expose drag/width/resize chrome', async () => {

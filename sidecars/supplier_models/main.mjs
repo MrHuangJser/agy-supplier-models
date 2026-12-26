@@ -1058,7 +1058,7 @@ export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), sta
   const cachePath = join(dir, 'native-quota-cache.json')
   const raw = readJsonSafe(cachePath)
   if (!raw || typeof raw !== 'object') {
-    return { updatedAt: null, modelCount: 0, stale: true, lowQuotaModels: [], groups: [], models: [], buckets: [], byModelId: {} }
+    return { updatedAt: null, modelCount: 0, stale: true, lowQuotaModels: [], groups: [], models: [], buckets: [], byModelId: {}, groupedModels: {} }
   }
   const updatedAt = raw.updatedAt || null
   const updatedMs = updatedAt ? Date.parse(updatedAt) : NaN
@@ -1088,6 +1088,7 @@ export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), sta
         resetTime,
         resetPassed,
         disabled: Boolean(b.disabled),
+        ...(typeof b.available === 'boolean' ? { available: b.available } : {}),
       }
     })
 
@@ -1117,7 +1118,7 @@ export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), sta
       : ''
     const disabled = Boolean(entry.disabled)
 
-    byModelId[modelId] = { displayName, remainingFraction: effFrac, resetTime, resetPassed, available, state, bindingWindow, pool }
+    byModelId[modelId] = { displayName, remainingFraction: effFrac, resetTime, resetPassed, available, state, bindingWindow, pool, disabled }
 
     const isLow = hardEnabled && (!disabled) && (
       available === false
@@ -1282,6 +1283,7 @@ export function buildNativeQuotaSummaryFromDisk(dataDir, { now = Date.now(), sta
     models,
     buckets,
     byModelId,
+    groupedModels: groupedObj,
   }
 }
 
@@ -1501,14 +1503,20 @@ export function createHybridController({
     let nativeQuota = gatewayStatus?.nativeQuota && typeof gatewayStatus.nativeQuota === 'object'
       ? gatewayStatus.nativeQuota
       : null
-    if (!nativeQuota || !Number(nativeQuota.modelCount) || (!Array.isArray(nativeQuota.models) && configWatchDir)) {
+    const hasGroupedModels = Boolean(
+      nativeQuota?.groupedModels
+      && typeof nativeQuota.groupedModels === 'object'
+      && !Array.isArray(nativeQuota.groupedModels)
+      && Object.keys(nativeQuota.groupedModels).length,
+    )
+    if (!nativeQuota || !Number(nativeQuota.modelCount) || ((!Array.isArray(nativeQuota.models) || !hasGroupedModels) && configWatchDir)) {
       const diskQuota = buildNativeQuotaSummaryFromDisk(configWatchDir || dirname(defaultLocalConfigPath()), {
         threshold: hybridConfig.swarmQuotaFallback?.threshold ?? 0.2,
         hardEnabled: hybridConfig.swarmQuotaFallback?.enabled !== false && hybridConfig.swarmQuotaFallback?.hardEnabled !== false,
       })
       if (!nativeQuota || !Number(nativeQuota.modelCount)) {
         nativeQuota = diskQuota
-      } else if (diskQuota.modelCount > 0) {
+      } else if (diskQuota.modelCount > 0 || (diskQuota.groupedModels && Object.keys(diskQuota.groupedModels).length > 0)) {
         nativeQuota = {
           ...diskQuota,
           ...nativeQuota,
@@ -1516,6 +1524,7 @@ export function createHybridController({
           groups: Array.isArray(nativeQuota.groups) && nativeQuota.groups.length ? nativeQuota.groups : diskQuota.groups,
           buckets: Array.isArray(nativeQuota.buckets) && nativeQuota.buckets.length ? nativeQuota.buckets : diskQuota.buckets,
           byModelId: nativeQuota.byModelId && Object.keys(nativeQuota.byModelId).length ? nativeQuota.byModelId : diskQuota.byModelId,
+          groupedModels: nativeQuota.groupedModels && Object.keys(nativeQuota.groupedModels).length ? nativeQuota.groupedModels : (diskQuota.groupedModels || {}),
         }
       }
     }
@@ -2035,6 +2044,39 @@ export async function runRoleClassifyPreview(data = {}, {
   }
 }
 
+function normalizeNativeQuotaForAutoAssign(nq) {
+  if (!nq || typeof nq !== 'object' || Array.isArray(nq)) return undefined
+  const buckets = Array.isArray(nq.buckets) ? nq.buckets : []
+  let models = {}
+  if (nq.models && typeof nq.models === 'object' && !Array.isArray(nq.models)) {
+    models = { ...nq.models }
+  } else {
+    if (Array.isArray(nq.models)) {
+      for (const fam of nq.models) {
+        if (!fam || typeof fam !== 'object') continue
+        const ids = Array.isArray(fam.modelIds) && fam.modelIds.length ? fam.modelIds : (fam.baseModelId ? [fam.baseModelId] : [])
+        for (const id of ids) {
+          if (id) models[id] = { ...fam }
+        }
+      }
+    }
+    if (nq.byModelId && typeof nq.byModelId === 'object' && !Array.isArray(nq.byModelId)) {
+      for (const [id, entry] of Object.entries(nq.byModelId)) {
+        if (!entry || typeof entry !== 'object') continue
+        const prev = models[id] && typeof models[id] === 'object' ? models[id] : {}
+        models[id] = {
+          ...prev,
+          ...entry,
+          ...(prev.disabled === true || entry.disabled === true ? { disabled: true } : {}),
+          ...(prev.available === false || entry.available === false ? { available: false } : {}),
+        }
+      }
+    }
+  }
+  if (!Object.keys(models).length && !buckets.length) return undefined
+  return { ...nq, models, buckets }
+}
+
 export async function runSwarmAutoAssign(data = {}, {
   getHybridConfig = null,
   getHybridStatus = null,
@@ -2067,6 +2109,10 @@ export async function runSwarmAutoAssign(data = {}, {
     const evaluatorReasoning = String(data?.evaluatorReasoning || 'auto').trim().toLowerCase() || 'auto'
     const effectiveLocale = String(data?.locale || locale || readPreferredLocale() || 'zh-CN').trim()
 
+    const resolvedNativeQuota = nativeQuota !== undefined
+      ? nativeQuota
+      : normalizeNativeQuotaForAutoAssign(hybridStatus?.nativeQuota)
+
     return await generateSwarmAutoAssignment({
       evaluatorModel,
       evaluatorReasoning,
@@ -2074,7 +2120,7 @@ export async function runSwarmAutoAssign(data = {}, {
       providers: resolvedProviders,
       gatewayEntries,
       healthStore,
-      nativeQuota,
+      nativeQuota: resolvedNativeQuota,
       supplierQuotas,
       dataDir,
       locale: effectiveLocale,
@@ -2501,6 +2547,9 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .role-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
 .role-title-txt{font-size:12.5px;font-weight:600;color:var(--ag-fg)}
 .role-desc{font-size:11px;color:var(--ag-muted);line-height:15px}
+.role-landing-preview{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:10.5px;line-height:15px;color:var(--ag-muted);padding-top:1px}
+.role-landing-item{white-space:nowrap;font-variant-numeric:tabular-nums}
+.role-landing-sep{opacity:.5}
 .role-effort-strip{display:flex;align-items:center;justify-content:space-between;gap:7px;padding-top:2px;flex-wrap:wrap}
 .role-effort-bounds{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .effort-bound-wrap{display:inline-flex;align-items:center;gap:4px}
@@ -2735,6 +2784,32 @@ const NATIVE_SWARM_MODELS = [
   ['claude-sonnet-5-5-medium', 'Claude Sonnet 5.5 (Medium)'],
   ['claude-sonnet-5-5-high', 'Claude Sonnet 5.5 (High)'],
 ]
+const NATIVE_MODEL_EFFORTS_UI = {
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+  'gemini-helium': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+  'gemini-4-helium': ['low', 'medium', 'high'],
+  'gemini-3.1-pro': ['low', 'medium', 'high'],
+  'gemini-3-pro': ['low', 'medium', 'high'],
+  'gemini-3-flash': ['minimal', 'low', 'medium', 'high'],
+  'gemini-2.5-pro': ['low', 'medium', 'high'],
+  'gemini-2.5-flash': ['off', 'minimal', 'low', 'medium', 'high'],
+  'claude-opus-5-5': ['low', 'medium', 'high'],
+  'claude-sonnet-5-5': ['low', 'medium', 'high'],
+  'claude-sonnet-4-6': ['low', 'medium', 'high'],
+  'claude-opus-4-6': ['low', 'medium', 'high'],
+  'claude-opus-5-6': ['low', 'medium', 'high'],
+  'claude-sonnet-4-5': ['low', 'medium', 'high'],
+  'claude-opus-4-5': ['low', 'medium', 'high'],
+  'gpt-oss-120b': ['low', 'medium', 'high'],
+}
+const COMPLEXITY_EFFORT_PREFS_UI = {
+  low: ['low', 'minimal', 'off', 'medium', 'high', 'xhigh', 'max'],
+  medium: ['medium', 'high', 'low', 'minimal', 'xhigh', 'max', 'off'],
+  high: ['high', 'xhigh', 'medium', 'max', 'low', 'minimal', 'off'],
+  max: ['max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'off'],
+}
 const CUSTOM_ROLE_PRESETS = [
   {
     id: 'architect',
@@ -2918,6 +2993,7 @@ function lookupQuotaForModel(nq, modelId) {
   const id = String(modelId || '').trim()
   if (!id || id === '__follow_main__') return null
   if (id.includes('::')) return { isThirdParty: true }
+  if (resolveSupplierModel(id)) return { isThirdParty: true }
   const isKnownNative = NATIVE_SWARM_MODELS.some(pair => pair[0] === id) || /^(?:gemini|claude)-/i.test(id)
   if (nq?.byModelId && nq.byModelId[id]) {
     return { ...nq.byModelId[id], found: true, isThirdParty: false }
@@ -4314,7 +4390,14 @@ function buildRoleQuotaBadge(nq, modelVal, qf) {
     const supplierBadge = supplierQuota ? buildSupplierRoleBadge(supplierQuota, qf) : null
     if (supplierBadge) return supplierBadge
   }
-  if (q.isThirdParty) return el('span', 'tag', t("第三方"))
+  if (q.isThirdParty) {
+    const ref = resolveSupplierModel(val)
+    const entry = ref ? getSupplierQuotaEntry(ref.providerId) : null
+    if (entry && isSupplierQuotaStale(entry)) return el('span', 'tag', t("第三方"))
+    const tag = el('span', 'tag', t("第三方 · 未上报额度"))
+    tag.title = t("该模型未上报供应商额度，仅做健康检查，不会按额度自动兜底")
+    return tag
+  }
   if (!q.found) return el('span', 'tag', t("原生"))
   if (q.available === false) {
     const tag = el('span', 'tag bad', t("拥堵"))
@@ -4345,6 +4428,215 @@ function buildEscalationSummary(esc) {
   if (esc.highModel) parts.push(t("高") + '→' + formatShortModel(esc.highModel))
   if (esc.maxModel) parts.push(t("极高") + '→' + formatShortModel(esc.maxModel))
   return parts.join(' · ')
+}
+
+function canonicalizeEffortsUi(rawEfforts) {
+  if (!Array.isArray(rawEfforts) || rawEfforts.length === 0) return []
+  const seen = new Set()
+  for (const item of rawEfforts) {
+    const raw = typeof item === 'string' ? item : item?.thinkingSuffix
+    const norm = String(raw || '').trim().toLowerCase()
+    if (ALL_EFFORTS.includes(norm)) seen.add(norm)
+  }
+  return ALL_EFFORTS.filter(e => seen.has(e))
+}
+
+function getSupportedEffortsForModelUi(modelId, catalog, gw, nq) {
+  const raw = String(modelId || '').trim()
+  if (!raw) return []
+  const entries = Array.isArray(gw?.entries) ? gw.entries : []
+  const providers = Array.isArray(catalog) ? catalog : []
+  const slot = entries.find(e => e.modelId === raw || e.baseModelId === raw || e.ref === raw)
+  const stripped = raw.replace(EFFORT_SUFFIX_RE, '')
+  let tpProvider = null
+  let tpModel = ''
+  if (slot?.providerId && slot.model) {
+    tpProvider = providers.find(p => p.id === slot.providerId) || null
+    tpModel = slot.model
+  } else if (raw.includes('::')) {
+    const idx = raw.indexOf('::')
+    const pid = raw.slice(0, idx)
+    tpProvider = providers.find(p => p.id === pid) || null
+    tpModel = raw.slice(idx + 2).split('#')[0]
+  } else {
+    for (const p of providers) {
+      const hit = (p.models || []).find(m => m === raw || m === stripped)
+      if (hit) { tpProvider = p; tpModel = hit; break }
+    }
+  }
+  if (tpProvider && tpModel) {
+    const meta = tpProvider.modelMeta?.[tpModel] || tpProvider.meta || null
+    if (meta?.supportsThinking === false) return []
+    const efforts = canonicalizeEffortsUi(tpProvider.modelEfforts?.[tpModel] || meta?.reasoningEfforts || tpProvider.reasoningEfforts)
+    if (efforts.length > 0) return efforts
+    const baseId = slot?.baseModelId || stripped
+    const slotEfforts = canonicalizeEffortsUi(entries.filter(e => (e.baseModelId === baseId) || (e.providerId === tpProvider.id && e.model === tpModel)).map(e => e.effort || e.thinkingSuffix))
+    if (slotEfforts.length > 0) return slotEfforts
+    return []
+  }
+
+  const grouped = nq?.groupedModels
+  if (grouped && typeof grouped === 'object' && !Array.isArray(grouped)) {
+    const cands = [raw, stripped, raw.replace(/^google::/i, ''), stripped.replace(/^google::/i, '')]
+    for (const key of cands) {
+      const entry = key ? grouped[key] : null
+      const list = Array.isArray(entry) ? entry : entry?.supportedThinkingLevels
+      const efforts = canonicalizeEffortsUi(list)
+      if (efforts.length > 0) return efforts
+    }
+    const lowerSet = new Set(cands.map(c => c.toLowerCase()).filter(Boolean))
+    for (const [k, entry] of Object.entries(grouped)) {
+      if (!lowerSet.has(k.toLowerCase())) continue
+      const list = Array.isArray(entry) ? entry : entry?.supportedThinkingLevels
+      const efforts = canonicalizeEffortsUi(list)
+      if (efforts.length > 0) return efforts
+    }
+  }
+
+  const siblingEfforts = []
+  const byModelId = nq?.byModelId
+  if (byModelId && typeof byModelId === 'object' && !Array.isArray(byModelId) && stripped) {
+    const keysLower = new Set(Object.keys(byModelId).map(k => k.toLowerCase()))
+    const baseLower = stripped.toLowerCase()
+    for (const eff of ALL_EFFORTS) {
+      if (keysLower.has(baseLower + '-' + eff)) siblingEfforts.push(eff)
+    }
+  }
+
+  const staticKeyCandidates = [
+    stripped.toLowerCase(),
+    raw.toLowerCase(),
+    stripped.replace(/^google::/i, '').toLowerCase(),
+    raw.replace(/^google::/i, '').toLowerCase(),
+  ]
+  let staticEfforts = []
+  for (const key of staticKeyCandidates) {
+    if (key && Object.prototype.hasOwnProperty.call(NATIVE_MODEL_EFFORTS_UI, key)) {
+      staticEfforts = NATIVE_MODEL_EFFORTS_UI[key].slice()
+      break
+    }
+  }
+  if (siblingEfforts.length >= 2 && staticEfforts.length > 0) {
+    return canonicalizeEffortsUi(siblingEfforts.concat(staticEfforts))
+  }
+  if (siblingEfforts.length >= 2) return siblingEfforts
+  return staticEfforts
+}
+
+function snapComplexityToEffortUi(complexity, supportedEfforts, minEffort, maxEffort) {
+  const supported = canonicalizeEffortsUi(supportedEfforts)
+  if (supported.length === 0) return ''
+  if (supported.length === 1) return supported[0]
+  const minE = ALL_EFFORTS.includes(String(minEffort || '').trim().toLowerCase()) ? String(minEffort).trim().toLowerCase() : ''
+  let maxE = ALL_EFFORTS.includes(String(maxEffort || '').trim().toLowerCase()) ? String(maxEffort).trim().toLowerCase() : ''
+  if (minE && maxE && ALL_EFFORTS.indexOf(minE) > ALL_EFFORTS.indexOf(maxE)) maxE = minE
+  const minRank = minE ? ALL_EFFORTS.indexOf(minE) : 0
+  const maxRank = maxE ? ALL_EFFORTS.indexOf(maxE) : ALL_EFFORTS.length - 1
+  const candidates = supported.filter(e => {
+    const r = ALL_EFFORTS.indexOf(e)
+    return r >= minRank && r <= maxRank
+  })
+  if (candidates.length === 0) {
+    const atOrAboveMin = supported.find(e => ALL_EFFORTS.indexOf(e) >= minRank)
+    if (atOrAboveMin) return atOrAboveMin
+    for (let i = supported.length - 1; i >= 0; i--) {
+      if (ALL_EFFORTS.indexOf(supported[i]) <= maxRank) return supported[i]
+    }
+    return supported[supported.length - 1]
+  }
+  if (candidates.length === 1) return candidates[0]
+  const prefs = COMPLEXITY_EFFORT_PREFS_UI[complexity] || COMPLEXITY_EFFORT_PREFS_UI.medium
+  for (const cand of prefs) {
+    if (candidates.includes(cand)) return cand
+  }
+  return candidates[0]
+}
+
+function resolveEffectiveModelForComplexity(complexity, primaryModel, escalation, effortCfg, catalog, gw, nq) {
+  const primary = String(primaryModel || '').trim()
+  if (!primary) return ''
+  const esc = escalation && typeof escalation === 'object' ? escalation : {}
+  let chosen = primary
+  if (complexity === 'low' && esc.lowModel) chosen = String(esc.lowModel).trim()
+  else if (complexity === 'max' && esc.maxModel) chosen = String(esc.maxModel).trim()
+  else if (complexity === 'max' && esc.highModel) chosen = String(esc.highModel).trim()
+  else if (complexity === 'high' && esc.highModel) chosen = String(esc.highModel).trim()
+
+  if (!effortCfg || effortCfg.mode !== 'auto') return chosen
+  const supported = getSupportedEffortsForModelUi(chosen, catalog, gw, nq)
+  if (supported.length < 2) return chosen
+  const snapped = snapComplexityToEffortUi(complexity, supported, effortCfg.minEffort, effortCfg.maxEffort)
+  if (!snapped) return chosen
+
+  const hashIdx = chosen.indexOf('#')
+  const withoutHash = hashIdx > 0 ? chosen.slice(0, hashIdx) : chosen
+  const entries = Array.isArray(gw?.entries) ? gw.entries : []
+  const slot = entries.find(e => e.modelId === chosen || e.baseModelId === chosen || e.ref === chosen || e.ref === withoutHash || e.modelId === withoutHash || e.baseModelId === withoutHash)
+  if (slot) {
+    const refParts = String(slot.ref || '').includes('::') ? String(slot.ref).split('::').slice(1).join('::').split('#')[0] : ''
+    const base = slot.baseModelId || slot.model || refParts || (withoutHash.includes('::') ? withoutHash.split('::').slice(1).join('::') : withoutHash).replace(EFFORT_SUFFIX_RE, '')
+    const snappedSlot = entries.find(e => e.ref === slot.ref && (e.effort || e.thinkingSuffix) === snapped)
+      || entries.find(e => e.baseModelId === base && (e.effort || e.thinkingSuffix) === snapped)
+    return snappedSlot?.modelId || (base + '-' + snapped)
+  }
+  if (withoutHash.includes('::')) {
+    const afterColon = withoutHash.split('::').slice(1).join('::')
+    const base = afterColon.replace(EFFORT_SUFFIX_RE, '')
+    return base + '-' + snapped
+  }
+  const baseModel = withoutHash.replace(EFFORT_SUFFIX_RE, '')
+  const byModelId = nq?.byModelId
+  if (byModelId && typeof byModelId === 'object' && !Array.isArray(byModelId)) {
+    const baseLower = baseModel.toLowerCase()
+    const siblings = []
+    for (const key of Object.keys(byModelId)) {
+      const kLower = key.toLowerCase()
+      if (!kLower.startsWith(baseLower + '-')) continue
+      const suffix = kLower.slice(baseLower.length + 1)
+      if (ALL_EFFORTS.includes(suffix)) siblings.push({ key, effort: suffix })
+    }
+    if (siblings.length > 0) {
+      const exact = siblings.find(s => s.effort === snapped)
+      if (exact) return exact.key
+      if (siblings.length >= 2) {
+        const targetRank = ALL_EFFORTS.indexOf(snapped)
+        siblings.sort((a, b) => Math.abs(ALL_EFFORTS.indexOf(a.effort) - targetRank) - Math.abs(ALL_EFFORTS.indexOf(b.effort) - targetRank))
+        return siblings[0].key
+      }
+    }
+  }
+  return baseModel + '-' + snapped
+}
+
+function computeRoleLandingPreview(primaryModel, escalation, effortCfg, catalog, gw, nq) {
+  const primary = String(primaryModel || '').trim()
+  if (!primary || primary === '__follow_main__' || effortCfg?.mode !== 'auto') return null
+  const tiers = [
+    ['low', t("低")],
+    ['medium', t("中")],
+    ['high', t("高")],
+    ['max', t("极高")],
+  ]
+  return tiers.map(([complexity, label]) => ({
+    complexity,
+    label,
+    model: resolveEffectiveModelForComplexity(complexity, primary, escalation, effortCfg, catalog, gw, nq),
+  }))
+}
+
+function buildRoleLandingPreviewNode(primaryModel, escalation, effortCfg, catalog, gw, nq) {
+  const preview = computeRoleLandingPreview(primaryModel, escalation, effortCfg, catalog, gw, nq)
+  if (!preview) return null
+  const row = el('div', 'role-landing-preview')
+  row.appendChild(el('span', 'role-landing-lbl', t("实际落地：")))
+  preview.forEach((item, idx) => {
+    if (idx > 0) row.appendChild(el('span', 'role-landing-sep', '·'))
+    const span = el('span', 'role-landing-item', item.label + ' → ' + formatShortModel(item.model))
+    span.title = item.label + ' → ' + item.model
+    row.appendChild(span)
+  })
+  row.title = preview.map(p => p.label + ' → ' + p.model).join(' · ')
+  return row
 }
 
 function openCustomRoleEditor(existing = null) {
@@ -5873,6 +6165,10 @@ function renderRoutingPanel(h, catalog) {
       })
       strip.appendChild(escBtn)
       card.appendChild(strip)
+      if (hasConfiguredModel && spec.effort.mode === 'auto') {
+        const previewNode = buildRoleLandingPreviewNode(spec.val, spec.escalation, spec.effort, catalog, gw, nq)
+        if (previewNode) card.appendChild(previewNode)
+      }
 
       if (hasConfiguredModel && spec.effort.mode === 'auto') {
         for (const [boundField, curVal] of [['minEffort', spec.effort.minEffort], ['maxEffort', spec.effort.maxEffort]]) {
