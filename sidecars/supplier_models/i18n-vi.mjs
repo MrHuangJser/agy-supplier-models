@@ -281,6 +281,7 @@ export const VI = {
   "蜂群智能路由": "Định tuyến Swarm",
   "供应商管理": "Nhà cung cấp",
   "原生模型额度": "Hạn mức mô hình gốc",
+  "模型额度": "Hạn mức mô hình",
   "刷新额度": "Làm mới hạn mức",
   "显示内部/旧版模型 (+{0})": "Hiện mô hình nội bộ/cũ (+{0})",
   "收起内部/旧版模型": "Ẩn mô hình nội bộ/cũ",

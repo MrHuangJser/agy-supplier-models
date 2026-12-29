@@ -2379,86 +2379,113 @@ export function renderSidePanel(preferredLocale) {
 :root[data-theme="light"]{--ag-elevated:var(--card,#ffffff);--ag-ok-fg:#15803d;--ag-warn-fg:#b45309;--ag-bad-fg:#dc2626;--ag-accent-fg:#1d4ed8;--ag-shadow:0 1px 3px rgba(15,23,42,.06)}
 :root[data-theme="dark"]{--ag-elevated:var(--card,#181b23);--ag-ok-fg:#4ade80;--ag-warn-fg:#fbbf24;--ag-bad-fg:#f87171;--ag-accent-fg:#60a5fa;--ag-shadow:0 1px 4px rgba(0,0,0,.35)}
 *{box-sizing:border-box;margin:0;padding:0}
-body{padding:14px 18px 28px;background:var(--ag-bg);color:var(--ag-fg);font:12.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
-.app{max-width:1120px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-@media (max-width: 720px){body{padding:10px 12px 24px}.app{gap:10px}}
-.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 0 10px;background:var(--ag-bg);border-bottom:1px solid var(--ag-border)}
-.brand{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
-.topbar-right{display:flex;align-items:center;gap:8px;flex:none}
-h1{font-size:15px;line-height:22px;font-weight:650;letter-spacing:-.015em;white-space:nowrap}
-h2{font-size:12.5px;line-height:18px;font-weight:600;color:var(--ag-fg)}
-.conn{font-size:11px;line-height:18px;padding:0 8px;border-radius:999px;background:var(--ag-surface);color:var(--ag-muted);font-weight:500;white-space:nowrap}
+body{padding:0;overflow-x:clip;background:var(--ag-bg);color:var(--ag-fg);font:12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+.app{width:100%;max-width:1240px;margin:0 auto;padding:0 20px 32px;display:flex;flex-direction:column;gap:12px}
+@media (max-width: 719px){.app{padding:0 14px 24px;gap:10px}}
+.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:nowrap;padding:12px 0 10px;background:var(--ag-bg);border-bottom:1px solid var(--ag-border)}
+.brand{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;flex-wrap:nowrap}
+.topbar-right{display:flex;align-items:center;gap:8px;flex:0 1 auto;min-width:0}
+h1{font-size:15px;line-height:22px;font-weight:650;letter-spacing:-.015em;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+h2{font-size:13px;line-height:20px;font-weight:600;color:var(--ag-fg);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#ver{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media (max-width: 759px){#headerPortPill{display:none}}
+.conn{font-size:11px;line-height:18px;padding:0 8px;border-radius:999px;background:var(--ag-surface);color:var(--ag-muted);font-weight:500;white-space:nowrap;flex:none}
 .conn.ok{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 13%,transparent)}
 .conn.warn{color:var(--ag-warn-fg);background:color-mix(in srgb,var(--ag-warn) 13%,transparent)}
 .conn.bad{color:var(--ag-bad-fg);background:color-mix(in srgb,var(--ag-bad) 13%,transparent)}
-.port-pill{font:11px/18px ui-monospace,Consolas,monospace;padding:0 8px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-muted);white-space:nowrap}
+.port-pill{font:11px/18px ui-monospace,Consolas,monospace;padding:0 8px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-muted);white-space:nowrap;flex:none}
 .tab-bar-wrap{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .tab-bar{display:flex;gap:4px;padding:3px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);align-self:flex-start;flex-wrap:wrap}
 .bento-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:8px;grid-auto-flow:dense;column-gap:12px;row-gap:0;align-items:start;margin-bottom:-12px}
-.bento-card{position:relative;grid-column:span var(--bento-cols,4);align-self:start;margin-bottom:12px;transition:border-color .15s ease,box-shadow .15s ease,opacity .15s ease}
+.bento-card{position:relative;grid-column:span var(--bento-fill,var(--bento-cols,12));align-self:start;margin-bottom:12px;transition:border-color .15s ease,box-shadow .15s ease,opacity .15s ease}
+.bento-section{grid-column:1 / -1;align-self:start;margin-bottom:12px;min-width:0}
+.bento-section:empty,.bento-section[hidden]{display:none!important}
 .bento-card.dragging{opacity:.55}
 .bento-card.drag-over{border-color:var(--ag-accent)!important;border-style:dashed!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--ag-accent) 22%,transparent)}
 .bento-card.resizing{border-color:var(--ag-accent)!important;box-shadow:0 0 0 2px color-mix(in srgb,var(--ag-accent) 20%,transparent);user-select:none;transition:none!important}
-.bento-card.has-custom-height{display:flex;flex-direction:column;overflow:hidden}
-.bento-card.has-custom-height > :not(.head):not(.classifier-head):not(.bento-resize-handle):not(.bento-resize-hud){min-height:0;overflow-y:auto}
+.bento-card.has-custom-height.is-scrollable{display:flex;flex-direction:column;overflow:hidden}
+.bento-card.has-custom-height.is-scrollable > :not(.head):not(.classifier-head):not(.bento-resize-handle):not(.bento-resize-hud){min-height:0;overflow-y:auto}
 #hybridSec:not(.has-custom-height){overflow:visible}
 #hybridSec.has-custom-height > #hybridBox{flex:1 1 auto;min-height:0;overflow-y:auto}
 #hybridSec.has-custom-height > #hybridNote{flex:none}
+#routingLogCard{display:flex;flex-direction:column}
+#routingLogBox{display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0}
 #routingLogCard.has-custom-height #routingLogBox{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
 #routingLogCard.has-custom-height .log-list{flex:1;max-height:none;overflow-y:auto}
 @media (max-width: 919px) and (min-width: 640px){
   .bento-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
-  .bento-card{grid-column:span var(--bento-cols-md,3)}
+  .bento-card{grid-column:span var(--bento-fill-md,var(--bento-cols-md,6))}
 }
 @media (max-width: 639px){
   .bento-grid{grid-template-columns:minmax(0,1fr);grid-auto-rows:auto;row-gap:12px;margin-bottom:0}
   .bento-card{grid-column:1 / -1;grid-row-end:auto!important;margin-bottom:0}
+  .bento-section{margin-bottom:0;grid-row-end:auto!important}
   .bento-span-btn,.bento-resize-handle{display:none!important}
 }
-.bento-grip{display:inline-flex;align-items:center;justify-content:center;color:var(--ag-muted);cursor:grab;font-size:12px;line-height:1;padding:2px 3px;margin:-2px 0 -2px -4px;border-radius:4px;user-select:none;letter-spacing:-1px;flex:none}
+.bento-grip,.bento-span-btn,.bento-resize-handle{opacity:0;transition:opacity .15s ease}
+.bento-grip{position:absolute;left:1px;top:16px;margin:0;z-index:3;display:inline-flex;align-items:center;justify-content:center;color:var(--ag-muted);cursor:grab;font-size:11px;line-height:1;padding:2px;border-radius:4px;user-select:none;letter-spacing:-1px}
 .bento-grip:hover{color:var(--ag-fg);background:var(--ag-surface-hover)}
 .bento-grip:active{cursor:grabbing}
-.bento-span-btn{appearance:none;border:1px solid transparent;background:transparent;color:var(--ag-muted);cursor:pointer;border-radius:5px;padding:1px 5px;font-size:11px;line-height:15px;flex:none}
+.bento-span-btn{position:absolute;right:1px;top:16px;padding:0;width:14px;height:18px;z-index:3;appearance:none;border:1px solid transparent;background:transparent;color:var(--ag-muted);cursor:pointer;border-radius:4px;font-size:11px;line-height:16px;display:inline-flex;align-items:center;justify-content:center}
+.bento-span-btn[hidden]{display:none!important}
 .bento-span-btn:hover{color:var(--ag-fg);background:var(--ag-surface-hover);border-color:var(--ag-border)}
-.bento-resize-handle{position:absolute;right:2px;bottom:2px;width:16px;height:16px;cursor:nwse-resize;touch-action:none;z-index:5;border-radius:0 0 10px 0;opacity:.45;transition:opacity .15s ease}
+.bento-resize-handle{position:absolute;right:2px;bottom:2px;width:16px;height:16px;cursor:nwse-resize;touch-action:none;z-index:5;border-radius:0 0 10px 0}
 .bento-resize-handle::before{content:'';position:absolute;right:4px;bottom:4px;width:8px;height:8px;background:linear-gradient(135deg,transparent 0%,transparent 42%,var(--ag-muted) 42%,var(--ag-muted) 54%,transparent 54%,transparent 72%,var(--ag-muted) 72%,var(--ag-muted) 84%,transparent 84%)}
-.bento-card:hover .bento-resize-handle,.bento-card.resizing .bento-resize-handle{opacity:.95}
+.bento-card:hover .bento-grip,.bento-card:hover .bento-span-btn,.bento-card:hover .bento-resize-handle,.bento-card:focus-within .bento-grip,.bento-card:focus-within .bento-span-btn,.bento-card:focus-within .bento-resize-handle{opacity:.7}
+.bento-grip:hover,.bento-grip:focus-visible,.bento-span-btn:hover,.bento-span-btn:focus-visible,.bento-resize-handle:hover,.bento-card.resizing .bento-resize-handle{opacity:1}
+@media (hover:none){.bento-grip,.bento-span-btn{opacity:.45}}
 .bento-resize-hud{position:absolute;right:22px;bottom:6px;z-index:6;pointer-events:none;font:600 10.5px/14px ui-monospace,Consolas,monospace;padding:2px 7px;border-radius:999px;background:var(--ag-accent);color:#fff;box-shadow:var(--ag-shadow);white-space:nowrap}
 .quota-contents{display:contents}
-.bento-extras{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
-.bento-extras-left{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.bento-extras-drawer{display:flex;flex-direction:column;gap:8px}
+.section-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;min-height:28px;padding:2px 0}
+.section-head-left{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+.section-head-title{font-size:13px;line-height:20px;font-weight:600;color:var(--ag-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#quotaExtrasBox{display:flex;flex-direction:column;gap:8px}
+#autoAssignWrap:empty,#customRoleFormWrap:empty,#providerFormWrap:empty{display:none}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .tab-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);border-radius:7px;padding:5px 13px;font-size:12px;line-height:18px;font-weight:500;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease,box-shadow .15s ease}
 .tab-btn:hover{color:var(--ag-fg);background:var(--ag-surface-hover)}
 .tab-btn.active{background:var(--ag-elevated);color:var(--ag-fg);font-weight:600;box-shadow:var(--ag-shadow)}
-.tab-panel{display:flex;flex-direction:column;gap:14px}
+.tab-panel{display:flex;flex-direction:column;gap:12px}
 .tab-panel[hidden]{display:none!important}
-.routing-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:14px;align-items:start}
-.routing-side{display:flex;flex-direction:column;gap:14px;min-width:0}
-.prov-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:12px}
-.health-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px}
-@media (max-width: 860px){
-  .routing-grid{grid-template-columns:1fr}
-  .prov-grid{grid-template-columns:1fr}
+.prov-grid{display:grid;grid-template-columns:1fr;gap:12px;align-items:stretch}
+.prov-grid > .empty-box{grid-column:1 / -1}
+.health-grid{display:grid;grid-template-columns:1fr;gap:10px}
+@media (min-width: 920px){
+  .prov-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .prov-card:last-child:nth-child(odd){grid-column:1 / -1}
+  .health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .health-group:last-child:nth-child(odd){grid-column:1 / -1}
+  .health-group:last-child:nth-child(odd) .health-rows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:24px}
+  .health-group:last-child:nth-child(odd) .health-rows .model-row:nth-child(-n+2){border-top:0}
 }
 .card{padding:14px 16px;border-radius:12px;border:1px solid var(--ag-border);background:var(--ag-elevated);box-shadow:0 1px 2px color-mix(in srgb,var(--ag-fg) 4%,transparent);display:flex;flex-direction:column;gap:10px;min-width:0}
-.gw-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px}
-.gw-kpis{display:flex;flex:1 1 320px;flex-wrap:wrap;align-items:center;gap:8px 14px;min-width:0}
-.gw-kpi{display:flex;flex-direction:column;gap:1px;min-width:0}
-.gw-kpi-lbl{font-size:10.5px;line-height:14px;color:var(--ag-muted)}
-.gw-kpi-val{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;font-weight:550;color:var(--ag-fg);font-variant-numeric:tabular-nums;white-space:nowrap}
+.gw-strip{display:flex;flex-wrap:wrap;align-items:stretch;justify-content:space-between;gap:8px 14px;width:100%}
+.gw-kpis{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1.35fr) repeat(3,minmax(0,1fr));gap:8px;width:100%;min-width:0}
+.gw-kpi{display:flex;flex-direction:column;gap:3px;min-width:0;padding:8px 10px;border-radius:8px;background:var(--ag-surface)}
+.gw-kpi-lbl{font-size:10.5px;line-height:14px;color:var(--ag-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gw-kpi-val{display:flex;align-items:center;gap:6px;min-width:0;min-height:22px;font-size:12px;line-height:18px;font-weight:550;color:var(--ag-fg);font-variant-numeric:tabular-nums}
+.gw-kpi-txt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gw-kpi-val .btn-xs{margin-left:auto;flex:none}
 .gw-kpi-val code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;font-weight:550}
-.gw-actions{display:flex;align-items:center;gap:6px;flex:none}
+@media (max-width: 919px) and (min-width: 640px){
+  .gw-kpis{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .gw-kpi:nth-child(1),.gw-kpi:nth-child(2){grid-column:span 3}
+  .gw-kpi:nth-child(n+3){grid-column:span 2}
+}
+@media (max-width: 639px){
+  .gw-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .gw-kpi:nth-child(1){grid-column:1 / -1}
+}
 .head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:24px;flex-wrap:nowrap}
 .head-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1;flex-wrap:nowrap}
 .head .btns{flex:none;flex-wrap:nowrap;white-space:nowrap}
+#quotaBox .bento-card > .head{min-height:36px;align-items:flex-start}
 .muted{color:var(--ag-muted);font-size:11px;line-height:16px}
 .kv-list{display:flex;flex-direction:column;gap:1px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:28px;padding:3px 0}
 .row-label{display:flex;align-items:center;gap:7px;color:var(--ag-muted);font-size:12px;flex:none}
 .row-val{font-size:12px;color:var(--ag-fg);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-variant-numeric:tabular-nums}
 .row-val-wrap{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
-.btn-xs{padding:2px 7px;font-size:10.5px;line-height:15px}
 .port-editor{display:flex;flex-direction:column;gap:4px;padding:7px 9px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-elevated)}
 .port-input{max-width:140px}
 code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-break:break-all}
@@ -2467,45 +2494,51 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 .err{margin-top:4px;padding:7px 10px;border-radius:8px;background:color-mix(in srgb,var(--ag-bad) 9%,transparent);color:var(--ag-bad-fg);white-space:pre-wrap;word-break:break-word;font-size:11.5px;line-height:17px}
 .ok-note{color:var(--ag-ok-fg);font-size:11px;line-height:16px}
 .btns{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.btn{appearance:none;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-fg);border-radius:6px;padding:3px 9px;font-size:11px;line-height:16px;cursor:pointer;transition:background-color .15s ease,border-color .15s ease;white-space:nowrap}
+.btn{appearance:none;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-fg);border-radius:6px;padding:4px 10px;min-height:26px;font-size:11.5px;line-height:16px;cursor:pointer;transition:background-color .15s ease,border-color .15s ease;white-space:nowrap}
+.btn-xs{padding:2px 7px;min-height:22px;font-size:10.5px;line-height:15px}
 .btn:hover{background:var(--ag-surface-hover);border-color:var(--ag-border-strong)}.btn[disabled]{opacity:.55;cursor:default}
 .btn.primary{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);border-color:color-mix(in srgb,var(--ag-ok) 35%,transparent);color:var(--ag-ok-fg);font-weight:500}
 .btn.danger{color:var(--ag-bad-fg);border-color:color-mix(in srgb,var(--ag-bad) 32%,transparent)}
 .btn.active{background:color-mix(in srgb,var(--ag-accent) 13%,transparent);border-color:color-mix(in srgb,var(--ag-accent) 38%,transparent);color:var(--ag-accent-fg);font-weight:500}
-.seg{display:flex;gap:2px;padding:2px;border-radius:7px;background:var(--ag-surface);border:1px solid var(--ag-border);flex:none;flex-wrap:wrap}
-.seg-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);border-radius:5px;padding:3px 8px;font-size:11px;line-height:16px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
+.btn.btn-ghost{border-color:transparent;background:transparent;color:var(--ag-muted)}
+.btn.btn-ghost:hover{color:var(--ag-fg);background:var(--ag-surface-hover);border-color:var(--ag-border)}
+#resetLayoutBtn{margin-right:-8px}
+#resetLayoutBtn[hidden]{display:none!important}
+.seg{display:flex;gap:2px;padding:2px;border-radius:6px;background:var(--ag-surface);border:1px solid var(--ag-border);flex:none;flex-wrap:wrap;max-width:100%}
+.seg-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);border-radius:4px;padding:3px 8px;font-size:11px;line-height:16px;cursor:pointer;white-space:nowrap;transition:color .15s ease,background-color .15s ease}
 .seg-btn:hover{color:var(--ag-fg)}
 .seg-btn[disabled]{opacity:.55;cursor:default}
 .seg-btn.active{background:var(--ag-elevated);color:var(--ag-fg);font-weight:600;box-shadow:var(--ag-shadow)}
 .seg-xs{padding:1px;border-radius:6px}
-.seg-xs .seg-btn{padding:1px 7px;font-size:10.5px;line-height:15px}
-.switch{appearance:none;border:0;background:transparent;color:inherit;width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 7px;margin:0 -7px;border-radius:8px;cursor:pointer;text-align:left;transition:background-color .15s ease}
+.seg-xs .seg-btn{padding:2px 7px;font-size:10.5px;line-height:15px}
+.switch{appearance:none;border:0;background:transparent;color:inherit;width:calc(100% + 14px);display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 7px;margin:0 -7px;border-radius:8px;cursor:pointer;text-align:left;transition:background-color .15s ease}
 .switch:hover{background:var(--ag-surface-hover)}
 .switch[disabled]{opacity:.6;cursor:default}
-.sw-title{font-size:12px;line-height:17px;font-weight:600;color:var(--ag-fg)}
+.sw-title{font-size:12px;line-height:18px;font-weight:600;color:var(--ag-fg)}
 .pill{position:relative;width:30px;height:17px;border-radius:999px;background:color-mix(in srgb,var(--ag-fg) 20%,transparent);flex:none;transition:background-color .18s ease}
 .pill::after{content:'';position:absolute;top:2px;left:2px;width:13px;height:13px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.2,.8,.2,1)}
 .switch[aria-checked="true"] .pill{background:var(--ag-ok)}.switch[aria-checked="true"] .pill::after{transform:translateX(13px)}
 .ws-input{flex:1;min-width:0;appearance:none;background:var(--ag-elevated);border:1px solid var(--ag-border);color:var(--ag-fg);border-radius:6px;padding:4px 8px;font:11.5px/16px ui-monospace,Consolas,monospace;outline:none}
 .ws-input:focus{border-color:color-mix(in srgb,var(--ag-fg) 42%,transparent)}
 textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
-.health-group{padding:11px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:4px}
+.health-group{padding:10px 12px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:4px;min-width:0}
+.health-rows{display:flex;flex-direction:column}
 .prov-title{font-size:11.5px;font-weight:600;color:var(--ag-muted);margin-bottom:2px;display:flex;align-items:center;justify-content:space-between;gap:6px}
-.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid color-mix(in srgb,var(--ag-fg) 5%,transparent)}
+.model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid color-mix(in srgb,var(--ag-fg) 5%,transparent);min-width:0}
 .model-row:first-of-type{border-top:0}
 .model-name{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-size:12px}
 .model-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.badge{font-size:11px;color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.badge{font-size:11px;color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums;min-width:56px;text-align:right}
 .badge.ok{color:var(--ag-ok-fg)}.badge.warn{color:var(--ag-warn-fg)}.badge.bad{color:var(--ag-bad-fg)}
 .note-line{min-height:16px}
 .note-line:empty{display:none}
-.hybrid-adv{margin-top:4px;padding-top:10px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:6px}
+.hybrid-adv{margin-top:12px;padding-top:12px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:6px}
 .quota-list{display:flex;flex-direction:column;gap:10px}
 .quota-pool-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
 .quota-supplier-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
 .quota-detail-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:8px}
 .quota-footer-links{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:2px}
-.quota-row{min-width:0;overflow:hidden;padding:10px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
+.quota-row{min-width:0;overflow:hidden;padding:10px 12px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
 .quota-row-top{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
 .quota-name-wrap{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
 .quota-name{font-size:12px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2523,17 +2556,17 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .quota-fill.warn{background:var(--ag-warn)}
 .quota-fill.bad{background:var(--ag-bad)}
 .quota-fill.disabled{background:color-mix(in srgb,var(--ag-fg) 24%,transparent)}
-.quota-group-card{padding:11px 13px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:8px}
+.quota-group-card{padding:10px 12px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:8px;min-width:0}
 .quota-group-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:nowrap}
 .quota-group-title-wrap{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
-.quota-group-title{font-size:12.5px;font-weight:600;color:var(--ag-fg)}
+.quota-group-title{font-size:13px;line-height:20px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .quota-group-models{font-size:10.5px;color:var(--ag-muted);line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .quota-acc-row{display:flex;flex-direction:column;gap:6px;padding:7px 0;border-top:1px solid var(--ag-border)}
 .quota-acc-row:first-of-type{border-top:0;padding-top:2px}
 .quota-window-row{display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px solid color-mix(in srgb,var(--ag-fg) 6%,transparent)}
 .quota-window-row:first-of-type{border-top:0;padding-top:2px}
 .quota-window-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.quota-window-lbl{font-size:11px;font-weight:500;color:var(--ag-fg);display:flex;align-items:center;gap:5px;min-width:0}
+.quota-window-lbl{font-size:11px;font-weight:500;color:var(--ag-fg);display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .quota-hint{font-size:10.5px;color:var(--ag-muted);line-height:15px}
 .quota-tick{position:absolute;top:0;bottom:0;width:1px;background:color-mix(in srgb,var(--ag-fg) 42%,transparent);pointer-events:none;z-index:2}
 .quota-tick.hard{background:color-mix(in srgb,var(--ag-bad) 75%,transparent)}
@@ -2541,37 +2574,77 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .quota-pct{flex:none;white-space:nowrap;font:600 11.5px/16px ui-monospace,Consolas,monospace;min-width:34px;text-align:right;font-variant-numeric:tabular-nums}
 .quota-pct.ok{color:var(--ag-ok-fg)}.quota-pct.warn{color:var(--ag-warn-fg)}.quota-pct.bad{color:var(--ag-bad-fg)}
 .quota-row-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10.5px;color:var(--ag-muted);flex-wrap:wrap}
-.quota-buckets{margin-top:2px;padding-top:8px;border-top:1px dashed var(--ag-border);display:flex;flex-direction:column;gap:8px}
+.quota-buckets{padding:10px 12px;border-radius:12px;border:1px solid var(--ag-border);background:var(--ag-elevated);display:flex;flex-direction:column;gap:8px}
 .supplier-quota{margin-top:2px;padding-top:10px;border-top:1px solid var(--ag-border);display:flex;flex-direction:column;gap:8px}
 .supplier-quota-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .prov-quota-strip{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
 .quota-warn{padding:6px 9px;border-radius:8px;background:color-mix(in srgb,var(--ag-warn) 12%,transparent);border:1px solid color-mix(in srgb,var(--ag-warn) 32%,transparent);color:var(--ag-warn-fg);font-size:11px;line-height:15px;word-break:break-word}
 .is-dimmed{opacity:.52;transition:opacity .15s ease}
-.roles-list{display:flex;flex-direction:column;gap:8px}
-.role-card{padding:10px 12px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:6px}
+#rolesCard{container:roles / inline-size}
+.roles-list{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+.roles-hint{grid-column:1 / -1}
+@container roles (max-width: 559px){
+  #rolesCard > .head{flex-wrap:wrap;gap:6px 8px}
+  #rolesCard > .head .btns{flex-wrap:wrap;white-space:normal}
+  #rolesCard .tier-row{flex-wrap:wrap;gap:4px 8px}
+}
+@container roles (min-width: 560px){
+  .roles-list{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .role-card.is-full,.role-card.is-medium,.role-card.is-solo-md{grid-column:1 / -1}
+}
+@container roles (min-width: 1000px){
+  .role-card.is-medium,.role-card.is-solo-md{grid-column:auto}
+  .role-card.is-solo{grid-column:1 / -1}
+}
+.role-card{padding:10px 12px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:8px;min-width:0}
 .role-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .role-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
 .role-title-txt{font-size:12.5px;font-weight:600;color:var(--ag-fg)}
 .role-desc{font-size:11px;color:var(--ag-muted);line-height:15px}
-.role-landing-preview{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:10.5px;line-height:15px;color:var(--ag-muted);padding-top:1px}
-.role-landing-item{white-space:nowrap;font-variant-numeric:tabular-nums;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.role-landing-sep{opacity:.5}
-.role-effort-strip{display:flex;align-items:center;justify-content:space-between;gap:7px;padding-top:2px;flex-wrap:wrap}
+.role-esc-btn.has-esc{color:var(--ag-accent-fg)}
+.role-landing-preview{container:landing / inline-size;display:flex;flex-direction:column;gap:4px;min-width:0}
+.role-landing-lbl{font-size:10.5px;line-height:14px;color:var(--ag-muted)}
+.role-landing-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-radius:6px;border:1px solid var(--ag-border);background:var(--ag-elevated);overflow:hidden}
+.role-landing-seg{padding:5px 7px;min-width:0;overflow:hidden;display:flex;flex-direction:column;gap:2px;border-left:1px solid var(--ag-border)}
+.role-landing-seg:first-child{border-left:0}
+.role-landing-seg.is-escalated{background:color-mix(in srgb,var(--ag-accent) 8%,transparent)}
+.role-landing-seg.is-escalated .role-landing-model{color:var(--ag-accent-fg);font-weight:550}
+.role-landing-seg-top{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:10.5px;line-height:14px;color:var(--ag-muted);min-width:0}
+.role-landing-tier{white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.role-landing-eff{white-space:nowrap;font-variant-numeric:tabular-nums;flex:none}
+.role-landing-model{font-size:11.5px;line-height:16px;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@container landing (max-width: 579px){
+  .role-landing-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .role-landing-seg:nth-child(3){border-left:0}
+  .role-landing-seg:nth-child(n+3){border-top:1px solid var(--ag-border)}
+}
+@media (max-width: 639px){
+  .role-landing-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .role-landing-seg:nth-child(3){border-left:0}
+  .role-landing-seg:nth-child(n+3){border-top:1px solid var(--ag-border)}
+}
+.role-effort-strip{display:flex;align-items:center;justify-content:space-between;gap:7px;flex-wrap:wrap}
 .role-effort-bounds{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .effort-bound-wrap{display:inline-flex;align-items:center;gap:4px}
 .effort-bound-lbl{font-size:10.5px;color:var(--ag-muted);white-space:nowrap}
-.esc-drawer{margin-top:2px;padding:8px 9px;border-radius:8px;border:1px dashed var(--ag-border-strong);background:var(--ag-surface);display:flex;flex-direction:column;gap:5px}
+.esc-drawer{margin-top:2px;padding:8px 9px;border-radius:8px;border:1px dashed var(--ag-border-strong);background:var(--ag-elevated);display:flex;flex-direction:column;gap:5px}
+.esc-drawer .tier-label{flex:0 0 38%;max-width:190px;min-width:0;white-space:normal}
 .preset-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.tag{font-size:10px;line-height:15px;padding:0 6px;border-radius:5px;border:1px solid var(--ag-border);background:var(--ag-surface);color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.tag{font-size:10px;line-height:15px;padding:0 6px;border-radius:5px;border:1px solid var(--ag-border);background:var(--ag-surface);color:var(--ag-muted);white-space:nowrap;font-variant-numeric:tabular-nums;flex:none}
 .tag.local,.tag.ok{color:var(--ag-ok-fg);border-color:color-mix(in srgb,var(--ag-ok) 32%,transparent);background:color-mix(in srgb,var(--ag-ok) 8%,transparent)}
 .tag.shared{color:var(--ag-muted)}
 .tag.override,.tag.warn,.tag.quota-fb{color:var(--ag-warn-fg);border-color:color-mix(in srgb,var(--ag-warn) 38%,transparent);background:color-mix(in srgb,var(--ag-warn) 10%,transparent)}
 .tag.bad{color:var(--ag-bad-fg);border-color:color-mix(in srgb,var(--ag-bad) 36%,transparent);background:color-mix(in srgb,var(--ag-bad) 9%,transparent)}
 .tag.custom,.tag.accent{color:var(--ag-accent-fg);border-color:color-mix(in srgb,var(--ag-accent) 34%,transparent);background:color-mix(in srgb,var(--ag-accent) 9%,transparent)}
 .tag.effort{color:var(--ag-muted);font-size:10px;line-height:14px;padding:0 5px}
-.classifier-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.classifier-head{display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:24px}
+.classifier-head.role-fb-head{flex-wrap:wrap;gap:6px 8px}
+.classifier-head.role-fb-head .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#swarmClassifierBox .tier-row,#swarmQuotaFallbackBox .tier-row{flex-wrap:wrap;gap:6px 8px}
+#swarmClassifierBox .seg,#swarmQuotaFallbackBox .seg{flex:1 1 auto}
+#swarmClassifierBox .seg-btn,#swarmQuotaFallbackBox .seg-btn{flex:1 1 auto;text-align:center}
 .role-fb-row{display:flex;flex-direction:column;gap:5px;padding:8px 10px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface)}
-.sim-box{display:flex;flex-direction:column;gap:7px}
+.sim-box{display:flex;flex-direction:column;gap:8px}
 .sim-result{padding:8px 10px;border-radius:8px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:4px;font-size:11px;line-height:16px}
 .sim-result-badges{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
 @keyframes agSpin{to{transform:rotate(360deg)}}
@@ -2579,7 +2652,7 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 @keyframes agFadeSlide{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
 .ag-spinner{display:inline-block;width:12px;height:12px;border-radius:50%;border:2px solid color-mix(in srgb,var(--ag-accent) 28%,transparent);border-top-color:var(--ag-accent);animation:agSpin .75s linear infinite;flex:none;vertical-align:-2px}
 .auto-drawer-enter{animation:agFadeSlide .18s ease-out}
-.auto-loading-card{padding:10px 12px;border-radius:9px;border:1px solid color-mix(in srgb,var(--ag-accent) 32%,transparent);background:color-mix(in srgb,var(--ag-accent) 6%,var(--ag-surface));display:flex;flex-direction:column;gap:8px;animation:agFadeSlide .18s ease-out}
+.auto-loading-card{padding:10px 12px;border-radius:8px;border:1px solid color-mix(in srgb,var(--ag-accent) 32%,transparent);background:color-mix(in srgb,var(--ag-accent) 6%,var(--ag-surface));display:flex;flex-direction:column;gap:8px;animation:agFadeSlide .18s ease-out}
 .auto-loading-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .auto-loading-title{display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:600;color:var(--ag-fg);min-width:0}
 .auto-loading-elapsed{font:600 11px/15px ui-monospace,Consolas,monospace;color:var(--ag-accent-fg);font-variant-numeric:tabular-nums;white-space:nowrap;flex:none}
@@ -2606,7 +2679,8 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .auto-fb-chip{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;line-height:16px;padding:1px 6px;border-radius:6px;border:1px solid var(--ag-border-strong);background:var(--ag-elevated);color:var(--ag-fg);font-family:ui-monospace,Consolas,monospace}
 .auto-fb-chip button{appearance:none;border:0;background:transparent;color:var(--ag-muted);cursor:pointer;padding:0 2px;font-size:12px;line-height:1}
 .auto-fb-chip button:hover{color:var(--ag-bad-fg)}
-.log-list{display:flex;flex-direction:column;gap:0;max-height:220px;overflow-y:auto;padding:0;border-radius:0;border:0;background:transparent}
+.log-list{display:flex;flex-direction:column;gap:0;flex:1 1 220px;min-height:220px;height:0;max-height:none;margin:0 -6px;overflow-y:auto;overflow-x:hidden;padding:0;border-radius:0;border:0;background:transparent}
+.log-empty{flex:1 1 220px;min-height:220px;display:flex;align-items:center;justify-content:center;text-align:center}
 .log-item{display:flex;flex-direction:column;gap:3px;padding:7px 6px;border-radius:6px;border-bottom:1px solid var(--ag-border);font-size:11px;line-height:15px;transition:background-color .12s ease}
 .log-item:last-child{border-bottom:0}
 .log-item:hover{background:var(--ag-surface-hover)}
@@ -2614,33 +2688,38 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .log-main{display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:wrap}
 .log-name{font-size:12px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px}
 .log-role-badge{display:inline-flex;align-items:center;font-size:10px;line-height:14px;padding:0 5px;border-radius:999px;font-weight:500;white-space:nowrap;border:1px solid transparent}
-.log-role-badge.role-worker{color:#2563eb;background:color-mix(in srgb,#3b82f6 12%,transparent);border-color:color-mix(in srgb,#3b82f6 26%,transparent)}
-.log-role-badge.role-verifier{color:#b45309;background:color-mix(in srgb,#f59e0b 14%,transparent);border-color:color-mix(in srgb,#f59e0b 30%,transparent)}
-.log-role-badge.role-researcher{color:#7c3aed;background:color-mix(in srgb,#8b5cf6 12%,transparent);border-color:color-mix(in srgb,#8b5cf6 26%,transparent)}
+.log-role-badge.role-worker{color:color-mix(in srgb,#3b82f6 65%,var(--ag-fg));background:color-mix(in srgb,#3b82f6 12%,transparent);border-color:color-mix(in srgb,#3b82f6 26%,transparent)}
+.log-role-badge.role-verifier{color:color-mix(in srgb,#f59e0b 65%,var(--ag-fg));background:color-mix(in srgb,#f59e0b 14%,transparent);border-color:color-mix(in srgb,#f59e0b 30%,transparent)}
+.log-role-badge.role-researcher{color:color-mix(in srgb,#8b5cf6 65%,var(--ag-fg));background:color-mix(in srgb,#8b5cf6 12%,transparent);border-color:color-mix(in srgb,#8b5cf6 26%,transparent)}
 .log-role-badge.role-muted{color:var(--ag-muted);background:var(--ag-surface);border-color:var(--ag-border)}
 .log-role-badge.role-custom{color:var(--ag-ok-fg);background:color-mix(in srgb,var(--ag-ok) 12%,transparent);border-color:color-mix(in srgb,var(--ag-ok) 28%,transparent)}
 .log-meta{color:var(--ag-muted);font-size:10.5px;white-space:nowrap;font-variant-numeric:tabular-nums;flex:none}
 .log-route{color:var(--ag-muted);font-size:11px;line-height:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}
 .tier-list{display:flex;flex-direction:column;gap:5px;padding:2px 0}
 .tier-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:26px}
-.tier-label{font-size:11.5px;color:var(--ag-muted);flex:none}
-.tier-picker{position:relative;flex:1;min-width:0;display:flex;justify-content:flex-end}
+.tier-label{font-size:11.5px;color:var(--ag-muted);flex:none;min-width:72px}
+.tier-picker{position:relative;flex:1 1 140px;min-width:0;display:flex}
+.tier-picker::after{content:'';position:absolute;right:10px;top:50%;width:6px;height:6px;margin-top:-4px;border-right:1.5px solid var(--ag-muted);border-bottom:1.5px solid var(--ag-muted);transform:rotate(45deg);pointer-events:none}
 .tier-trigger{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tier-picker .tier-trigger{display:block;width:100%;text-align:left;padding-right:24px}
 .tier-menu{display:flex;flex-direction:column;gap:2px;margin-top:3px;padding:4px;border-radius:8px;border:1px solid var(--ag-border-strong);background:var(--ag-elevated);max-height:240px;overflow-y:auto;overflow-x:hidden;box-shadow:var(--ag-shadow)}
 .tier-opt{appearance:none;border:0;background:transparent;color:var(--ag-fg);text-align:left;padding:5px 8px;border-radius:5px;font-size:11.5px;line-height:1.4;min-height:26px;flex:none;width:100%;box-sizing:border-box;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tier-opt:hover{background:var(--ag-surface-hover)}
 .tier-opt.active{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);color:var(--ag-ok-fg);font-weight:500}
 .hybrid-actions{display:flex;gap:6px;flex-wrap:wrap;padding-top:3px}
-.prov-card{padding:12px 13px;border-radius:10px;border:1px solid var(--ag-border);background:var(--ag-surface);display:flex;flex-direction:column;gap:7px;min-width:0}
-.prov-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.prov-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
-.prov-card-name{font-size:12.5px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.prov-url{font:11px/15px ui-monospace,Consolas,monospace;color:var(--ag-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chip-list{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
-.chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-surface);font-size:11px;line-height:16px;max-width:100%}
-.chip-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
-.chip-meta{font-size:10px;color:var(--ag-muted)}
-.chip-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);cursor:pointer;font-size:10.5px;padding:0 2px;line-height:14px;border-radius:4px}
+.prov-card{padding:14px 16px;border-radius:12px;border:1px solid var(--ag-border);background:var(--ag-elevated);box-shadow:0 1px 2px color-mix(in srgb,var(--ag-fg) 4%,transparent);display:flex;flex-direction:column;gap:8px;min-width:0}
+.prov-card-head{display:flex;align-items:center;justify-content:space-between;gap:6px 8px;flex-wrap:wrap}
+.prov-card-title{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 240px;flex-wrap:wrap}
+.prov-card-name{flex:0 1 auto;font-size:13px;line-height:20px;font-weight:600;color:var(--ag-fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:100%}
+.prov-card-head .btns{margin-left:auto}
+.prov-url{font:11px/16px ui-monospace,Consolas,monospace;color:var(--ag-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prov-divider{border:0;border-top:1px solid var(--ag-border);margin:0}
+.prov-card-foot{display:flex;flex-direction:column;gap:6px;min-width:0}
+.chip-list{display:flex;flex-wrap:wrap;gap:5px;align-items:center;max-width:100%}
+.chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid var(--ag-border);background:var(--ag-surface);font-size:11px;line-height:16px;max-width:100%;min-width:0}
+.chip-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px}
+.chip-meta{font-size:10px;color:var(--ag-muted);flex:none}
+.chip-btn{appearance:none;border:0;background:transparent;color:var(--ag-muted);cursor:pointer;font-size:10.5px;padding:0 2px;line-height:14px;border-radius:4px;flex:none}
 .chip-btn:hover{color:var(--ag-fg);background:var(--ag-surface-hover)}
 .chip-btn.active{color:var(--ag-ok-fg);font-weight:600}
 .drawer{padding:11px 12px;border-radius:10px;border:1px solid var(--ag-border-strong);background:var(--ag-elevated);display:flex;flex-direction:column;gap:8px;box-shadow:var(--ag-shadow)}
@@ -2659,7 +2738,7 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 .effort-pill{appearance:none;border:1px solid var(--ag-border);background:var(--ag-elevated);color:var(--ag-muted);border-radius:999px;padding:2px 8px;font-size:10.5px;cursor:pointer}
 .effort-pill.active{background:color-mix(in srgb,var(--ag-ok) 15%,transparent);border-color:color-mix(in srgb,var(--ag-ok) 40%,transparent);color:var(--ag-ok-fg);font-weight:500}
 .sep-line{border:0;border-top:1px dashed var(--ag-border);margin:2px 0}
-.empty-box{padding:18px 12px;text-align:center;border-radius:9px;border:1px dashed var(--ag-border-strong);background:var(--ag-elevated);display:flex;flex-direction:column;gap:5px;align-items:center}
+.empty-box{padding:18px 12px;text-align:center;border-radius:12px;border:1px dashed var(--ag-border-strong);background:var(--ag-elevated);display:flex;flex-direction:column;gap:5px;align-items:center}
 :is(button):focus-visible{outline:2px solid color-mix(in srgb,var(--ag-accent) 60%,transparent);outline-offset:1px}
 @media (prefers-reduced-motion: reduce){
   .btn,.tab-btn,.seg-btn,.switch,.pill,.pill::after,.quota-fill{transition:none!important}
@@ -2683,40 +2762,38 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
     <button id="tabBtnRouting" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="routing">蜂群智能路由</button>
     <button id="tabBtnProviders" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="providers">供应商管理</button>
   </nav>
-  <button id="resetLayoutBtn" type="button" class="btn btn-xs">重置布局</button>
+  <button id="resetLayoutBtn" type="button" class="btn btn-xs btn-ghost">重置布局</button>
 </div>
 <div id="tabOverview" class="tab-panel" role="tabpanel">
   <div id="overviewGrid" class="bento-grid">
-    <section class="card bento-card" id="hybridSec" data-card-id="gateway" data-default-cols="8" draggable="true">
-      <div class="head"><div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="hybridTitle">原生混合网关 (OAuth + 第三方共存)</h2><span id="hybridBadge" class="conn">…</span></div><div class="btns"><button type="button" class="bento-span-btn" data-span-for="gateway" title="切换卡片宽度">⤡</button></div></div>
+    <section class="card bento-card" id="hybridSec" data-card-id="gateway" data-default-cols="12" draggable="true">
+      <div class="head"><div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="hybridTitle">原生混合网关 (OAuth + 第三方共存)</h2><span id="hybridBadge" class="conn">…</span></div><div class="btns"><span id="hybridActions" class="btns"></span><button type="button" class="bento-span-btn" data-span-for="gateway" title="切换卡片宽度">⤡</button></div></div>
       <div id="hybridBox" class="muted">读取状态中…</div>
       <div id="hybridNote" class="muted note-line"></div>
     </section>
-    <div id="quotaBox" class="quota-contents"></div>
-    <section class="card bento-card" id="healthSec" data-card-id="health" data-default-cols="8" draggable="true">
-      <div class="head"><div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="healthTitle">模型状态</h2></div><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button><button type="button" class="bento-span-btn" data-span-for="health" title="切换卡片宽度">⤡</button></div></div>
-      <div id="probeNote" class="muted note-line"></div>
-      <div id="healthList" class="health-grid"></div>
-    </section>
-  </div>
-  <section id="quotaSec" class="bento-extras-drawer">
-    <div class="bento-extras">
-      <div class="bento-extras-left">
-        <span id="quotaTitle" class="muted">原生模型额度</span>
+    <section id="quotaSec" class="bento-section section-head">
+      <div class="section-head-left">
+        <span id="quotaTitle" class="section-head-title">模型额度</span>
         <span id="quotaUpdatedBadge" class="tag">—</span>
       </div>
       <div id="quotaToggleBar" class="btns">
         <button id="quotaRefreshBtn" type="button" class="btn btn-xs">刷新额度</button>
       </div>
-    </div>
-    <div id="quotaExtrasBox"></div>
-  </section>
+    </section>
+    <div id="quotaBox" class="quota-contents"></div>
+    <div id="quotaExtrasBox" class="bento-section" hidden></div>
+    <section class="card bento-card" id="healthSec" data-card-id="health" data-default-cols="12" draggable="true">
+      <div class="head"><div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="healthTitle">模型状态</h2></div><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button><button type="button" class="bento-span-btn" data-span-for="health" title="切换卡片宽度">⤡</button></div></div>
+      <div id="probeNote" class="muted note-line"></div>
+      <div id="healthList" class="health-grid"></div>
+    </section>
+  </div>
 </div>
 <div id="tabRouting" class="tab-panel" role="tabpanel" hidden>
   <section id="routingSec" class="tab-panel">
     <div id="routingNote" class="muted note-line"></div>
     <div id="routingGrid" class="bento-grid">
-      <div class="card bento-card" id="rolesCard" data-card-id="roles" data-default-cols="8" draggable="true">
+      <div class="card bento-card" id="rolesCard" data-card-id="roles" data-default-cols="12" draggable="true">
         <div class="head">
           <div class="head-left"><span class="bento-grip" title="拖拽调整卡片顺序">⋮⋮</span><h2 id="rolesTitle">蜂群分角色模型路由</h2></div>
           <div class="btns"><button id="autoAssignSwarmBtn" type="button" class="btn">✨ 智能自动分配</button><button id="addCustomRoleBtn" type="button" class="btn primary">+ 添加自定义角色</button><button type="button" class="bento-span-btn" data-span-for="roles" title="切换卡片宽度">⤡</button></div>
@@ -2726,19 +2803,25 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
         <div id="rolesList" class="roles-list muted">读取状态中…</div>
       </div>
       <div class="card bento-card" id="swarmClassifierBox" data-card-id="classifier" data-default-cols="4" draggable="true"></div>
+      <div class="card bento-card" id="routingSimCard" data-card-id="simulator" data-default-cols="4" draggable="true">
+        <div id="simFormWrap" class="sim-box"></div>
+      </div>
       <div class="card bento-card" id="swarmQuotaFallbackBox" data-card-id="quota-linkage" data-default-cols="4" draggable="true"></div>
       <div class="card bento-card" id="routingLogCard" data-card-id="routing-log" data-default-cols="4" draggable="true">
         <div id="routingLogBox"></div>
-      </div>
-      <div class="card bento-card" id="routingSimCard" data-card-id="simulator" data-default-cols="4" draggable="true">
-        <div id="simFormWrap" class="sim-box"></div>
       </div>
     </div>
   </section>
 </div>
 <div id="tabProviders" class="tab-panel" role="tabpanel" hidden>
-  <section class="card" id="providersSec">
-    <div class="head"><h2 id="providersTitle">供应商与模型管理</h2><button id="addProviderBtn" type="button" class="btn primary">+ 添加供应商</button></div>
+  <section id="providersSec" class="tab-panel">
+    <div class="section-head">
+      <div class="section-head-left">
+        <h2 id="providersTitle" class="section-head-title">供应商与模型管理</h2>
+        <span id="providersCountTag" class="tag" hidden>0</span>
+      </div>
+      <button id="addProviderBtn" type="button" class="btn primary">+ 添加供应商</button>
+    </div>
     <div id="providerNote" class="muted note-line"></div>
     <div id="providerFormWrap"></div>
     <div id="providerList" class="prov-grid muted">读取状态中…</div>
@@ -2748,8 +2831,10 @@ textarea.ws-input{font-family:inherit;resize:vertical;min-height:46px}
 const { locale, t, diagnostic } = ${localeExpression(preferredLocale)}
 document.documentElement.lang = locale
 document.title = t('供应商模型控制台')
-for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#headerRefreshBtn": "热刷新原生模型", "#tabBtnOverview": "概览与额度", "#tabBtnRouting": "蜂群智能路由", "#tabBtnProviders": "供应商管理", "#resetLayoutBtn": "重置布局", "#hybridTitle": "原生混合网关 (OAuth + 第三方共存)", "#hybridBox": "读取状态中…", "#quotaTitle": "原生模型额度", "#quotaRefreshBtn": "刷新额度", "#quotaBox": "读取状态中…", "#rolesTitle": "蜂群分角色模型路由", "#autoAssignSwarmBtn": "✨ 智能自动分配", "#addCustomRoleBtn": "+ 添加自定义角色", "#rolesList": "读取状态中…", "#providersTitle": "供应商与模型管理", "#addProviderBtn": "+ 添加供应商", "#providerList": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态"})) {
-  document.querySelector(selector).textContent = t(label)
+for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#headerRefreshBtn": "热刷新原生模型", "#tabBtnOverview": "概览与额度", "#tabBtnRouting": "蜂群智能路由", "#tabBtnProviders": "供应商管理", "#resetLayoutBtn": "重置布局", "#hybridTitle": "原生混合网关 (OAuth + 第三方共存)", "#hybridBox": "读取状态中…", "#quotaTitle": "模型额度", "#quotaRefreshBtn": "刷新额度", "#quotaBox": "读取状态中…", "#rolesTitle": "蜂群分角色模型路由", "#autoAssignSwarmBtn": "✨ 智能自动分配", "#addCustomRoleBtn": "+ 添加自定义角色", "#rolesList": "读取状态中…", "#providersTitle": "供应商与模型管理", "#addProviderBtn": "+ 添加供应商", "#providerList": "读取状态中…", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态"})) {
+  const node = document.querySelector(selector)
+  node.textContent = t(label)
+  if (selector.endsWith('Title')) node.title = node.textContent
 }
 const token = new URLSearchParams(location.search).get('token') || ''
 const ALL_PROTOCOLS = ['openai-responses', 'openai', 'anthropic', 'gemini']
@@ -2924,6 +3009,8 @@ function switchTab(tabName) {
       btn.setAttribute('aria-selected', k === valid ? 'true' : 'false')
     }
   }
+  const resetBtn = document.getElementById('resetLayoutBtn')
+  if (resetBtn) resetBtn.hidden = valid === 'providers'
   if (valid === 'routing') {
     ensureSimForm()
     if (routingLogEntries === null && !routingLogLoading) void fetchRoutingLog()
@@ -3526,6 +3613,25 @@ function lookupSupplierQuotaForModel(modelVal) {
 }
 const LAYOUT_STORAGE_KEY = 'agy_supplier_console_layout_v1'
 const BENTO_COL_PRESETS = [4, 6, 8, 12]
+const BENTO_MIN_COLS = { gateway: 12, roles: 8, health: 6 }
+const BENTO_SCROLLABLE_CARDS = new Set(['health', 'roles', 'routing-log'])
+function minBentoColsFor(cardId) {
+  return BENTO_MIN_COLS[cardId] || 4
+}
+function bentoAllowedPresets(cardId, isMd) {
+  const minC = minBentoColsFor(cardId)
+  if (isMd) return snapBentoCols(minC, true) >= 12 ? [12] : [minC, 12]
+  const seen = new Set()
+  const out = []
+  for (const p of BENTO_COL_PRESETS) {
+    if (p < minC) continue
+    const s = snapBentoCols(p, false)
+    if (seen.has(s)) continue
+    seen.add(s)
+    out.push(p)
+  }
+  return out
+}
 const BENTO_ROW_UNIT = 8
 const BENTO_ROW_GAP = 12
 let bentoDragState = null
@@ -3533,6 +3639,7 @@ let bentoResizing = false
 let endBentoResize = null
 let bentoForceTickPending = false
 let bentoMasonryFrame = 0
+const bentoPackedRows = { overview: null, routing: null }
 const bentoObservedCards = new WeakSet()
 const bentoResizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => scheduleBentoMasonry()) : null
 // Class edits work on tokens, not regexes: this script lives in a template literal, where an
@@ -3551,20 +3658,114 @@ function observeBentoCard(card) {
   bentoObservedCards.add(card)
   bentoResizeObserver.observe(card)
 }
+function snapBentoCols(n, md) {
+  if (md) return n >= 8 ? 12 : 6
+  return n >= 10 ? 12 : n >= 8 ? 8 : n >= 5 ? 6 : 4
+}
+// Returns rows of { i, span }; every row's spans add up to exactly 12
+function packBentoRows(cols) {
+  const rows = []
+  let row = []
+  let sum = 0
+  cols.forEach((c, i) => {
+    if (sum + c > 12) { rows.push(row); row = []; sum = 0 }
+    row.push(i)
+    sum += c
+  })
+  if (row.length) rows.push(row)
+  // 3 + 1 reads as an orphan: rebalance to 2 + 2
+  for (let k = 1; k < rows.length; k++) {
+    if (rows[k].length === 1 && cols[rows[k][0]] < 12 && rows[k - 1].length === 3) rows[k].unshift(rows[k - 1].pop())
+  }
+  return rows.map(r => {
+    const full = r.reduce((s, i) => s + cols[i], 0) === 12
+    return r.map(i => ({ i, span: full ? cols[i] : 12 / r.length }))
+  })
+}
+function isQuotaCardId(id) {
+  const s = String(id || '')
+  return s === 'native-quota' || s.startsWith('native-') || s.startsWith('sq:')
+}
+function collectBentoSections(tab) {
+  if (tab !== 'overview') return []
+  const out = []
+  for (const id of ['quotaSec', 'quotaExtrasBox']) {
+    const node = document.getElementById(id)
+    if (node) out.push(node)
+  }
+  return out
+}
 function syncBentoMasonry(tab) {
   const cards = collectBentoCards(tab).filter(c => c.style)
-  if (typeof window !== 'undefined' && window.innerWidth && window.innerWidth < 640) {
+  const sections = collectBentoSections(tab).filter(s => s.style)
+  const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 0
+  if (vw && vw < 640) {
     for (const card of cards) {
       if (card.style.gridRowEnd) card.style.gridRowEnd = ''
+      if (card.style.minHeight) card.style.minHeight = ''
+      if (!BENTO_SCROLLABLE_CARDS.has(card.dataset?.cardId || '') && card.style.height) card.style.height = ''
+    }
+    for (const sec of sections) {
+      if (sec.style.gridRowEnd) sec.style.gridRowEnd = ''
     }
     return
   }
+  // Clear row-equalization min-height (and non-scrollable saved height) before measuring natural heights
+  const savedNonScrollHeight = new Map()
+  for (const card of cards) {
+    if (card.style.minHeight) card.style.minHeight = ''
+    if (!BENTO_SCROLLABLE_CARDS.has(card.dataset?.cardId || '') && card.style.height) {
+      savedNonScrollHeight.set(card, card.style.height)
+      card.style.height = ''
+    }
+  }
   // Read every height before writing any span, so the pass costs at most one reflow
-  const heights = cards.map(c => Math.ceil(c.offsetHeight || c.getBoundingClientRect?.().height || 0))
-  cards.forEach((card, i) => {
-    if (!(heights[i] > 0)) return
-    const rowEnd = 'span ' + Math.max(1, Math.ceil((heights[i] + BENTO_ROW_GAP) / BENTO_ROW_UNIT))
-    if (card.style.gridRowEnd !== rowEnd) card.style.gridRowEnd = rowEnd
+  const cardHeights = new Map()
+  for (const card of cards) {
+    const h = Math.ceil(card.offsetHeight || card.getBoundingClientRect?.().height || 0)
+    cardHeights.set(card, h)
+    if (!(h > 0) && savedNonScrollHeight.has(card)) {
+      card.style.height = savedNonScrollHeight.get(card)
+    }
+  }
+  const secHeights = sections.map(s => (s.hidden ? 0 : Math.ceil(s.offsetHeight || s.getBoundingClientRect?.().height || 0)))
+  const isMd = Boolean(vw && vw >= 640 && vw < 920)
+  const packed = bentoPackedRows[tab]?.[isMd ? 'md' : 'desk']
+  const rows = (Array.isArray(packed) && packed.length) ? packed : cards.map(c => [c])
+  const seen = new Set()
+  const applyRow = row => {
+    let rowMax = 0
+    for (const card of row) {
+      if (!card?.style) continue
+      seen.add(card)
+      const h = cardHeights.get(card) || 0
+      if (!(h > 0)) continue
+      const floor = Number(card.dataset?.minCustomHeight || 0)
+      const eff = floor > 0 ? Math.max(h, floor) : h
+      if (eff > rowMax) rowMax = eff
+    }
+    if (!(rowMax > 0)) return
+    const span = Math.max(1, Math.ceil((rowMax + BENTO_ROW_GAP) / BENTO_ROW_UNIT))
+    const pxH = span * BENTO_ROW_UNIT - BENTO_ROW_GAP
+    const rowEnd = 'span ' + span
+    for (const card of row) {
+      if (!card?.style) continue
+      const h = cardHeights.get(card) || 0
+      if (!(h > 0)) continue
+      const nextMinH = pxH > h ? (pxH + 'px') : ''
+      if (card.style.minHeight !== nextMinH) card.style.minHeight = nextMinH
+      if (card.style.gridRowEnd !== rowEnd) card.style.gridRowEnd = rowEnd
+    }
+  }
+  for (const row of rows) applyRow(row)
+  for (const card of cards) {
+    if (!seen.has(card)) applyRow([card])
+  }
+  sections.forEach((sec, i) => {
+    const h = secHeights[i]
+    if (!(h > 0)) return
+    const rowEnd = 'span ' + Math.max(1, Math.ceil((h + BENTO_ROW_GAP) / BENTO_ROW_UNIT))
+    if (sec.style.gridRowEnd !== rowEnd) sec.style.gridRowEnd = rowEnd
   })
 }
 function scheduleBentoMasonry() {
@@ -3738,50 +3939,139 @@ function collectBentoCards(tab) {
   }
   return out
 }
-function applyBentoLayout(tab) {
+function setStyleVar(style, prop, val) {
+  if (!style) return
+  if (typeof style.setProperty === 'function') style.setProperty(prop, String(val))
+  else style[prop] = String(val)
+}
+function applyBentoLayout(tab, liveColsOverride = null) {
   const state = bentoLayout[tab] || { order: [], cols: {}, heights: {} }
   const cards = collectBentoCards(tab)
   if (!cards.length) return
   const orderMap = new Map(state.order.map((id, i) => [id, i]))
   const baseIdx = state.order.length + 1
-  let fallbackIdx = 0
-  for (const card of cards) {
+  const items = cards.map((card, domIdx) => {
     const id = card.dataset?.cardId || ''
     const defaultCols = normalizeBentoCols(card.dataset?.defaultCols || card.dataset?.defaultSpan, 4)
-    const effCols = normalizeBentoCols(state.cols?.[id], defaultCols)
+    const rawCol = liveColsOverride && Object.hasOwn(liveColsOverride, id) ? liveColsOverride[id] : state.cols?.[id]
+    const effCols = normalizeBentoCols(rawCol, defaultCols)
     const effColsMd = Math.min(6, Math.max(3, Math.round(effCols / 2)))
     const effHeight = normalizeBentoHeight(state.heights?.[id])
+    const sortRank = orderMap.has(id) ? orderMap.get(id) : (baseIdx + domIdx)
+    return { card, id, effCols, effColsMd, effHeight, sortRank, domIdx }
+  })
+  items.sort((a, b) => (a.sortRank - b.sortRank) || (a.domIdx - b.domIdx))
+
+  const segments = []
+  if (tab === 'overview') {
+    let firstQ = -1
+    let lastQ = -1
+    items.forEach((it, idx) => {
+      if (isQuotaCardId(it.id)) {
+        if (firstQ === -1) firstQ = idx
+        lastQ = idx
+      }
+    })
+    const quotaSec = document.getElementById('quotaSec')
+    const quotaExtras = document.getElementById('quotaExtrasBox')
+    observeBentoCard(quotaSec)
+    observeBentoCard(quotaExtras)
+    if (quotaSec?.style) quotaSec.style.order = String(firstQ !== -1 ? (firstQ * 10 - 5) : (items.length * 10 + 5))
+    if (quotaExtras?.style) quotaExtras.style.order = String(lastQ !== -1 ? (lastQ * 10 + 5) : (items.length * 10 + 10))
+    if (firstQ !== -1) {
+      if (firstQ > 0) segments.push(items.slice(0, firstQ))
+      segments.push(items.slice(firstQ, lastQ + 1))
+      if (lastQ + 1 < items.length) segments.push(items.slice(lastQ + 1))
+    } else {
+      segments.push(items)
+    }
+  } else {
+    segments.push(items)
+  }
+
+  const deskCardRows = []
+  const mdCardRows = []
+  for (const seg of segments) {
+    const deskRows = packBentoRows(seg.map(it => snapBentoCols(Math.max(it.effCols, minBentoColsFor(it.id)), false)))
+    const mdRows = packBentoRows(seg.map(it => snapBentoCols(Math.max(it.effCols, minBentoColsFor(it.id)), true)))
+    for (const it of seg) it.segLen = seg.length
+    for (const r of deskRows) {
+      deskCardRows.push(r.map(({ i }) => seg[i].card))
+      for (const { i, span } of r) seg[i].fillDesk = span
+    }
+    for (const r of mdRows) {
+      mdCardRows.push(r.map(({ i }) => seg[i].card))
+      for (const { i, span } of r) seg[i].fillMd = Math.max(3, Math.min(6, Math.round(span / 2)))
+    }
+  }
+  bentoPackedRows[tab] = { desk: deskCardRows, md: mdCardRows }
+  const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 0
+  const isMd = Boolean(vw && vw >= 640 && vw < 920)
+
+  items.forEach((it, idx) => {
+    const { card, id, effCols, effColsMd, effHeight, fillDesk, fillMd, segLen } = it
+    const isScrollable = BENTO_SCROLLABLE_CARDS.has(id)
     dropClasses(card, 'span-2', 'span-full')
     if (!bentoDragState) dropClasses(card, 'dragging', 'drag-over')
     if (!bentoResizing) dropClasses(card, 'resizing')
     if (effHeight !== null) addClass(card, 'has-custom-height')
     else dropClasses(card, 'has-custom-height')
+    if (effHeight !== null && isScrollable) addClass(card, 'is-scrollable')
+    else dropClasses(card, 'is-scrollable')
+    if (card.dataset) {
+      if (effHeight !== null && !isScrollable) card.dataset.minCustomHeight = String(effHeight)
+      else delete card.dataset.minCustomHeight
+      card.dataset.fillDesk = String(fillDesk || 12)
+      card.dataset.fillMd = String(fillMd || 6)
+      card.dataset.segLen = String(segLen || 1)
+    }
     observeBentoCard(card)
     if (card.style) {
-      if (typeof card.style.setProperty === 'function') {
-        card.style.setProperty('--bento-cols', String(effCols))
-        card.style.setProperty('--bento-cols-md', String(effColsMd))
-      } else {
-        card.style['--bento-cols'] = String(effCols)
-        card.style['--bento-cols-md'] = String(effColsMd)
-      }
+      setStyleVar(card.style, '--bento-cols', effCols)
+      setStyleVar(card.style, '--bento-cols-md', effColsMd)
+      setStyleVar(card.style, '--bento-fill', fillDesk || 12)
+      setStyleVar(card.style, '--bento-fill-md', fillMd || 6)
       card.style.height = effHeight !== null ? (effHeight + 'px') : ''
-      card.style.order = String(orderMap.has(id) ? orderMap.get(id) : (baseIdx + fallbackIdx++))
+      card.style.order = String(idx * 10)
     }
     const spanBtn = typeof card.querySelector === 'function' ? card.querySelector('.bento-span-btn') : null
     if (spanBtn) {
-      spanBtn.textContent = effCols >= 8 ? '⤡' : '⤢'
-      spanBtn.title = t("切换卡片宽度 ({0}/12)", effCols)
+      const allowed = bentoAllowedPresets(id, isMd)
+      spanBtn.hidden = (segLen || 1) <= 1 || allowed.length <= 1
+      const activeFill = isMd ? ((fillMd || 6) * 2) : (fillDesk || effCols)
+      spanBtn.textContent = activeFill >= 8 ? '⤡' : '⤢'
+      spanBtn.title = t("切换卡片宽度 ({0}/12)", activeFill)
     }
-  }
+  })
   syncBentoMasonry(tab)
   scheduleBentoMasonry()
+}
+function syncBentoSpanButtons(tab) {
+  const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 0
+  const isMd = Boolean(vw && vw >= 640 && vw < 920)
+  for (const card of collectBentoCards(tab)) {
+    const spanBtn = typeof card.querySelector === 'function' ? card.querySelector('.bento-span-btn') : null
+    if (!spanBtn) continue
+    const id = card.dataset?.cardId || ''
+    const segLen = Number(card.dataset?.segLen || 1)
+    const allowed = bentoAllowedPresets(id, isMd)
+    spanBtn.hidden = segLen <= 1 || allowed.length <= 1
+    const fillDesk = Number(card.dataset?.fillDesk || 12)
+    const fillMd = Number(card.dataset?.fillMd || 6)
+    const activeFill = isMd ? (fillMd * 2) : fillDesk
+    spanBtn.textContent = activeFill >= 8 ? '⤡' : '⤢'
+    spanBtn.title = t("切换卡片宽度 ({0}/12)", activeFill)
+  }
 }
 function toggleBentoSpan(tab, cardId, defaultCols) {
   if (!bentoLayout[tab]) bentoLayout[tab] = { order: [], cols: {}, heights: {} }
   const def = normalizeBentoCols(defaultCols, 4)
   const cur = normalizeBentoCols(bentoLayout[tab].cols?.[cardId], def)
-  const next = BENTO_COL_PRESETS.find(c => c > cur) || BENTO_COL_PRESETS[0]
+  const vw = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 0
+  const isMd = Boolean(vw && vw >= 640 && vw < 920)
+  const presets = bentoAllowedPresets(cardId, isMd)
+  const curSnap = snapBentoCols(Math.max(cur, minBentoColsFor(cardId)), isMd)
+  const next = presets.find(p => snapBentoCols(p, isMd) > curSnap) || presets[0] || def
   bentoLayout[tab].cols[cardId] = next
   saveBentoLayout()
   applyBentoLayout(tab)
@@ -3876,7 +4166,17 @@ function ensureBentoChrome(cardEl, tab, cardId, defaultCols) {
       let nextHeight = normalizeBentoHeight(bentoLayout[tab]?.heights?.[cardId])
       let movedW = false
       let movedH = false
-      const hud = el('div', 'bento-resize-hud', t("{0}/12 列", nextCols))
+      const isScrollable = BENTO_SCROLLABLE_CARDS.has(cardId)
+      const readDispCols = () => {
+        if (gridCols === 1) return 12
+        const fromDs = gridCols === 6
+          ? (Number(cardEl.dataset?.fillMd) * 2)
+          : Number(cardEl.dataset?.fillDesk)
+        return Number.isFinite(fromDs) && fromDs > 0
+          ? fromDs
+          : snapBentoCols(Math.max(nextCols, minBentoColsFor(cardId)), gridCols === 6)
+      }
+      const hud = el('div', 'bento-resize-hud', t("{0}/12 列", readDispCols()))
       cardEl.appendChild(hud)
       const onMove = ev => {
         const dx = (ev.clientX || 0) - startX
@@ -3885,20 +4185,23 @@ function ensureBentoChrome(cardEl, tab, cardId, defaultCols) {
           movedW = true
           const rawCols = Math.round((cardRect.width + dx + 12) / colUnit)
           nextCols = Math.max(3, Math.min(12, gridCols === 6 ? rawCols * 2 : rawCols))
-          const mdCols = Math.min(6, Math.max(3, Math.round(nextCols / 2)))
-          if (cardEl.style?.setProperty) {
-            cardEl.style.setProperty('--bento-cols', String(nextCols))
-            cardEl.style.setProperty('--bento-cols-md', String(mdCols))
-          }
+          applyBentoLayout(tab, { [cardId]: nextCols })
         }
         if (Math.abs(dy) >= 8) {
           movedH = true
           nextHeight = Math.max(130, Math.min(1000, Math.round((cardRect.height + dy) / 10) * 10))
-          if (cardEl.style) cardEl.style.height = nextHeight + 'px'
-          addClass(cardEl, 'has-custom-height')
+          if (isScrollable) {
+            if (cardEl.style) cardEl.style.height = nextHeight + 'px'
+            addClass(cardEl, 'has-custom-height')
+            addClass(cardEl, 'is-scrollable')
+          } else {
+            if (cardEl.dataset) cardEl.dataset.minCustomHeight = String(nextHeight)
+            addClass(cardEl, 'has-custom-height')
+          }
         }
         scheduleBentoMasonry()
-        hud.textContent = movedH && nextHeight !== null ? t("{0}/12 列 · {1}px", nextCols, nextHeight) : t("{0}/12 列", nextCols)
+        const dispCols = readDispCols()
+        hud.textContent = movedH && nextHeight !== null ? t("{0}/12 列 · {1}px", dispCols, nextHeight) : t("{0}/12 列", dispCols)
       }
       const onUp = () => {
         document.removeEventListener('pointermove', onMove)
@@ -3979,6 +4282,13 @@ function wireBentoCard(cardEl, tab, cardId, defaultCols) {
 function wireBentoGrid(tab) {
   const grid = getBentoGrid(tab)
   if (!grid) return
+  if (typeof MutationObserver === 'function' && !grid.dataset?.bentoMutObserved) {
+    if (grid.dataset) grid.dataset.bentoMutObserved = '1'
+    try {
+      const mo = new MutationObserver(() => scheduleBentoMasonry())
+      mo.observe(grid, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] })
+    } catch {}
+  }
   const overCard = e => Boolean(e.target?.closest?.('.bento-card'))
   grid.addEventListener('dragover', e => {
     if (bentoDragState?.tab !== tab || overCard(e)) return
@@ -4011,7 +4321,11 @@ function wireBentoWindowGuards() {
     endBentoResize?.()
   })
   window.addEventListener('keydown', e => { if (e.key === 'Escape') release() })
-  window.addEventListener('resize', scheduleBentoMasonry)
+  window.addEventListener('resize', () => {
+    syncBentoSpanButtons('overview')
+    syncBentoSpanButtons('routing')
+    scheduleBentoMasonry()
+  })
 }
 function slugifyCardId(raw) {
   return String(raw || 'default').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'default'
@@ -4046,12 +4360,14 @@ function buildQuotaMeter(label, opts) {
   meter.append(head, bar)
   return meter
 }
-function buildSupplierAccountRow(acc, qf) {
+function buildSupplierAccountRow(acc, qf, opts) {
   const row = el('div', 'quota-acc-row')
-  const top = el('div', 'quota-window-top')
-  top.appendChild(el('span', 'quota-window-lbl', [acc.plan, acc.pinTag].filter(Boolean).join(' · ') || acc.kind || '—'))
-  if (acc.balance?.raw) top.appendChild(el('span', 'tag' + (acc.hasPositiveBalance ? ' ok' : ''), acc.balance.raw))
-  row.appendChild(top)
+  if (!opts?.hideTop) {
+    const top = el('div', 'quota-window-top')
+    top.appendChild(el('span', 'quota-window-lbl', [acc.plan, acc.pinTag].filter(Boolean).join(' · ') || acc.kind || '—'))
+    if (acc.balance?.raw) top.appendChild(el('span', 'tag' + (acc.hasPositiveBalance ? ' ok' : ''), acc.balance.raw))
+    row.appendChild(top)
+  }
   if (acc.error) row.appendChild(el('div', 'muted', acc.error))
   for (const w of (Array.isArray(acc.windows) ? acc.windows : [])) {
     const resetPassed = Boolean(w.resetPassed) || (Boolean(w.resetsAt) && Date.parse(w.resetsAt) <= Date.now())
@@ -4075,22 +4391,47 @@ function buildSupplierChannelCard(c, qf, providerMeta) {
   const card = el('div', isBento ? 'card bento-card' : 'quota-group-card')
   const head = el('div', 'head')
   const nameWrap = el('div', 'head-left')
+  const accounts = Array.isArray(c.accounts) ? c.accounts : []
+  const singleAcc = isBento && accounts.length === 1 && !(c.accountCount > 1) ? accounts[0] : null
+  const singleHasWindows = Boolean(singleAcc && Array.isArray(singleAcc.windows) && singleAcc.windows.length > 0)
+  const isBalanceOnly = Boolean(singleAcc && !singleHasWindows && singleAcc.balance?.raw)
+  const titleText = isBento ? (providerMeta.label + ' · ' + (c.displayName || c.upstreamProvider)) : (c.displayName || c.upstreamProvider)
   if (isBento) {
     const grip = el('span', 'bento-grip', '⋮⋮')
     grip.title = t("拖拽调整卡片顺序")
-    nameWrap.appendChild(grip)
+    const titleWrap = el('div', 'quota-group-title-wrap')
+    const titleEl = el('div', 'quota-group-title', titleText)
+    titleEl.title = titleText
+    titleWrap.appendChild(titleEl)
+    let subText = ''
+    if (c.accountCount > 1) {
+      subText = t("{0} 个账号", c.accountCount)
+    } else if (singleAcc) {
+      const baseSub = [singleAcc.plan, singleAcc.pinTag].filter(Boolean).join(' · ') || singleAcc.kind || ''
+      subText = (singleHasWindows && singleAcc.balance?.raw)
+        ? [baseSub, singleAcc.balance.raw].filter(Boolean).join(' · ')
+        : baseSub
+    }
+    if (subText) {
+      const subEl = el('div', 'quota-group-models', subText)
+      subEl.title = subText
+      titleWrap.appendChild(subEl)
+    }
+    nameWrap.append(grip, titleWrap)
+  } else {
+    const titleEl = el('span', 'quota-group-title', titleText)
+    titleEl.title = titleText
+    nameWrap.appendChild(titleEl)
+    if (c.accountCount > 1) nameWrap.appendChild(el('span', 'tag', t("{0} 个账号", c.accountCount)))
   }
-  const titleText = isBento ? (providerMeta.label + ' · ' + (c.displayName || c.upstreamProvider)) : (c.displayName || c.upstreamProvider)
-  nameWrap.appendChild(el('span', 'quota-group-title', titleText))
-  if (c.accountCount > 1) nameWrap.appendChild(el('span', 'tag', t("{0} 个账号", c.accountCount)))
-  if (providerMeta?.stale) nameWrap.appendChild(el('span', 'tag warn', t("缓存过期")))
   head.appendChild(nameWrap)
   const right = el('div', 'btns')
+  if (isBento && providerMeta?.stale) right.appendChild(el('span', 'tag warn', t("缓存过期")))
   const pct = toPercent(c.bestRemaining)
   let pillText = pct === null ? '' : pct + '%'
   if (c.exhausted) pillText = t("已耗尽 0%")
   else if (c.hasCreditBalance) pillText = pct === null ? c.balanceSummary : pillText + ' · Credits'
-  if (pillText) {
+  if (pillText && !isBalanceOnly) {
     right.appendChild(el('span', 'tag ' + supplierQuotaSeverity(c.bestRemaining, c.hasCreditBalance, c.exhausted, qf), pillText))
   }
   if (isBento) {
@@ -4101,7 +4442,21 @@ function buildSupplierChannelCard(c, qf, providerMeta) {
   }
   head.appendChild(right)
   card.appendChild(head)
-  for (const acc of (Array.isArray(c.accounts) ? c.accounts : [])) card.appendChild(buildSupplierAccountRow(acc, qf))
+  if (isBalanceOnly) {
+    const balRow = el('div', 'quota-acc-row')
+    const top = el('div', 'quota-window-top')
+    top.append(
+      el('span', 'quota-window-lbl', t("余额")),
+      el('span', 'tag' + (singleAcc.hasPositiveBalance ? ' ok' : ''), singleAcc.balance.raw),
+    )
+    balRow.appendChild(top)
+    if (singleAcc.error) balRow.appendChild(el('div', 'muted', singleAcc.error))
+    card.appendChild(balRow)
+  } else if (singleAcc) {
+    card.appendChild(buildSupplierAccountRow(singleAcc, qf, { hideTop: true }))
+  } else {
+    for (const acc of accounts) card.appendChild(buildSupplierAccountRow(acc, qf))
+  }
   if (isBento) {
     const cid = 'sq:' + providerMeta.providerId + ':' + slugifyCardId(c.upstreamProvider)
     wireBentoCard(card, 'overview', cid, '1')
@@ -4111,12 +4466,14 @@ function buildSupplierChannelCard(c, qf, providerMeta) {
 function buildSupplierQuotaCards(qf) {
   const supported = Object.entries(lastSupplierQuotas?.providers || {})
     .filter(([, e]) => e?.supported === true && Array.isArray(e.channels) && e.channels.length > 0)
+  const otherSupplierCount = supported.filter(([, e]) => e.channels.some(c => c.configured !== true)).length
   const cards = []
   const extraToggles = []
   const extraDrawers = []
   for (const [providerId, entry] of supported) {
     const stale = isSupplierQuotaStale(entry)
     const label = entry.kind === 'magpie' ? 'Magpie' : (entry.providerName || providerId)
+    const togglePrefix = otherSupplierCount > 1 ? ((entry.providerName || label) + ' · ') : ''
     const configuredChannels = entry.channels
       .filter(c => c.configured === true)
       .slice()
@@ -4133,8 +4490,8 @@ function buildSupplierQuotaCards(qf) {
     if (otherChannels.length) {
       const isOpen = Boolean(openOtherSupplierQuotas[providerId])
       const toggle = el('button', 'btn btn-xs', isOpen
-        ? '▾ ' + t("收起其他渠道")
-        : '▸ ' + t("显示其他渠道 (+{0})", otherChannels.length))
+        ? '▾ ' + togglePrefix + t("收起其他渠道")
+        : '▸ ' + togglePrefix + t("显示其他渠道 (+{0})", otherChannels.length))
       toggle.type = 'button'
       toggle.dataset.action = 'toggleOtherSupplierQuotas:' + providerId
       toggle.addEventListener('click', () => {
@@ -4231,7 +4588,10 @@ function renderQuotaPanel(h) {
       if (refreshBtn) items.push(refreshBtn)
       toggleBar.replaceChildren(...items)
     }
-    if (extrasBox) extrasBox.replaceChildren(...extraDrawers)
+    if (extrasBox) {
+      extrasBox.hidden = !extraDrawers.length
+      extrasBox.replaceChildren(...extraDrawers)
+    }
   }
   if (!models.length && !buckets.length && !groups.length) {
     const empty = el('div', 'card bento-card')
@@ -4239,7 +4599,9 @@ function renderQuotaPanel(h) {
     const eLeft = el('div', 'head-left')
     const grip = el('span', 'bento-grip', '⋮⋮')
     grip.title = t("拖拽调整卡片顺序")
-    eLeft.append(grip, el('span', 'quota-group-title', t("原生模型额度")))
+    const eTitle = el('span', 'quota-group-title', t("原生模型额度"))
+    eTitle.title = eTitle.textContent
+    eLeft.append(grip, eTitle)
     eHead.appendChild(eLeft)
     empty.append(
       eHead,
@@ -4339,7 +4701,10 @@ function renderQuotaPanel(h) {
       const grip = el('span', 'bento-grip', '⋮⋮')
       grip.title = t("拖拽调整卡片顺序")
       const titleWrap = el('div', 'quota-group-title-wrap')
-      titleWrap.appendChild(el('div', 'quota-group-title', 'Google · ' + formatQuotaGroupTitle(g.groupName)))
+      const gTitleText = 'Google · ' + formatQuotaGroupTitle(g.groupName)
+      const gTitleEl = el('div', 'quota-group-title', gTitleText)
+      gTitleEl.title = gTitleText
+      titleWrap.appendChild(gTitleEl)
       if (Array.isArray(g.modelNames) && g.modelNames.length) {
         const modelsText = g.modelNames.join(' · ')
         const modelsEl = el('div', 'quota-group-models', modelsText)
@@ -4418,7 +4783,9 @@ function renderQuotaPanel(h) {
     const fbLeft = el('div', 'head-left')
     const grip = el('span', 'bento-grip', '⋮⋮')
     grip.title = t("拖拽调整卡片顺序")
-    fbLeft.append(grip, el('span', 'quota-group-title', t("原生模型额度")))
+    const fbTitle = el('span', 'quota-group-title', t("原生模型额度"))
+    fbTitle.title = fbTitle.textContent
+    fbLeft.append(grip, fbTitle)
     const spanBtn = el('button', 'bento-span-btn', '⤡')
     spanBtn.type = 'button'
     spanBtn.title = t("切换单列/宽卡")
@@ -4429,7 +4796,7 @@ function renderQuotaPanel(h) {
     fbCard.appendChild(mGrid)
     fbCard.appendChild(el('div', 'quota-hint', t("点击 Antigravity 底部「查看用量」后将自动同步周限额与 5 小时限额双窗口配额池")))
     appendOtherModelsToggle(fbCard)
-    wireBentoCard(fbCard, 'overview', 'native-quota', '2')
+    wireBentoCard(fbCard, 'overview', 'native-quota', 12)
     cards.push(fbCard)
   }
   box.replaceChildren(...cards, ...sup.cards)
@@ -4722,14 +5089,33 @@ function computeRoleLandingPreview(primaryModel, escalation, effortCfg, catalog,
 function buildRoleLandingPreviewNode(primaryModel, escalation, effortCfg, catalog, gw, nq) {
   const preview = computeRoleLandingPreview(primaryModel, escalation, effortCfg, catalog, gw, nq)
   if (!preview) return null
+  const esc = escalation && typeof escalation === 'object' ? escalation : {}
   const row = el('div', 'role-landing-preview')
-  row.appendChild(el('span', 'role-landing-lbl', t("实际落地：")))
-  preview.forEach((item, idx) => {
-    if (idx > 0) row.appendChild(el('span', 'role-landing-sep', '·'))
-    const span = el('span', 'role-landing-item', item.label + ' → ' + formatShortModel(item.model))
-    span.title = item.label + ' → ' + item.model
-    row.appendChild(span)
+  row.appendChild(el('div', 'role-landing-lbl', t("实际落地：")))
+  const strip = el('div', 'role-landing-strip')
+  preview.forEach(item => {
+    const isEsc = (item.complexity === 'low' && Boolean(String(esc.lowModel || '').trim()))
+      || (item.complexity === 'high' && Boolean(String(esc.highModel || '').trim()))
+      || (item.complexity === 'max' && Boolean(String(esc.maxModel || esc.highModel || '').trim()))
+    const seg = el('div', 'role-landing-seg' + (isEsc ? ' is-escalated' : ''))
+    seg.title = item.label + ' → ' + item.model
+    const sr = el('span', 'role-landing-item sr-only', item.label + ' → ' + formatShortModel(item.model))
+    sr.title = seg.title
+    const effMatch = EFFORT_SUFFIX_RE.exec(String(item.model || ''))
+    const effText = effMatch ? formatEffortBadge(effMatch[0].slice(1)) : ''
+    let cleanModel = formatShortModel(item.model).replace(EFFORT_SUFFIX_RE, '')
+    const slashIdx = cleanModel.lastIndexOf('/')
+    if (slashIdx >= 0) cleanModel = cleanModel.slice(slashIdx + 1)
+    const top = el('div', 'role-landing-seg-top')
+    top.setAttribute?.('aria-hidden', 'true')
+    top.appendChild(el('span', 'role-landing-tier', item.label))
+    if (effText) top.appendChild(el('span', 'role-landing-eff', effText))
+    const modelEl = el('div', 'role-landing-model', cleanModel || formatShortModel(item.model))
+    modelEl.setAttribute?.('aria-hidden', 'true')
+    seg.append(sr, top, modelEl)
+    strip.appendChild(seg)
   })
+  row.appendChild(strip)
   row.title = preview.map(p => p.label + ' → ' + p.model).join(' · ')
   return row
 }
@@ -4868,6 +5254,7 @@ function renderCustomRoleForm() {
     const active = opts.find(o => o.value === curVal) || opts[0]
     const trig = el('button', 'btn tier-trigger', active.label)
     trig.type = 'button'
+    trig.title = active.label
     trig.addEventListener('click', () => {
       f.openPicker = f.openPicker === pickerKey ? '' : pickerKey
       renderCustomRoleForm()
@@ -5290,6 +5677,7 @@ function renderAutoAssignDrawer() {
   const evalPicker = el('div', 'tier-picker')
   const evalTrig = el('button', 'btn tier-trigger', activeEval.label)
   evalTrig.type = 'button'
+  evalTrig.title = activeEval.label
   evalTrig.disabled = st.loading || st.applying
   evalTrig.addEventListener('click', () => {
     st.openPicker = !st.openPicker
@@ -5511,6 +5899,7 @@ function renderAutoAssignDrawer() {
       const ctrls = el('div', 'auto-plan-controls')
       const trig = el('button', 'btn btn-xs tier-trigger', activeOpt.label)
       trig.type = 'button'
+      trig.title = activeOpt.label
       trig.disabled = st.applying
       trig.addEventListener('click', () => {
         st.openPlanPicker = st.openPlanPicker === key ? '' : key
@@ -5583,6 +5972,7 @@ function renderAutoAssignDrawer() {
         sRow.appendChild(el('span', 'auto-sub-lbl', lbl))
         const trig = el('button', 'btn btn-xs tier-trigger', activeOpt.label)
         trig.type = 'button'
+        trig.title = activeOpt.label
         trig.disabled = st.applying
         trig.addEventListener('click', () => {
           st.openPlanPicker = st.openPlanPicker === pickerId ? '' : pickerId
@@ -5716,6 +6106,7 @@ function renderAutoAssignDrawer() {
       else if (clfChanged) roleSpan.appendChild(el('span', 'tag warn', t("变更")))
       const trig = el('button', 'btn btn-xs tier-trigger', activeClf.label)
       trig.type = 'button'
+      trig.title = activeClf.label
       trig.disabled = st.applying
       trig.addEventListener('click', () => {
         st.openPlanPicker = st.openPlanPicker === 'classifier' ? '' : 'classifier'
@@ -5787,7 +6178,9 @@ function ensureSimForm() {
   if (!wrap || simInitialized) return
   simInitialized = true
   const head = el('div', 'head')
-  head.appendChild(el('div', 'sw-title', t("路由模拟测试")))
+  const simTitle = el('h2', '', t("路由模拟测试"))
+  simTitle.title = simTitle.textContent
+  head.appendChild(simTitle)
   wrap.appendChild(head)
   const nameField = el('div', 'field')
   nameField.appendChild(el('label', 'field-label', t("工蜂名 (name)")))
@@ -5896,6 +6289,7 @@ function renderRoutingLog() {
   grip.title = t("拖拽调整卡片顺序")
   const titleEl = el('h2', '', t("路由记录"))
   titleEl.id = 'routingLogTitle'
+  titleEl.title = titleEl.textContent
   headLeft.append(grip, titleEl)
   if (Array.isArray(routingLogEntries)) {
     const countEl = el('span', 'conn', String(routingLogEntries.length))
@@ -5922,7 +6316,7 @@ function renderRoutingLog() {
   } else if (!Array.isArray(routingLogEntries)) {
     nodes.push(el('div', 'muted', t("读取状态中…")))
   } else if (!routingLogEntries.length) {
-    nodes.push(el('div', 'muted', t("暂无路由记录")))
+    nodes.push(el('div', 'log-empty muted', t("暂无路由记录")))
   } else {
     const logList = el('div', 'log-list')
     for (const entry of routingLogEntries.slice(0, 30)) {
@@ -6251,19 +6645,36 @@ function renderRoutingPanel(h, catalog) {
       }
       strip.appendChild(leftControls)
 
-      const escBtn = el('button', 'btn btn-xs' + (isEscOpen || escSummary ? ' active' : ''), t("跨模型升降档") + (escSummary ? ' · ' + escSummary : ''))
+      const escCount = ['lowModel', 'highModel', 'maxModel'].filter(k => Boolean(String(spec.escalation?.[k] || '').trim())).length
+      const escBtn = el('button', 'btn btn-xs role-esc-btn' + (isEscOpen || escCount ? ' has-esc' : ''))
       escBtn.type = 'button'
       escBtn.dataset.action = 'toggleEscalation:' + spec.key
+      escBtn.title = escSummary ? (t("跨模型升降档") + ' · ' + escSummary) : t("跨模型升降档")
+      escBtn.appendChild(document.createTextNode(t("跨模型升降档") + (escCount ? (' · ' + escCount) : '')))
+      if (escSummary) escBtn.appendChild(el('span', 'sr-only', ' · ' + escSummary))
       escBtn.addEventListener('click', () => {
         openRoleEscalation[spec.key] = !openRoleEscalation[spec.key]
         renderRoutingPanel(lastHybridData, lastCatalogData)
       })
       strip.appendChild(escBtn)
       card.appendChild(strip)
+      let hasLandingStrip = false
       if (hasConfiguredModel && (spec.effort.mode === 'auto' || Boolean(escSummary))) {
         const previewNode = buildRoleLandingPreviewNode(spec.val, spec.escalation, spec.effort, catalog, gw, nq)
-        if (previewNode) card.appendChild(previewNode)
+        if (previewNode) {
+          hasLandingStrip = true
+          card.appendChild(previewNode)
+        }
       }
+      const hasOpenMenu = openTierPicker === pickerId
+        || openTierPicker === ('swarmEffortMin:' + spec.key)
+        || openTierPicker === ('swarmEffortMax:' + spec.key)
+        || openTierPicker.startsWith('swarmEsc:' + spec.key + ':')
+      const roleLayoutKind = spec.key === 'worker'
+        ? 'full'
+        : ((hasLandingStrip || isEscOpen || hasOpenMenu) ? 'medium' : 'compact')
+      addClass(card, 'is-' + roleLayoutKind)
+      card._roleLayoutKind = roleLayoutKind
 
       if (hasConfiguredModel && spec.effort.mode === 'auto') {
         for (const [boundField, curVal] of [['minEffort', spec.effort.minEffort], ['maxEffort', spec.effort.maxEffort]]) {
@@ -6314,6 +6725,7 @@ function renderRoutingPanel(h, catalog) {
           const ePick = el('div', 'tier-picker')
           const eTrig = el('button', 'btn btn-xs tier-trigger', eActive.label)
           eTrig.type = 'button'
+          eTrig.title = eActive.label
           eTrig.dataset.picker = ePickerId
           eTrig.addEventListener('click', () => {
             openTierPicker = openTierPicker === ePickerId ? '' : ePickerId
@@ -6346,7 +6758,24 @@ function renderRoutingPanel(h, catalog) {
       }
       roleNodes.push(card)
     }
-    roleNodes.push(el('div', 'muted', swarmHint))
+    const markSoloRoles = (cardsList, isFullFn, soloCls) => {
+      let col = 0
+      let prev = null
+      for (const c of cardsList) {
+        if (isFullFn(c._roleLayoutKind)) {
+          if (col === 1 && prev) addClass(prev, soloCls)
+          col = 0
+          prev = null
+        } else {
+          col = (col + 1) % 2
+          prev = c
+        }
+      }
+      if (col === 1 && prev) addClass(prev, soloCls)
+    }
+    markSoloRoles(roleNodes, k => k === 'full', 'is-solo')
+    markSoloRoles(roleNodes, k => k === 'full' || k === 'medium', 'is-solo-md')
+    roleNodes.push(el('div', 'muted roles-hint', swarmHint))
     rolesBox.replaceChildren(...roleNodes)
     restoreMenuScroll(rolesBox, savedRolesScroll)
   }
@@ -6359,8 +6788,10 @@ function renderRoutingPanel(h, catalog) {
     const classifierHint = t("未指定时自动选择当前最快的健康第三方模型进行语义分类；模型不可用时自动回退本地启发式规则")
     const nodes = []
     const head = el('div', 'classifier-head')
+    const clfTitle = el('h2', '', t("智能角色语义评估"))
+    clfTitle.title = clfTitle.textContent
     head.append(
-      el('h2', '', t("智能角色语义评估")),
+      clfTitle,
       el('span', 'tag' + (classifierEnabled ? ' local' : ''), classifierEnabled ? t("已开启") : t("未开启")),
     )
     nodes.push(
@@ -6375,6 +6806,7 @@ function renderRoutingPanel(h, catalog) {
     const picker = el('div', 'tier-picker')
     const trig = el('button', 'btn tier-trigger', activeOpt.label)
     trig.type = 'button'
+    trig.title = activeOpt.label
     trig.dataset.picker = 'swarmRoleClassifierModel'
     trig.addEventListener('click', () => {
       openTierPicker = openTierPicker === 'swarmRoleClassifierModel' ? '' : 'swarmRoleClassifierModel'
@@ -6414,8 +6846,10 @@ function renderRoutingPanel(h, catalog) {
   if (quotaBox) {
     const qNodes = []
     const qHead = el('div', 'classifier-head')
+    const qTitle = el('h2', '', t("配额感知联动"))
+    qTitle.title = qTitle.textContent
     qHead.append(
-      el('h2', '', t("配额感知联动")),
+      qTitle,
       el('span', 'tag' + (qf.enabled ? ' local' : ''), qf.enabled ? t("已开启") : t("未开启")),
     )
     qNodes.push(
@@ -6495,6 +6929,7 @@ function renderRoutingPanel(h, catalog) {
     const fbPicker = el('div', 'tier-picker')
     const fbTrig = el('button', 'btn tier-trigger', activeFb.label)
     fbTrig.type = 'button'
+    fbTrig.title = activeFb.label
     fbTrig.dataset.picker = 'swarmQuotaFallbackModel'
     fbTrig.addEventListener('click', () => {
       openTierPicker = openTierPicker === 'swarmQuotaFallbackModel' ? '' : 'swarmQuotaFallbackModel'
@@ -6570,9 +7005,10 @@ function renderRoutingPanel(h, catalog) {
       const fb = readRoleFallback(qf, key)
       return fb.model || fb.effort.mode !== 'inherit'
     }).length
-    const rfHead = el('div', 'classifier-head')
+    const rfHead = el('div', 'classifier-head role-fb-head')
     const rfToggle = el('button', 'btn btn-xs', (openRoleFallbacks ? '▾ ' : '▸ ') + t("分角色兜底（模型与档位）"))
     rfToggle.type = 'button'
+    rfToggle.title = rfToggle.textContent
     rfToggle.dataset.action = 'toggleRoleFallbacks'
     rfToggle.addEventListener('click', () => {
       openRoleFallbacks = !openRoleFallbacks
@@ -6749,11 +7185,15 @@ function renderHybrid(h, catalog) {
 
       const makeKpi = (label, valueText, dotCls, title, extraEl) => {
         const kpi = el('div', 'gw-kpi')
-        if (title) kpi.title = String(title)
-        kpi.appendChild(el('span', 'gw-kpi-lbl', label))
+        kpi.title = String(title || valueText || '')
+        const lblEl = el('span', 'gw-kpi-lbl', label)
+        lblEl.title = label
+        kpi.appendChild(lblEl)
         const valWrap = el('span', 'gw-kpi-val')
         if (dotCls) valWrap.appendChild(el('span', 'dot ' + dotCls))
-        valWrap.appendChild(document.createTextNode(valueText))
+        const txtEl = el('span', 'gw-kpi-txt', valueText)
+        txtEl.title = String(title || valueText || '')
+        valWrap.appendChild(txtEl)
         if (extraEl) valWrap.appendChild(extraEl)
         kpi.appendChild(valWrap)
         return kpi
@@ -6779,21 +7219,22 @@ function renderHybrid(h, catalog) {
       const strip = el('div', 'gw-strip')
       const kpis = el('div', 'gw-kpis')
       kpis.append(
-        makeKpi(t("自动托管"), autoText, autoDot, (boot?.notes || []).join(', ')),
-        makeKpi(t("网关端口"), String(port) + ' · ' + modeSuffix, running ? 'ok' : '', '', portEditBtn),
+        makeKpi(t("自动托管"), autoText, autoDot, (boot?.notes || []).join(', ') || autoText),
+        makeKpi(t("网关端口"), String(port) + ' · ' + modeSuffix, running ? 'ok' : '', String(port) + ' · ' + modeSuffix, portEditBtn),
         makeKpi(t("上游链路"), formatHybridUpstream(upstreamRaw, upstreamMode), running ? 'ok' : '', upstreamRaw || 'Google'),
         makeKpi(t("活跃槽位"), t("{0} 个 (M1500+)", slotCount), slotCount > 0 ? 'ok' : ''),
-        makeKpi(t("公共元信息库"), metaText, metaDot, pubMeta.updatedAt || ''),
+        makeKpi(t("公共元信息库"), metaText, metaDot, pubMeta.updatedAt || metaText),
       )
-      const gwActions = el('div', 'gw-actions')
-      const advToggle = el('button', 'btn', openHybridAdvanced ? t("收起高级选项") : t("高级与手动管理"))
+      strip.appendChild(kpis)
+      const hybridActions = document.getElementById('hybridActions')
+      const advToggle = el('button', 'btn btn-xs', openHybridAdvanced ? t("收起高级选项") : t("高级与手动管理"))
       advToggle.type = 'button'
       advToggle.addEventListener('click', () => {
         openHybridAdvanced = !openHybridAdvanced
         renderHybrid(lastHybridData, lastCatalogData)
       })
-      gwActions.appendChild(advToggle)
-      strip.append(kpis, gwActions)
+      if (hybridActions) hybridActions.replaceChildren(advToggle)
+      else strip.appendChild(advToggle)
 
       const nodes = [strip]
       if (openPortEditor) {
@@ -7431,17 +7872,26 @@ function renderProviderForm() {
 
 function renderProviders(providers) {
   const box = document.getElementById('providerList')
+  const countTag = document.getElementById('providersCountTag')
   if (!box) return
   lastProvidersData = Array.isArray(providers) ? providers : []
+  if (countTag) {
+    countTag.textContent = String(lastProvidersData.length)
+    countTag.hidden = lastProvidersData.length === 0
+  }
   if (!lastProvidersData.length) {
-    box.replaceChildren(el('div', 'muted', t("暂无已配置的供应商，点击右上角「+ 添加供应商」直接新增，无需手动编辑 JSON。")))
+    const empty = el('div', 'empty-box')
+    empty.appendChild(el('div', 'muted', t("暂无已配置的供应商，点击右上角「+ 添加供应商」直接新增，无需手动编辑 JSON。")))
+    box.replaceChildren(empty)
     return
   }
   const nodes = lastProvidersData.map(p => {
     const card = el('div', 'prov-card')
     const head = el('div', 'prov-card-head')
     const titleWrap = el('div', 'prov-card-title')
-    titleWrap.appendChild(el('span', 'prov-card-name', p.name))
+    const pName = el('span', 'prov-card-name', p.name)
+    pName.title = p.name
+    titleWrap.appendChild(pName)
     titleWrap.appendChild(el('span', 'tag', p.protocol))
     const srcLabel = p.source === 'shared' ? t("共享") : (p.source === 'override' ? t("本地覆写") : t("本地"))
     titleWrap.appendChild(el('span', 'tag ' + (p.source || 'local'), srcLabel))
@@ -7474,7 +7924,7 @@ function renderProviders(providers) {
     const delLabel = isConfirming
       ? t("确认删除?")
       : (p.source === 'override' ? t("还原默认") : (p.source === 'shared' ? t("隐藏共享") : t("删除")))
-    const delBtn = el('button', 'btn btn-xs' + (isConfirming ? ' danger' : ''), delLabel)
+    const delBtn = el('button', 'btn btn-xs ' + (isConfirming ? 'danger' : 'btn-ghost'), delLabel)
     delBtn.type = 'button'
     delBtn.addEventListener('click', async () => {
       if (confirmDeleteId !== p.id) {
@@ -7530,10 +7980,12 @@ function renderProviders(providers) {
     card.appendChild(head)
     const urlInfo = (p.baseUrl || '') + ' · ' + (p.hasApiKey ? p.apiKeyPreview : t("无密钥"))
     const urlEl = el('div', 'prov-url', urlInfo)
-    urlEl.title = p.baseUrl || ''
+    urlEl.title = urlInfo
     card.appendChild(urlEl)
+    card.appendChild(el('hr', 'prov-divider'))
+    const foot = el('div', 'prov-card-foot')
     const quotaStrip = quotaEntry ? buildProviderQuotaStrip(quotaEntry) : null
-    if (quotaStrip) card.appendChild(quotaStrip)
+    if (quotaStrip) foot.appendChild(quotaStrip)
     const chips = el('div', 'chip-list')
     for (const m of (p.models || [])) {
       const meta = p.modelMeta?.[m] || {}
@@ -7547,7 +7999,8 @@ function renderProviders(providers) {
       if (badges.length) chip.appendChild(el('span', 'chip-meta', badges.join('·')))
       chips.appendChild(chip)
     }
-    card.appendChild(chips)
+    foot.appendChild(chips)
+    card.appendChild(foot)
     return card
   })
   box.replaceChildren(...nodes)
@@ -7564,6 +8017,7 @@ function renderHealth(d) {
     const pHead = el('div', 'prov-title')
     pHead.append(el('span', '', p.name), el('span', 'tag', p.protocol))
     grp.appendChild(pHead)
+    const rowsWrap = el('div', 'health-rows')
     for (const m of (p.models || [])) {
       const ref = p.id + '::' + m
       const h = health[ref]
@@ -7574,7 +8028,9 @@ function renderHealth(d) {
         : (h?.ewmaMs ? (h.ewmaMs + 'ms') : (h?.status === 'error' ? t("失败") : t("未测")))
       const row = el('div', 'model-row')
       const nameWrap = el('div', 'model-name')
-      nameWrap.append(el('span', 'dot ' + (dotCls || '')), el('span', '', m))
+      const mSpan = el('span', '', m)
+      mSpan.title = m
+      nameWrap.append(el('span', 'dot ' + (dotCls || '')), mSpan)
       if (h?.lastError) row.title = diagnostic(h.lastError)
       const right = el('div', 'btns')
       right.appendChild(el('span', 'badge' + (dotCls ? ' ' + dotCls : ''), statusText))
@@ -7589,8 +8045,9 @@ function renderHealth(d) {
       })
       right.appendChild(pBtn)
       row.append(nameWrap, right)
-      grp.appendChild(row)
+      rowsWrap.appendChild(row)
     }
+    grp.appendChild(rowsWrap)
     groups.push(grp)
   }
   box.replaceChildren(...(groups.length ? groups : [el('div', 'muted', t("暂无外接模型"))]))
@@ -7668,7 +8125,12 @@ async function tick(force = false) {
     } else {
       renderHybrid(hybridData, d.catalog)
     }
-    document.getElementById('ver').textContent = 'v' + (d.version || '') + (d.commit ? ' · ' + d.commit : '')
+    const verEl = document.getElementById('ver')
+    if (verEl) {
+      const verTxt = 'v' + (d.version || '') + (d.commit ? ' · ' + d.commit : '')
+      verEl.textContent = verTxt
+      verEl.title = verTxt
+    }
     const running = Boolean(hybridData?.running)
     const connDot = document.getElementById('connDot')
     const connBadge = document.getElementById('connBadge')
@@ -7691,18 +8153,18 @@ for (const btnId of ['tabBtnOverview', 'tabBtnRouting', 'tabBtnProviders']) {
 const resetLayoutBtn = document.getElementById('resetLayoutBtn')
 if (resetLayoutBtn) {
   resetLayoutBtn.addEventListener('click', () => {
-    const tName = activeTab === 'routing' ? 'routing' : 'overview'
-    resetBentoLayout(tName)
+    if (activeTab === 'providers') return
+    resetBentoLayout(activeTab === 'routing' ? 'routing' : 'overview')
   })
 }
 for (const [elId, tab, cardId, defCols] of [
-  ['hybridSec', 'overview', 'gateway', 8],
-  ['healthSec', 'overview', 'health', 8],
-  ['rolesCard', 'routing', 'roles', 8],
+  ['hybridSec', 'overview', 'gateway', 12],
+  ['healthSec', 'overview', 'health', 12],
+  ['rolesCard', 'routing', 'roles', 12],
   ['swarmClassifierBox', 'routing', 'classifier', 4],
+  ['routingSimCard', 'routing', 'simulator', 4],
   ['swarmQuotaFallbackBox', 'routing', 'quota-linkage', 4],
   ['routingLogCard', 'routing', 'routing-log', 4],
-  ['routingSimCard', 'routing', 'simulator', 4],
 ]) {
   wireBentoCard(document.getElementById(elId), tab, cardId, defCols)
 }
