@@ -281,6 +281,7 @@ export const EN = {
   "蜂群智能路由": "Swarm Routing",
   "供应商管理": "Providers",
   "原生模型额度": "Native Model Quotas",
+  "模型额度": "Model quotas",
   "刷新额度": "Refresh Quota",
   "显示内部/旧版模型 (+{0})": "Show internal/legacy models (+{0})",
   "收起内部/旧版模型": "Hide internal/legacy models",

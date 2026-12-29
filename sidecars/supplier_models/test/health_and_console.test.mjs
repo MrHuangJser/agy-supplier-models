@@ -3376,4 +3376,152 @@ describe('console polling stability & third-party supplier quotas', () => {
     assert.ok(Object.values(cards).every(c => c.className === 'card bento-card'))
     assert.equal(run('bentoDragState'), null)
   })
+
+  it('packs every bento row to 12 cols across default, hostile, and medium layouts without schema migration', async () => {
+    const { run, byId } = await loadConsole()
+    const samples = [
+      [12],
+      [4],
+      [4, 4],
+      [4, 4, 4],
+      [4, 4, 4, 4],
+      [8, 4, 4, 4, 4],
+      [7, 5, 3, 9, 4],
+      [6, 6, 6],
+      [12, 4, 4, 4, 4],
+      [8, 8, 4],
+    ]
+    for (const raw of samples) {
+      for (const md of [false, true]) {
+        const snapped = raw.map(n => run(`snapBentoCols(${n}, ${md})`))
+        const packed = run(`packBentoRows(${JSON.stringify(snapped)})`)
+        assert.ok(packed.length >= 1)
+        for (const row of packed) {
+          const total = row.reduce((s, cell) => s + cell.span, 0)
+          assert.equal(total, 12, `Row spans must sum to 12 for raw=${JSON.stringify(raw)} md=${md}: ${JSON.stringify(row)}`)
+        }
+      }
+    }
+
+    // 3+1 orphan rebalancing produces 2+2 (6+6, 6+6)
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(run('packBentoRows([4, 4, 4, 4])'))),
+      [[{ i: 0, span: 6 }, { i: 1, span: 6 }], [{ i: 2, span: 6 }, { i: 3, span: 6 }]],
+    )
+
+    // Hostile saved layout (roles:8, health:5, gateway:7) still fills 100% of every row
+    const { cards: rCards } = await loadRoutingBento()
+    const routingPage = await loadRoutingBento()
+    routingPage.run(`
+      bentoLayout.routing.cols = { roles: 8, classifier: 4, simulator: 4, 'quota-linkage': 4, 'routing-log': 4 }
+      applyBentoLayout('routing')
+    `)
+    assert.equal(routingPage.cards.roles.style['--bento-cols'], '8', 'requested cols preserved')
+    assert.equal(routingPage.cards.roles.style['--bento-fill'], '8')
+    assert.equal(routingPage.cards.roles.style['--bento-fill-md'], '6', '8-col card fills 6/6 on medium viewport (zero 66.7% void)')
+    assert.equal(rCards.roles.dataset.defaultCols, '12')
+
+    // Reset Layout button hides on Tab 3 and reappears on Overview / Routing
+    run(`switchTab('providers')`)
+    assert.equal(byId('resetLayoutBtn').hidden, true)
+    run(`switchTab('routing')`)
+    assert.equal(byId('resetLayoutBtn').hidden, false)
+  })
+
+  it('prevents stale saved heights on non-scrollable cards from clipping while equalizing row bottoms', async () => {
+    const { byId, run, ctx } = await loadConsole()
+    ctx.quotas = magpieQuotas()
+    ctx.provider = { ...MAGPIE_PROVIDER, source: 'local' }
+    run(`
+      lastSupplierQuotas = quotas
+      bentoLayout.overview.heights = { 'sq:magpie:codex': 140 }
+      renderHybrid({ running: true, mode: 'daemon', port: 50110, gatewayStatus: { entries: [] }, hybridConfig: {} }, [provider])
+    `)
+    const codex = byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:codex')
+    const claude = byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:claude')
+    const zhipu = byId('quotaBox').children.find(c => c.dataset?.cardId === 'sq:magpie:zhipu')
+    const nativeEmpty = byId('quotaBox').children.find(c => c.dataset?.cardId === 'native-quota')
+    assert.ok(codex && claude && zhipu && nativeEmpty)
+    // Simulate real measurable browser heights where codex natural height (190px) > stale saved 140px
+    nativeEmpty.offsetHeight = 150
+    claude.offsetHeight = 240
+    codex.offsetHeight = 190
+    zhipu.offsetHeight = 170
+    run(`syncBentoMasonry('overview')`)
+    assert.equal(codex.style.height, '', 'stale 140px height on non-scrollable quota card must be cleared so it never clips')
+    assert.equal(codex.className.includes('is-scrollable'), false)
+    assert.equal(nativeEmpty.style.minHeight, '244px', 'shorter card in row equalizes to rounded 8px grid height (exact 12px row gap)')
+    assert.equal(claude.style.gridRowEnd, nativeEmpty.style.gridRowEnd, 'cards in same row share gridRowEnd')
+
+    // Minimum col constraints, active presets, and hiding ineffective width buttons
+    assert.deepEqual(JSON.parse(JSON.stringify(run(`bentoAllowedPresets('gateway', false)`))), [12])
+    assert.deepEqual(JSON.parse(JSON.stringify(run(`bentoAllowedPresets('roles', false)`))), [8, 12])
+    assert.deepEqual(JSON.parse(JSON.stringify(run(`bentoAllowedPresets('roles', true)`))), [12])
+    assert.deepEqual(JSON.parse(JSON.stringify(run(`bentoAllowedPresets('sq:magpie:claude', true)`))), [4, 12])
+    assert.equal(claude.querySelector('.bento-span-btn').hidden, false, 'multi-card quota segment shows span button')
+    const fakeGwSpan = ctx.document.createElement('button')
+    fakeGwSpan.className = 'bento-span-btn'
+    byId('hybridSec').appendChild(fakeGwSpan)
+    byId('overviewGrid').children.push(byId('hybridSec'))
+    run(`applyBentoLayout('overview')`)
+    assert.equal(fakeGwSpan.hidden, true, 'gateway is isolated & min 12 cols so span button hides')
+
+    // Overview section headers sit directly around quota cards
+    const firstQuotaOrder = Math.min(...byId('quotaBox').children.map(c => Number(c.style.order)))
+    const lastQuotaOrder = Math.max(...byId('quotaBox').children.map(c => Number(c.style.order)))
+    assert.equal(Number(byId('quotaSec').style.order), firstQuotaOrder - 5)
+    assert.equal(Number(byId('quotaExtrasBox').style.order), lastQuotaOrder + 5)
+    assert.equal(byId('quotaExtrasBox').hidden, true)
+  })
+
+  it('renders redesigned CSS tokens, hover-only chrome, 4-segment landing strip, solo role packing, and flat Tab 3 providers', async () => {
+    const css = /<style>([\s\S]*?)<\/style>/.exec(renderSidePanel('zh-CN'))[1]
+    assert.match(css, /\nbody\{padding:0;overflow-x:clip/)
+    assert.match(css, /\.bento-grip,\.bento-span-btn,\.bento-resize-handle\{opacity:0/)
+    assert.match(css, /\.tier-picker::after\{content:'';[^}]*transform:rotate\(45deg\)/)
+    assert.match(css, /\.switch\{[^}]*width:calc\(100% \+ 14px\)/)
+    assert.match(css, /#rolesCard\{container:roles \/ inline-size\}/)
+    assert.match(css, /\.role-landing-preview\{container:landing \/ inline-size/)
+    assert.match(css, /@container landing \(max-width: 579px\)\{/)
+    assert.match(css, /\.gw-kpis\{display:grid/)
+    assert.match(css, /\.role-landing-strip\{display:grid;grid-template-columns:repeat\(4,minmax\(0,1fr\)\)/)
+
+    const { byId, run, ctx, find } = await loadConsole()
+    ctx.provider = { ...MAGPIE_PROVIDER, source: 'local' }
+    run(`
+      renderHybrid({
+        running: true, mode: 'daemon', port: 50110,
+        gatewayStatus: { entries: [] },
+        hybridConfig: {
+          defaultSwarmWorkerModel: 'gemini-4-neon-high',
+          swarmRoleModels: { verifier: 'gemini-4-carbon-high', researcher: '', monitor: 'gemini-4-hydrogen-low', narrator: 'gemini-4-hydrogen-low' },
+          swarmRoleEffort: {
+            worker: { mode: 'auto', minEffort: '', maxEffort: '' },
+            verifier: { mode: 'auto', minEffort: '', maxEffort: '' },
+            researcher: { mode: 'auto', minEffort: '', maxEffort: '' },
+            monitor: { mode: 'fixed', minEffort: '', maxEffort: '' },
+            narrator: { mode: 'fixed', minEffort: '', maxEffort: '' },
+          },
+          swarmRoleEscalation: { worker: { lowModel: 'gemini-4-hydrogen-low', highModel: '', maxModel: 'gemini-4-carbon-high' } },
+          swarmCustomRoles: [{ id: 'architect', label: '架构师', description: '架构', keywords: ['arch'], model: 'gemini-4-neon-high', effort: { mode: 'auto', minEffort: '', maxEffort: '' }, escalation: { lowModel: '', highModel: '', maxModel: '' }, fallbackModel: '' }],
+        },
+      }, [provider])
+      renderProviders([provider])
+    `)
+    const workerCard = byId('rolesList').children.find(c => c.dataset?.role === 'worker')
+    const strip = workerCard.querySelector('.role-landing-strip')
+    assert.equal(strip.children.length, 4, '4-segment landing strip')
+    assert.ok(strip.children[0].className.includes('is-escalated'), 'low tier escalated segment highlighted')
+    assert.equal(strip.children[1].className.includes('is-escalated'), false, 'medium tier not escalated')
+    assert.ok(strip.children[3].className.includes('is-escalated'), 'max tier escalated segment highlighted')
+    const escBtn = find(workerCard, n => n.dataset?.action === 'toggleEscalation:worker')
+    assert.ok(escBtn.className.includes('role-esc-btn') && escBtn.className.includes('has-esc'))
+
+    // Tab 3 provider count badge and empty box
+    assert.equal(byId('providersCountTag').textContent, '1')
+    assert.equal(byId('providersCountTag').hidden, false)
+    run('renderProviders([])')
+    assert.equal(byId('providersCountTag').hidden, true)
+    assert.equal(byId('providerList').children[0].className, 'empty-box')
+  })
 })
